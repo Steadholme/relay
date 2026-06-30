@@ -1,0 +1,341 @@
+//! The SSO web console (`ai.w33d.xyz/`): API-key management + usage at a glance.
+//!
+//! Mounted behind the gateway `auth=sso` route — the identity is taken from the injected
+//! `X-Auth-Subject` / `X-Auth-Email` (Relay trusts these; it is internal-only). The console shows
+//! the signed-in user's keys (create / revoke), recent request log, cache hit-rate, and the
+//! upstream status. A freshly minted key's plaintext is shown EXACTLY ONCE; only its SHA-256 hash
+//! is stored. Every POST is double-submit CSRF protected.
+
+use axum::extract::{Path, State};
+use axum::http::{HeaderMap, StatusCode};
+use axum::response::Response;
+use axum::Form;
+use serde::Deserialize;
+
+use crate::audit::AuditEvent;
+use crate::auth::{self, Identity};
+use crate::config::STUB_MODEL;
+use crate::error::AppError;
+use crate::handlers::{esc, fmt_ts, html_with_csrf, page, redirect, short};
+use crate::model::{ApiKey, RequestLog, RequestStats};
+use crate::{now_secs, random_alnum, AppState};
+
+const KEY_ID_LEN: usize = 16;
+
+// ===========================================================================
+// GET / — console dashboard
+// ===========================================================================
+
+pub async fn index(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let who = auth::identity(&headers);
+    let csrf = auth::new_csrf_token();
+    render_msg(&state, &who, &csrf, Reveal::None).await
+}
+
+// ===========================================================================
+// POST /keys — mint an API key (plaintext shown once)
+// ===========================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct CreateForm {
+    #[serde(default)]
+    pub csrf_token: String,
+    #[serde(default)]
+    pub name: String,
+}
+
+pub async fn create_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<CreateForm>,
+) -> Result<Response, AppError> {
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and submit again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    let name = form.name.trim();
+    let csrf = auth::new_csrf_token();
+    if name.is_empty() {
+        return Ok(render_msg(&state, &who, &csrf, Reveal::Error("Key name cannot be empty.")).await);
+    }
+
+    // Mint the secret, persist ONLY its hash, then reveal the secret exactly once.
+    let secret = auth::new_api_key_secret();
+    let key = ApiKey {
+        id: format!("ak_{}", random_alnum(KEY_ID_LEN)),
+        name: name.chars().take(100).collect(),
+        key_hash: auth::hash_token(&secret),
+        owner_sub: who.subject.clone(),
+        created_at: now_secs(),
+        revoked_at: 0,
+    };
+    state.store.create_api_key(&key).await?;
+    tracing::info!(owner = who.subject, key = key.id, "api key minted");
+    state.audit.emit(AuditEvent::notice(
+        "relay.key_create",
+        &who.email,
+        &key.id,
+        "api key minted",
+    ));
+
+    Ok(render_msg(&state, &who, &csrf, Reveal::Secret(&secret)).await)
+}
+
+// ===========================================================================
+// POST /keys/{id}/revoke
+// ===========================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct RevokeForm {
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+pub async fn revoke_key(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<RevokeForm>,
+) -> Result<Response, AppError> {
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and try again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    // Ownership-scoped: a user can only revoke their own keys.
+    let changed = state.store.revoke_api_key(&id, &who.subject, now_secs()).await?;
+    if changed {
+        state.audit.emit(AuditEvent::notice(
+            "relay.key_revoke",
+            &who.email,
+            &id,
+            "api key revoked",
+        ));
+    }
+    Ok(redirect("/"))
+}
+
+// ===========================================================================
+// Rendering
+// ===========================================================================
+
+/// What (if anything) to surface in the banner above the dashboard after a POST.
+enum Reveal<'a> {
+    None,
+    Secret(&'a str),
+    Error(&'a str),
+}
+
+/// Render the dashboard with a freshly minted secret / error banner.
+async fn render_msg(
+    state: &AppState,
+    who: &Identity,
+    csrf: &str,
+    reveal: Reveal<'_>,
+) -> Response {
+    let status = match reveal {
+        Reveal::Error(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::OK,
+    };
+    let body = build_dashboard(state, who, csrf, &reveal).await;
+    html_with_csrf(status, page("Relay", Some(&who.email), &body), csrf)
+}
+
+async fn build_dashboard(
+    state: &AppState,
+    who: &Identity,
+    csrf: &str,
+    reveal: &Reveal<'_>,
+) -> String {
+    let keys = state.store.list_api_keys(&who.subject).await.unwrap_or_default();
+    let log = state.store.list_request_log(&who.subject).await.unwrap_or_default();
+    let stats = state.store.request_stats(&who.subject).await.unwrap_or_default();
+
+    let banner = render_banner(reveal);
+    let stat_grid = render_stats(state, &stats);
+    let key_list = render_keys(&keys, csrf);
+    let log_table = render_log(&log);
+
+    let upstream = esc(&state.config.upstream_label());
+    let model_hint = match &state.config.upstream {
+        Some(_) => "Calls forward to the configured upstream model gateway.".to_string(),
+        None => format!(
+            "No upstream configured — requests are served by the deterministic <code>{}</code> \
+             stub so the estate stays functional offline.",
+            esc(STUB_MODEL)
+        ),
+    };
+
+    format!(
+        r##"<div class="console__head">
+  <h1>Relay</h1>
+  <p class="sub">Sovereign OpenAI-compatible LLM gateway for {email}. Call <code>POST /v1/chat/completions</code> with one of your keys as <code>Authorization: Bearer …</code>.</p>
+</div>
+{banner}
+{stat_grid}
+<div class="layout">
+  <section class="card">
+    <div class="card__head"><h2>Recent requests</h2></div>
+    <div class="card__body--list">{log_table}</div>
+  </section>
+  <div>
+    <section class="card">
+      <div class="card__head"><h2>Your API keys</h2></div>
+      <div class="card__body">
+        <ul class="key-list">{key_list}</ul>
+      </div>
+    </section>
+    <section class="card">
+      <div class="card__head"><h2>Create key</h2></div>
+      <div class="card__body">
+        <form method="post" action="/keys">
+          <input type="hidden" name="csrf_token" value="{csrf}">
+          <div class="field">
+            <label for="name">Key name</label>
+            <input type="text" id="name" name="name" maxlength="100" placeholder="e.g. grimoire" autocomplete="off" required>
+          </div>
+          <div class="actions"><button class="btn btn-primary" type="submit">Create key</button></div>
+        </form>
+      </div>
+    </section>
+    <section class="card">
+      <div class="card__head"><h2>Upstream</h2></div>
+      <div class="card__body">
+        <p class="upstream-line"><span class="upstream-line__label">Target</span> <code>{upstream}</code></p>
+        <p class="muted">{model_hint}</p>
+      </div>
+    </section>
+  </div>
+</div>"##,
+        email = esc(&who.email),
+        banner = banner,
+        stat_grid = stat_grid,
+        log_table = log_table,
+        key_list = key_list,
+        csrf = esc(csrf),
+        upstream = upstream,
+        model_hint = model_hint,
+    )
+}
+
+fn render_banner(reveal: &Reveal<'_>) -> String {
+    match reveal {
+        Reveal::None => String::new(),
+        Reveal::Error(msg) => {
+            format!("<div class=\"alert alert-danger\" role=\"alert\">{}</div>", esc(msg))
+        }
+        Reveal::Secret(secret) => format!(
+            r##"<div class="token-reveal">
+  <p class="token-reveal__label">New API key — copy it now, it will not be shown again:</p>
+  <code class="token-reveal__value">{secret}</code>
+</div>"##,
+            secret = esc(secret),
+        ),
+    }
+}
+
+fn render_stats(state: &AppState, stats: &RequestStats) -> String {
+    let (up_label, up_class) = match &state.config.upstream {
+        Some(_) => ("Upstream", "stat__val--ok"),
+        None => ("Stub", "stat__val--warn"),
+    };
+    format!(
+        r##"<div class="stat-grid">
+  <div class="stat"><div class="stat__num">{total}</div><div class="stat__label">Total requests</div></div>
+  <div class="stat"><div class="stat__num">{cached}</div><div class="stat__label">Cache hits</div></div>
+  <div class="stat"><div class="stat__num">{rate}%</div><div class="stat__label">Hit rate</div></div>
+  <div class="stat"><div class="stat__num {up_class}">{up_label}</div><div class="stat__label">Mode</div></div>
+</div>"##,
+        total = stats.total,
+        cached = stats.cached,
+        rate = stats.hit_rate_pct(),
+        up_class = up_class,
+        up_label = up_label,
+    )
+}
+
+fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
+    if keys.is_empty() {
+        return "<li class=\"key-item key-item--empty\">No API keys yet. Create one to call the gateway.</li>".to_string();
+    }
+    keys.iter()
+        .map(|k| {
+            let (state_badge, action) = if k.is_active() {
+                (
+                    "<span class=\"state-badge state-badge--open\">active</span>".to_string(),
+                    format!(
+                        r##"<form class="inline-form" method="post" action="/keys/{id}/revoke" onsubmit="return confirm('Revoke this key? Clients using it will immediately get 401.');">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <button class="btn btn-danger btn-sm" type="submit">Revoke</button>
+    </form>"##,
+                        id = esc(&k.id),
+                        csrf = esc(csrf),
+                    ),
+                )
+            } else {
+                (
+                    "<span class=\"state-badge state-badge--closed\">revoked</span>".to_string(),
+                    String::new(),
+                )
+            };
+            format!(
+                r##"<li class="key-item">
+  <div class="key-item__head">
+    <span class="key-item__name">{name}</span>
+    {state_badge}
+    {action}
+  </div>
+  <span class="key-item__meta"><code>{id}</code> · created {created}</span>
+</li>"##,
+                name = esc(&k.name),
+                state_badge = state_badge,
+                action = action,
+                id = esc(&k.id),
+                created = esc(&fmt_ts(k.created_at)),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("")
+}
+
+fn render_log(log: &[RequestLog]) -> String {
+    if log.is_empty() {
+        return "<div class=\"log-empty\">No requests yet. Calls to <code>/v1/chat/completions</code> will appear here.</div>".to_string();
+    }
+    let rows = log
+        .iter()
+        .map(|r| {
+            let badge = if r.cached {
+                "<span class=\"cache-badge cache-badge--hit\">cache</span>"
+            } else {
+                "<span class=\"cache-badge cache-badge--miss\">live</span>"
+            };
+            format!(
+                r##"<tr>
+  <td class="log__when">{when}</td>
+  <td class="log__model">{model}</td>
+  <td>{badge}</td>
+  <td class="log__tokens">{ptok} / {ctok}</td>
+  <td class="log__hash"><code>{hash}</code></td>
+</tr>"##,
+                when = esc(&fmt_ts(r.created_at)),
+                model = esc(&r.model),
+                badge = badge,
+                ptok = r.prompt_tokens,
+                ctok = r.completion_tokens,
+                hash = esc(&short(&r.prompt_hash, 12)),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    format!(
+        r##"<table class="log-table">
+  <thead><tr><th>Time</th><th>Model</th><th>Source</th><th>Tokens (p/c)</th><th>Prompt hash</th></tr></thead>
+  <tbody>{rows}</tbody>
+</table>"##,
+        rows = rows,
+    )
+}

@@ -1,0 +1,258 @@
+//! The OpenAI-compatible gateway (`/v1/...`) — Relay's OWN bearer-key auth surface.
+//!
+//! This subtree is `auth=public` at the Sluice gateway (an SDK/`curl` client cannot speak the
+//! browser OIDC/cookie SSO), so Relay authenticates every `/v1` call itself against a minted API
+//! key (`Authorization: Bearer <relay key>`, verified by SHA-256 against `api_keys.key_hash`).
+//! Missing/invalid/revoked keys get a `401` OpenAI-style error envelope.
+//!
+//! `POST /v1/chat/completions` then: (1) per-key token-bucket rate limit (`429` on trip);
+//! (2) response cache keyed by sha256(model+messages) — a hit returns the cached body and logs
+//! `cached=true`; (3) a miss forwards to the configured upstream (or, with none, serves the
+//! deterministic offline STUB). Every served request is logged (no prompt text) and emits a
+//! non-blocking `relay.request` audit event.
+
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
+use axum::response::{IntoResponse, Response};
+use axum::Json;
+use serde_json::json;
+
+use crate::audit::AuditEvent;
+use crate::gateway::{self, ChatRequest, Completion};
+use crate::model::{ApiKey, CacheEntry, RequestLog};
+use crate::{now_secs, random_alnum, AppState};
+
+/// `POST /v1/chat/completions` — the audited, cached, rate-limited completion endpoint.
+pub async fn chat_completions(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // --- 1. own bearer-key auth --------------------------------------------
+    let key = match authenticate(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+
+    // --- 2. per-key rate limit ---------------------------------------------
+    if !state.rate.allow(&key.id) {
+        state.audit.emit(AuditEvent::warning(
+            "relay.rate_limited",
+            &key.id,
+            "chat.completions",
+            "per-key token bucket empty",
+        ));
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+            "Rate limit exceeded for this API key. Slow down and retry.",
+        );
+    }
+
+    // --- 3. parse the OpenAI request body ----------------------------------
+    let req: ChatRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("Malformed request body: {e}"),
+            )
+        }
+    };
+    if req.model.trim().is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "`model` is required.",
+        );
+    }
+    if req.messages.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "`messages` must contain at least one message.",
+        );
+    }
+
+    let prompt_hash = gateway::prompt_hash(&req.model, &req.messages);
+
+    // --- 4. cache lookup ----------------------------------------------------
+    match state.store.get_cache(&prompt_hash).await {
+        Ok(Some(hit)) => {
+            let prompt_tokens = gateway::prompt_token_estimate(&req.messages);
+            log_and_audit(&state, &key, &req.model, &prompt_hash, prompt_tokens, 0, true).await;
+            return json_body(hit.response_body);
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %e, "cache lookup failed — treating as miss"),
+    }
+
+    // --- 5. miss: forward upstream, or serve the offline stub --------------
+    let completion = match &state.config.upstream {
+        Some(upstream) => match gateway::forward_upstream(&state.http, upstream, &req).await {
+            Ok(c) => c,
+            Err(e) => {
+                tracing::warn!(error = %e, "upstream forward failed");
+                state.audit.emit(AuditEvent::warning(
+                    "relay.upstream_error",
+                    &key.id,
+                    &req.model,
+                    "upstream forward failed",
+                ));
+                return error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_error",
+                    "The configured upstream model gateway is unavailable.",
+                );
+            }
+        },
+        None => gateway::stub_completion(&req.model, &req.messages),
+    };
+
+    // Cache the completion (first writer wins) so identical future prompts are served from cache.
+    let Completion {
+        body: response_body,
+        prompt_tokens,
+        completion_tokens,
+    } = completion;
+    if let Err(e) = state
+        .store
+        .put_cache(&CacheEntry {
+            prompt_hash: prompt_hash.clone(),
+            model: req.model.clone(),
+            response_body: response_body.clone(),
+            created_at: now_secs(),
+        })
+        .await
+    {
+        tracing::warn!(error = %e, "cache write failed (response still served)");
+    }
+
+    log_and_audit(
+        &state,
+        &key,
+        &req.model,
+        &prompt_hash,
+        prompt_tokens,
+        completion_tokens,
+        false,
+    )
+    .await;
+    json_body(response_body)
+}
+
+/// `GET /v1/models` — list the models this gateway serves (public path; requires a valid key).
+pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(resp) = authenticate(&state, &headers).await {
+        return resp;
+    }
+    let created = now_secs();
+    let names: Vec<String> = match &state.config.upstream {
+        Some(u) if !u.advertised_models().is_empty() => u.advertised_models(),
+        // Stub mode (or an upstream with no rewrite map): advertise the synthetic stub model.
+        _ => vec![gateway::stub_model().to_string()],
+    };
+    let data: Vec<serde_json::Value> = names
+        .iter()
+        .map(|id| {
+            json!({
+                "id": id,
+                "object": "model",
+                "created": created,
+                "owned_by": "relay"
+            })
+        })
+        .collect();
+    Json(json!({ "object": "list", "data": data })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Helpers
+// ---------------------------------------------------------------------------
+
+/// Verify the `Authorization: Bearer <key>` header against an active stored key. On success returns
+/// the [`ApiKey`]; on any failure returns a ready `401` OpenAI-style error response.
+async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<ApiKey, Response> {
+    let token = crate::auth::parse_bearer(headers).ok_or_else(|| {
+        unauthorized("Missing bearer API key. Pass `Authorization: Bearer <relay key>`.")
+    })?;
+    let hash = crate::auth::hash_token(&token);
+    match state.store.find_api_key_by_hash(&hash).await {
+        Ok(Some(key)) if key.is_active() => Ok(key),
+        Ok(Some(_)) => Err(unauthorized("This API key has been revoked.")),
+        Ok(None) => Err(unauthorized("Invalid API key.")),
+        Err(e) => {
+            tracing::error!(error = %e, "api key lookup failed");
+            Err(error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Key verification failed.",
+            ))
+        }
+    }
+}
+
+/// Record the request-log row and emit the non-blocking audit event. Never carries prompt text.
+async fn log_and_audit(
+    state: &AppState,
+    key: &ApiKey,
+    model: &str,
+    prompt_hash: &str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+    cached: bool,
+) {
+    let entry = RequestLog {
+        id: format!("rq_{}", random_alnum(20)),
+        api_key_id: key.id.clone(),
+        model: model.to_string(),
+        prompt_hash: prompt_hash.to_string(),
+        prompt_tokens,
+        completion_tokens,
+        cached,
+        created_at: now_secs(),
+    };
+    if let Err(e) = state.store.insert_request_log(&entry).await {
+        tracing::warn!(error = %e, "request log insert failed (response still served)");
+    }
+    state.audit.emit(AuditEvent::info(
+        "relay.request",
+        &key.id,
+        model,
+        &format!("cached={cached} prompt_tokens={prompt_tokens} completion_tokens={completion_tokens}"),
+    ));
+}
+
+/// A `401` with the `WWW-Authenticate: Bearer` challenge + OpenAI error envelope.
+fn unauthorized(message: &str) -> Response {
+    let mut resp = error_response(StatusCode::UNAUTHORIZED, "invalid_request_error", message);
+    resp.headers_mut()
+        .insert(header::WWW_AUTHENTICATE, HeaderValue::from_static("Bearer"));
+    resp
+}
+
+/// Build an OpenAI-shaped `{ "error": { message, type } }` JSON response at `status`.
+fn error_response(status: StatusCode, type_: &str, message: &str) -> Response {
+    let mut resp = (
+        status,
+        Json(json!({ "error": { "message": message, "type": type_ } })),
+    )
+        .into_response();
+    if status == StatusCode::TOO_MANY_REQUESTS {
+        resp.headers_mut()
+            .insert(header::RETRY_AFTER, HeaderValue::from_static("1"));
+    }
+    resp
+}
+
+/// Return a pre-serialized `chat.completion` JSON string with the right content type.
+fn json_body(body: String) -> Response {
+    (
+        StatusCode::OK,
+        [(header::CONTENT_TYPE, "application/json")],
+        body,
+    )
+        .into_response()
+}
