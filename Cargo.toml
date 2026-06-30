@@ -43,9 +43,10 @@ rand = "0.8"
 # the cache key is sha256(model+messages). RustCrypto — pure Rust, no OpenSSL. `hex` renders it.
 sha2 = "0.10"
 hex = "0.4"
-# Upstream OpenAI-compatible forwarding. rustls (NO OpenSSL), JSON helpers. default-features off so
+# Upstream OpenAI-compatible forwarding. rustls (NO OpenSSL), JSON helpers, and `stream` for
+# passing an upstream's SSE body straight through to a streaming client. default-features off so
 # no native-tls/openssl is dragged in — the binary stays glibc-only, matching the estate posture.
-reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls"] }
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
 # Portable PostgreSQL data layer. Runtime queries only (sqlx::query/Row) — NO compile-time macros,
 # so the build needs NO database. rustls TLS (no openssl). Standard SQL only, so the same
 # statements later run unchanged on FusionDB over pgwire.

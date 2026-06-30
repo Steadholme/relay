@@ -27,9 +27,22 @@ Relay lives at `ai.w33d.xyz`, split at the Sluice gateway:
 | GET    | `/v1/models`             | relay bearer key| List served models. |
 
 `POST /v1/chat/completions` is OpenAI-shaped (`{model, messages, temperature?, max_tokens?,
-stream?}`; `stream` is accepted but ignored). It applies a per-key token-bucket rate limit, looks
-up the response cache (`sha256(model+messages)`), and on a miss either forwards to the configured
-upstream or serves the deterministic extractive stub.
+stream?}`). It applies a per-key token-bucket rate limit, looks up the response cache
+(`sha256(model+messages)`), and on a miss either forwards to the configured upstream or serves the
+deterministic extractive stub.
+
+- **Non-streaming** (`stream` unset/false): a single `chat.completion` JSON, exactly as before.
+- **Streaming** (`stream:true`): a `text/event-stream` of OpenAI `chat.completion.chunk` deltas
+  (`data: {choices:[{delta:{content}}]}` … `data: [DONE]`). The stub streams its deterministic
+  answer token-by-token; a configured upstream's SSE is passed straight through. A streamed stub
+  answer is cached, so a later identical request (streaming or not) is a cache hit.
+
+**Multi-model routing** — `RELAY_UPSTREAM_MODEL_MAP` rewrites the client `model` to the upstream
+model and makes `/v1/models` advertise the mapped client names.
+
+**Usage & cost** — every served request logs prompt/completion token counts plus an estimated USD
+cost (per-model price table `RELAY_PRICE_MAP`, default `0`). The console shows per-key usage and
+estimated cost.
 
 ## Configuration (env)
 
@@ -41,6 +54,7 @@ upstream or serves the deterministic extractive stub.
 | `RELAY_UPSTREAM_URL` | — | Full upstream chat-completions URL. Unset ⇒ stub mode. |
 | `RELAY_UPSTREAM_KEY` | — | Bearer key sent to the upstream. |
 | `RELAY_UPSTREAM_MODEL_MAP` | — | `alias=real,alias2=real2` model rewrite. |
+| `RELAY_PRICE_MAP` | — | `model=prompt/completion` USD per 1M tokens, e.g. `gpt-4o=2.5/10`. Cost estimate only. |
 | `RELAY_RATE_CAPACITY` | `60` | Per-key token-bucket burst capacity. |
 | `RELAY_RATE_REFILL_PER_SEC` | `1.0` | Per-key refill rate (tokens/second). |
 | `AUDIT_ENABLED` | off | Enable the non-blocking Watchtower audit emitter. |
@@ -51,9 +65,11 @@ Boots with **zero config** (in-memory store, stub completions, audit off).
 
 ## Storage (portable standard SQL)
 
-`api_keys`, `request_log`, `cache` — TEXT / BIGINT / BOOLEAN only, `INSERT .. ON CONFLICT`, plain
-indexes. No JSONB/array/SERIAL/vendor types, so the same statements run unchanged on FusionDB over
-pgwire. Runtime sqlx queries (no compile-time macros); rustls (no OpenSSL).
+`api_keys`, `request_log`, `cache` — TEXT / BIGINT / BOOLEAN / DOUBLE PRECISION only, `INSERT ..
+ON CONFLICT`, plain indexes. No JSONB/array/SERIAL/vendor types, so the same statements run
+unchanged on FusionDB over pgwire. Runtime sqlx queries (no compile-time macros); rustls (no
+OpenSSL). The cost estimate is an additive, idempotent column: `request_log.cost_usd DOUBLE
+PRECISION NOT NULL DEFAULT 0` (added via `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` in `migrate()`).
 
 ## Audit
 

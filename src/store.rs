@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 use crate::config::LOG_LIMIT;
-use crate::model::{ApiKey, CacheEntry, RequestLog, RequestStats};
+use crate::model::{ApiKey, CacheEntry, KeyUsage, RequestLog, RequestStats};
 
 /// Storage failure surfaced to the handler layer (mapped to a 500 `server_error`).
 #[derive(Debug, Error)]
@@ -58,6 +58,10 @@ pub trait Store: Send + Sync {
 
     /// Aggregate (total, cached) counts across `owner_sub`'s request log — the cache hit-rate tile.
     async fn request_stats(&self, owner_sub: &str) -> Result<RequestStats, StoreError>;
+
+    /// Per-key usage rollup (requests, token sums, estimated cost) for `owner_sub`'s keys — the
+    /// console "Usage & cost" table.
+    async fn usage_by_key(&self, owner_sub: &str) -> Result<Vec<KeyUsage>, StoreError>;
 
     // --- response cache ------------------------------------------------------
     /// Fetch a cached completion by its `prompt_hash`.
@@ -183,9 +187,34 @@ impl Store for InMemoryStore {
                 if r.cached {
                     stats.cached += 1;
                 }
+                stats.prompt_tokens += r.prompt_tokens;
+                stats.completion_tokens += r.completion_tokens;
+                stats.cost_usd += r.cost_usd;
             }
         }
         Ok(stats)
+    }
+
+    async fn usage_by_key(&self, owner_sub: &str) -> Result<Vec<KeyUsage>, StoreError> {
+        let owned = self.owned_key_ids(owner_sub);
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut by_key: std::collections::HashMap<String, KeyUsage> = std::collections::HashMap::new();
+        for r in log.iter() {
+            if !owned.iter().any(|id| id == &r.api_key_id) {
+                continue;
+            }
+            let u = by_key.entry(r.api_key_id.clone()).or_insert_with(|| KeyUsage {
+                api_key_id: r.api_key_id.clone(),
+                ..KeyUsage::default()
+            });
+            u.requests += 1;
+            u.prompt_tokens += r.prompt_tokens;
+            u.completion_tokens += r.completion_tokens;
+            u.cost_usd += r.cost_usd;
+        }
+        let mut v: Vec<KeyUsage> = by_key.into_values().collect();
+        v.sort_by(|a, b| a.api_key_id.cmp(&b.api_key_id));
+        Ok(v)
     }
 
     async fn get_cache(&self, prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError> {
@@ -276,6 +305,12 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+        // Additive: the cost estimate column for existing deployments (idempotent; standard SQL).
+        sqlx::query(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS cost_usd DOUBLE PRECISION NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS cache (\
@@ -309,6 +344,7 @@ impl PgStore {
             prompt_hash: row.try_get("prompt_hash")?,
             prompt_tokens: row.try_get("prompt_tokens")?,
             completion_tokens: row.try_get("completion_tokens")?,
+            cost_usd: row.try_get("cost_usd")?,
             cached: row.try_get("cached")?,
             created_at: row.try_get("created_at")?,
         })
@@ -388,9 +424,9 @@ impl Store for PgStore {
     async fn insert_request_log(&self, entry: &RequestLog) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO request_log \
-                 (id, api_key_id, model, prompt_hash, prompt_tokens, completion_tokens, cached, \
-                  created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) ON CONFLICT (id) DO NOTHING",
+                 (id, api_key_id, model, prompt_hash, prompt_tokens, completion_tokens, cost_usd, \
+                  cached, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING",
         )
         .bind(&entry.id)
         .bind(&entry.api_key_id)
@@ -398,6 +434,7 @@ impl Store for PgStore {
         .bind(&entry.prompt_hash)
         .bind(entry.prompt_tokens)
         .bind(entry.completion_tokens)
+        .bind(entry.cost_usd)
         .bind(entry.cached)
         .bind(entry.created_at)
         .execute(&self.pool)
@@ -409,7 +446,7 @@ impl Store for PgStore {
     async fn list_request_log(&self, owner_sub: &str) -> Result<Vec<RequestLog>, StoreError> {
         let rows = sqlx::query(
             "SELECT r.id, r.api_key_id, r.model, r.prompt_hash, r.prompt_tokens, \
-                    r.completion_tokens, r.cached, r.created_at \
+                    r.completion_tokens, r.cost_usd, r.cached, r.created_at \
              FROM request_log r JOIN api_keys k ON r.api_key_id = k.id \
              WHERE k.owner_sub = $1 \
              ORDER BY r.created_at DESC, r.id DESC LIMIT $2",
@@ -428,7 +465,10 @@ impl Store for PgStore {
     async fn request_stats(&self, owner_sub: &str) -> Result<RequestStats, StoreError> {
         let row = sqlx::query(
             "SELECT COUNT(*) AS total, \
-                    COUNT(*) FILTER (WHERE r.cached) AS cached \
+                    COUNT(*) FILTER (WHERE r.cached) AS cached, \
+                    CAST(COALESCE(SUM(r.prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
+                    CAST(COALESCE(SUM(r.completion_tokens), 0) AS BIGINT) AS completion_tokens, \
+                    COALESCE(SUM(r.cost_usd), 0) AS cost_usd \
              FROM request_log r JOIN api_keys k ON r.api_key_id = k.id \
              WHERE k.owner_sub = $1",
         )
@@ -438,7 +478,51 @@ impl Store for PgStore {
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         let total: i64 = row.try_get("total").map_err(|e| StoreError::Backend(e.to_string()))?;
         let cached: i64 = row.try_get("cached").map_err(|e| StoreError::Backend(e.to_string()))?;
-        Ok(RequestStats { total, cached })
+        let prompt_tokens: i64 = row
+            .try_get("prompt_tokens")
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let completion_tokens: i64 = row
+            .try_get("completion_tokens")
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let cost_usd: f64 = row
+            .try_get("cost_usd")
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(RequestStats {
+            total,
+            cached,
+            prompt_tokens,
+            completion_tokens,
+            cost_usd,
+        })
+    }
+
+    async fn usage_by_key(&self, owner_sub: &str) -> Result<Vec<KeyUsage>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT r.api_key_id AS api_key_id, \
+                    COUNT(*) AS requests, \
+                    CAST(COALESCE(SUM(r.prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
+                    CAST(COALESCE(SUM(r.completion_tokens), 0) AS BIGINT) AS completion_tokens, \
+                    COALESCE(SUM(r.cost_usd), 0) AS cost_usd \
+             FROM request_log r JOIN api_keys k ON r.api_key_id = k.id \
+             WHERE k.owner_sub = $1 \
+             GROUP BY r.api_key_id ORDER BY r.api_key_id",
+        )
+        .bind(owner_sub)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(KeyUsage {
+                    api_key_id: r.try_get("api_key_id")?,
+                    requests: r.try_get("requests")?,
+                    prompt_tokens: r.try_get("prompt_tokens")?,
+                    completion_tokens: r.try_get("completion_tokens")?,
+                    cost_usd: r.try_get("cost_usd")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
     }
 
     async fn get_cache(&self, prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError> {
@@ -532,6 +616,7 @@ mod tests {
                     prompt_hash: "p".to_string(),
                     prompt_tokens: 1,
                     completion_tokens: 1,
+                    cost_usd: 0.5,
                     cached,
                     created_at: i as i64,
                 })
@@ -544,6 +629,18 @@ mod tests {
         assert_eq!(stats.total, 2);
         assert_eq!(stats.cached, 1);
         assert_eq!(stats.hit_rate_pct(), 50);
+        // Additive sums: alice has two requests (1+1 prompt, 1+1 completion, 0.5+0.5 cost).
+        assert_eq!(stats.prompt_tokens, 2);
+        assert_eq!(stats.completion_tokens, 2);
+        assert!((stats.cost_usd - 1.0).abs() < 1e-9);
+
+        // Per-key rollup: only alice's key ak_1 (bob's ak_2 is out of scope).
+        let usage = store.usage_by_key("alice").await.unwrap();
+        assert_eq!(usage.len(), 1);
+        assert_eq!(usage[0].api_key_id, "ak_1");
+        assert_eq!(usage[0].requests, 2);
+        assert_eq!(usage[0].prompt_tokens, 2);
+        assert!((usage[0].cost_usd - 1.0).abs() < 1e-9);
     }
 
     #[tokio::test]

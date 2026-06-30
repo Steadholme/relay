@@ -97,6 +97,87 @@ async fn stub_completion_and_cache_hit() {
 }
 
 #[tokio::test]
+async fn stub_streams_sse_token_by_token() {
+    let state = build_dev_state();
+    let secret = seed_key(&state).await;
+    let router = app(state);
+
+    let payload = r#"{"model":"relay-stub","stream":true,"messages":[
+        {"role":"system","content":"Paris is the capital of France. Berlin is the capital of Germany."},
+        {"role":"user","content":"What is the capital of France?"}
+    ]}"#;
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(payload))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_eq!(
+        resp.headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
+        "text/event-stream"
+    );
+
+    let body = body_string(resp).await;
+    // SSE shape: chunk objects, a terminal [DONE], and the deltas reconstruct the stub answer.
+    assert!(body.contains("\"object\":\"chat.completion.chunk\""));
+    assert!(body.trim_end().ends_with("data: [DONE]"));
+    let mut content = String::new();
+    for line in body.lines().filter(|l| l.starts_with("data: ")) {
+        let payload = line.trim_start_matches("data: ");
+        if payload == "[DONE]" {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(payload).unwrap();
+        if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+            content.push_str(c);
+        }
+    }
+    assert!(content.contains("[relay-stub: no upstream configured]"));
+    assert!(content.to_lowercase().contains("paris"));
+}
+
+#[tokio::test]
+async fn streaming_request_populates_cache_for_nonstream() {
+    // A streamed stub request caches the completion, so a later identical NON-stream request is a
+    // cache hit — keeping the two surfaces consistent.
+    let state = build_dev_state();
+    let secret = seed_key(&state).await;
+    let router = app(state);
+
+    let messages = r#"[{"role":"user","content":"only one line of context here please"}]"#;
+    let stream_req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(format!(
+            r#"{{"model":"relay-stub","stream":true,"messages":{messages}}}"#
+        )))
+        .unwrap();
+    let resp = router.clone().oneshot(stream_req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let _ = body_string(resp).await;
+
+    // The follow-up non-stream request returns the stored JSON body verbatim (cache hit).
+    let json_req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(format!(
+            r#"{{"model":"relay-stub","messages":{messages}}}"#
+        )))
+        .unwrap();
+    let resp2 = router.clone().oneshot(json_req).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    assert_eq!(
+        resp2.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp2).await).unwrap();
+    assert_eq!(v["object"], "chat.completion");
+}
+
+#[tokio::test]
 async fn models_lists_stub_for_keyed_caller() {
     let state = build_dev_state();
     let secret = seed_key(&state).await;

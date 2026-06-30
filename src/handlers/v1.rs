@@ -78,6 +78,13 @@ pub async fn chat_completions(
 
     let prompt_hash = gateway::prompt_hash(&req.model, &req.messages);
 
+    // --- 3b. streaming branch (additive) -----------------------------------
+    // Only when the client asked for `stream:true`. The non-streaming path below is byte-for-byte
+    // unchanged — auth, rate limit, parse, validate, cache, and audit are all shared above.
+    if req.stream == Some(true) {
+        return stream_completion(&state, &key, &req, &prompt_hash).await;
+    }
+
     // --- 4. cache lookup ----------------------------------------------------
     match state.store.get_cache(&prompt_hash).await {
         Ok(Some(hit)) => {
@@ -204,6 +211,10 @@ async fn log_and_audit(
     completion_tokens: i64,
     cached: bool,
 ) {
+    let cost_usd = state
+        .config
+        .price_map
+        .cost(model, prompt_tokens, completion_tokens);
     let entry = RequestLog {
         id: format!("rq_{}", random_alnum(20)),
         api_key_id: key.id.clone(),
@@ -211,6 +222,7 @@ async fn log_and_audit(
         prompt_hash: prompt_hash.to_string(),
         prompt_tokens,
         completion_tokens,
+        cost_usd,
         cached,
         created_at: now_secs(),
     };
@@ -255,4 +267,105 @@ fn json_body(body: String) -> Response {
         body,
     )
         .into_response()
+}
+
+/// Serve a `stream:true` request as Server-Sent Events. Mirrors the non-streaming path's cache +
+/// audit semantics: a cache HIT re-streams the stored completion token-by-token (`cached=true`);
+/// on a MISS the stub answer is cached (so future stream/non-stream hits stay consistent) and then
+/// streamed, while a configured upstream is forwarded with `stream:true` and its SSE is passed
+/// through verbatim. Errors degrade to a `502` JSON envelope — never a `500`.
+async fn stream_completion(
+    state: &AppState,
+    key: &ApiKey,
+    req: &ChatRequest,
+    prompt_hash: &str,
+) -> Response {
+    // --- cache lookup: re-stream the stored body token-by-token ------------
+    match state.store.get_cache(prompt_hash).await {
+        Ok(Some(hit)) => {
+            let (content, prompt_tokens, completion_tokens) =
+                gateway::extract_content_and_usage(&hit.response_body);
+            log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, completion_tokens, true)
+                .await;
+            return sse_body(gateway::content_to_sse(&req.model, &content));
+        }
+        Ok(None) => {}
+        Err(e) => tracing::warn!(error = %e, "cache lookup failed — treating as miss"),
+    }
+
+    // --- miss: forward upstream (SSE passthrough), or stream the stub ------
+    match &state.config.upstream {
+        Some(upstream) => match gateway::forward_upstream_stream(&state.http, upstream, req).await {
+            Ok(resp) => {
+                // Token usage is not parsed from the passthrough stream: log the prompt estimate
+                // (completion unknown ⇒ 0). The non-streaming path still records exact upstream usage.
+                let prompt_tokens = gateway::prompt_token_estimate(&req.messages);
+                log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, 0, false).await;
+                sse_passthrough(resp)
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "upstream stream forward failed");
+                state.audit.emit(AuditEvent::warning(
+                    "relay.upstream_error",
+                    &key.id,
+                    &req.model,
+                    "upstream stream forward failed",
+                ));
+                error_response(
+                    StatusCode::BAD_GATEWAY,
+                    "upstream_error",
+                    "The configured upstream model gateway is unavailable.",
+                )
+            }
+        },
+        None => {
+            let completion = gateway::stub_completion(&req.model, &req.messages);
+            // Cache the full completion (first writer wins) so a later identical request — streaming
+            // or not — is served from cache, exactly like the non-streaming path.
+            if let Err(e) = state
+                .store
+                .put_cache(&CacheEntry {
+                    prompt_hash: prompt_hash.to_string(),
+                    model: req.model.clone(),
+                    response_body: completion.body.clone(),
+                    created_at: now_secs(),
+                })
+                .await
+            {
+                tracing::warn!(error = %e, "cache write failed (response still served)");
+            }
+            let (content, _, _) = gateway::extract_content_and_usage(&completion.body);
+            log_and_audit(
+                state,
+                key,
+                &req.model,
+                prompt_hash,
+                completion.prompt_tokens,
+                completion.completion_tokens,
+                false,
+            )
+            .await;
+            sse_body(gateway::content_to_sse(&req.model, &content))
+        }
+    }
+}
+
+/// SSE response headers (the `chat.completion.chunk` content type + no-cache) shared by both the
+/// stub/cache-hit streams and the upstream passthrough.
+fn sse_headers() -> [(header::HeaderName, &'static str); 2] {
+    [
+        (header::CONTENT_TYPE, "text/event-stream"),
+        (header::CACHE_CONTROL, "no-cache"),
+    ]
+}
+
+/// A fully-rendered SSE body (stub / cache hit) returned in one response.
+fn sse_body(body: String) -> Response {
+    (StatusCode::OK, sse_headers(), body).into_response()
+}
+
+/// Stream an upstream response's SSE body straight through to the client.
+fn sse_passthrough(resp: reqwest::Response) -> Response {
+    let body = axum::body::Body::from_stream(resp.bytes_stream());
+    (StatusCode::OK, sse_headers(), body).into_response()
 }

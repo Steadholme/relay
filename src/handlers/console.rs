@@ -17,7 +17,7 @@ use crate::auth::{self, Identity};
 use crate::config::STUB_MODEL;
 use crate::error::AppError;
 use crate::handlers::{esc, fmt_ts, html_with_csrf, page, redirect, short};
-use crate::model::{ApiKey, RequestLog, RequestStats};
+use crate::model::{ApiKey, KeyUsage, RequestLog, RequestStats};
 use crate::{now_secs, random_alnum, AppState};
 
 const KEY_ID_LEN: usize = 16;
@@ -153,11 +153,13 @@ async fn build_dashboard(
     let keys = state.store.list_api_keys(&who.subject).await.unwrap_or_default();
     let log = state.store.list_request_log(&who.subject).await.unwrap_or_default();
     let stats = state.store.request_stats(&who.subject).await.unwrap_or_default();
+    let usage = state.store.usage_by_key(&who.subject).await.unwrap_or_default();
 
     let banner = render_banner(reveal);
     let stat_grid = render_stats(state, &stats);
     let key_list = render_keys(&keys, csrf);
     let log_table = render_log(&log);
+    let usage_table = render_usage(&usage, &keys);
 
     let upstream = esc(&state.config.upstream_label());
     let model_hint = match &state.config.upstream {
@@ -180,6 +182,10 @@ async fn build_dashboard(
   <section class="card">
     <div class="card__head"><h2>Recent requests</h2></div>
     <div class="card__body--list">{log_table}</div>
+  </section>
+  <section class="card">
+    <div class="card__head"><h2>Usage &amp; cost</h2></div>
+    <div class="card__body--list">{usage_table}</div>
   </section>
   <div>
     <section class="card">
@@ -214,6 +220,7 @@ async fn build_dashboard(
         banner = banner,
         stat_grid = stat_grid,
         log_table = log_table,
+        usage_table = usage_table,
         key_list = key_list,
         csrf = esc(csrf),
         upstream = upstream,
@@ -247,13 +254,59 @@ fn render_stats(state: &AppState, stats: &RequestStats) -> String {
   <div class="stat"><div class="stat__num">{total}</div><div class="stat__label">Total requests</div></div>
   <div class="stat"><div class="stat__num">{cached}</div><div class="stat__label">Cache hits</div></div>
   <div class="stat"><div class="stat__num">{rate}%</div><div class="stat__label">Hit rate</div></div>
+  <div class="stat"><div class="stat__num">{tokens}</div><div class="stat__label">Tokens (p+c)</div></div>
+  <div class="stat"><div class="stat__num">${cost:.4}</div><div class="stat__label">Est. cost</div></div>
   <div class="stat"><div class="stat__num {up_class}">{up_label}</div><div class="stat__label">Mode</div></div>
 </div>"##,
         total = stats.total,
         cached = stats.cached,
         rate = stats.hit_rate_pct(),
+        tokens = stats.prompt_tokens + stats.completion_tokens,
+        cost = stats.cost_usd,
         up_class = up_class,
         up_label = up_label,
+    )
+}
+
+/// Per-key usage + estimated-cost table. Key ids are mapped back to their human names from the
+/// caller's key list; cost is shown only as an estimate (it is `$0.0000` until `RELAY_PRICE_MAP`
+/// is configured). All text is HTML-escaped.
+fn render_usage(usage: &[KeyUsage], keys: &[ApiKey]) -> String {
+    if usage.is_empty() {
+        return "<div class=\"log-empty\">No usage yet. Per-key token totals and estimated cost will appear here.</div>".to_string();
+    }
+    let name_of = |id: &str| -> String {
+        keys.iter()
+            .find(|k| k.id == id)
+            .map(|k| k.name.clone())
+            .unwrap_or_else(|| id.to_string())
+    };
+    let rows = usage
+        .iter()
+        .map(|u| {
+            format!(
+                r##"<tr>
+  <td class="usage__key">{name} <span class="key-item__meta"><code>{id}</code></span></td>
+  <td class="log__tokens">{requests}</td>
+  <td class="log__tokens">{ptok} / {ctok}</td>
+  <td class="usage__cost">${cost:.4}</td>
+</tr>"##,
+                name = esc(&name_of(&u.api_key_id)),
+                id = esc(&u.api_key_id),
+                requests = u.requests,
+                ptok = u.prompt_tokens,
+                ctok = u.completion_tokens,
+                cost = u.cost_usd,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    format!(
+        r##"<table class="log-table">
+  <thead><tr><th>Key</th><th>Requests</th><th>Tokens (p/c)</th><th>Est. cost</th></tr></thead>
+  <tbody>{rows}</tbody>
+</table>"##,
+        rows = rows,
     )
 }
 

@@ -23,8 +23,10 @@ pub struct ChatMessage {
     pub content: String,
 }
 
-/// An inbound `POST /v1/chat/completions` body. Only the fields Relay acts on are typed; `stream`
-/// is accepted but IGNORED (we always answer non-streaming, which OpenAI clients tolerate).
+/// An inbound `POST /v1/chat/completions` body. Only the fields Relay acts on are typed. When
+/// `stream` is `true` the handler answers as Server-Sent Events (OpenAI `chat.completion.chunk`
+/// deltas); otherwise it answers with a single non-streaming `chat.completion` JSON exactly as
+/// before.
 #[derive(Clone, Debug, Deserialize)]
 pub struct ChatRequest {
     pub model: String,
@@ -194,6 +196,113 @@ pub fn stub_model() -> &'static str {
 }
 
 // ---------------------------------------------------------------------------
+// Streaming (Server-Sent Events)
+// ---------------------------------------------------------------------------
+
+/// Pull the assistant `content` and the `usage` token counts out of a full `chat.completion` JSON
+/// body (a cached row or a freshly built stub). Missing fields degrade to empty / `0` rather than
+/// erroring, so a streamed cache hit never 500s.
+pub fn extract_content_and_usage(body: &str) -> (String, i64, i64) {
+    match serde_json::from_str::<serde_json::Value>(body) {
+        Ok(v) => {
+            let content = v["choices"][0]["message"]["content"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string();
+            let prompt_tokens = v["usage"]["prompt_tokens"].as_i64().unwrap_or(0);
+            let completion_tokens = v["usage"]["completion_tokens"].as_i64().unwrap_or(0);
+            (content, prompt_tokens, completion_tokens)
+        }
+        Err(_) => (String::new(), 0, 0),
+    }
+}
+
+/// Render a complete OpenAI-style SSE stream for an already-known `content` string: a first chunk
+/// carrying the assistant `role`, one `delta.content` chunk per whitespace-delimited token (so a
+/// streaming client surfaces the answer token-by-token and the concatenated deltas reproduce
+/// `content` byte-for-byte), a final `finish_reason:"stop"` chunk, and the terminating
+/// `data: [DONE]`. Deterministic — used for the stub and for streamed cache hits.
+pub fn content_to_sse(model: &str, content: &str) -> String {
+    let id = format!("chatcmpl-{}", random_alnum(24));
+    let created = now_secs();
+    let mut out = String::new();
+    out.push_str(&sse_chunk(&id, created, model, json!({ "role": "assistant" }), None));
+    // `split_inclusive(' ')` keeps each token's trailing space, so concatenation is lossless even
+    // across newlines; an empty answer simply emits no content chunks.
+    for token in content.split_inclusive(' ') {
+        out.push_str(&sse_chunk(&id, created, model, json!({ "content": token }), None));
+    }
+    out.push_str(&sse_chunk(&id, created, model, json!({}), Some("stop")));
+    out.push_str("data: [DONE]\n\n");
+    out
+}
+
+/// One `data: {chunk}\n\n` SSE event with the `chat.completion.chunk` envelope.
+fn sse_chunk(
+    id: &str,
+    created: i64,
+    model: &str,
+    delta: serde_json::Value,
+    finish_reason: Option<&str>,
+) -> String {
+    let obj = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [{
+            "index": 0,
+            "delta": delta,
+            "finish_reason": finish_reason,
+        }],
+    });
+    format!("data: {obj}\n\n")
+}
+
+/// Forward a streaming request to the configured upstream (`stream:true`) and return the live
+/// response so the handler can pass its SSE body straight through to the client. The client `model`
+/// is rewritten via the upstream model map, exactly like [`forward_upstream`]. A connect failure or
+/// non-2xx status is surfaced as [`GatewayError`] BEFORE any bytes are streamed (so the handler can
+/// still answer `502`); once streaming begins the status is already committed.
+pub async fn forward_upstream_stream(
+    client: &reqwest::Client,
+    upstream: &Upstream,
+    req: &ChatRequest,
+) -> Result<reqwest::Response, GatewayError> {
+    let upstream_model = upstream.map_model(&req.model);
+    let mut payload = json!({
+        "model": upstream_model,
+        "messages": req.messages,
+        "stream": true,
+    });
+    if let Some(t) = req.temperature {
+        payload["temperature"] = json!(t);
+    }
+    if let Some(m) = req.max_tokens {
+        payload["max_tokens"] = json!(m);
+    }
+
+    let mut request = client.post(&upstream.url).json(&payload);
+    if !upstream.key.is_empty() {
+        request = request.bearer_auth(&upstream.key);
+    }
+
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+    let status = resp.status();
+    if !status.is_success() {
+        let text = resp.text().await.unwrap_or_default();
+        return Err(GatewayError::Upstream(format!(
+            "upstream returned {status}: {}",
+            text.chars().take(200).collect::<String>()
+        )));
+    }
+    Ok(resp)
+}
+
+// ---------------------------------------------------------------------------
 // Extractive stub helpers
 // ---------------------------------------------------------------------------
 
@@ -358,5 +467,55 @@ mod tests {
         let v: serde_json::Value = serde_json::from_str(&c.body).unwrap();
         let content = v["choices"][0]["message"]["content"].as_str().unwrap();
         assert!(content.contains("deterministic extractive stub"));
+    }
+
+    #[test]
+    fn sse_reconstructs_content_and_terminates() {
+        let content = "Hello there, general kenobi.\nA new line too.";
+        let sse = content_to_sse("relay-stub", content);
+        // Terminates with [DONE].
+        assert!(sse.trim_end().ends_with("data: [DONE]"));
+
+        // Parse each `data:` chunk; the role chunk first, deltas reconstruct the content exactly,
+        // and the final chunk carries finish_reason="stop".
+        let mut rebuilt = String::new();
+        let mut saw_role = false;
+        let mut saw_stop = false;
+        for line in sse.lines().filter(|l| l.starts_with("data: ")) {
+            let payload = line.trim_start_matches("data: ");
+            if payload == "[DONE]" {
+                continue;
+            }
+            let v: serde_json::Value = serde_json::from_str(payload).unwrap();
+            assert_eq!(v["object"], "chat.completion.chunk");
+            let delta = &v["choices"][0]["delta"];
+            if delta["role"] == "assistant" {
+                saw_role = true;
+            }
+            if let Some(c) = delta["content"].as_str() {
+                rebuilt.push_str(c);
+            }
+            if v["choices"][0]["finish_reason"] == "stop" {
+                saw_stop = true;
+            }
+        }
+        assert!(saw_role, "first chunk must announce the assistant role");
+        assert!(saw_stop, "a chunk must carry finish_reason=stop");
+        assert_eq!(rebuilt, content, "concatenated deltas must reproduce the content");
+    }
+
+    #[test]
+    fn extract_content_and_usage_reads_completion() {
+        let messages = vec![
+            msg("system", "Paris is the capital of France."),
+            msg("user", "What is the capital of France?"),
+        ];
+        let c = stub_completion("relay-stub", &messages);
+        let (content, pt, ct) = extract_content_and_usage(&c.body);
+        assert!(content.to_lowercase().contains("paris"));
+        assert_eq!(pt, c.prompt_tokens);
+        assert_eq!(ct, c.completion_tokens);
+        // Garbage body degrades to empty / zero, never panics.
+        assert_eq!(extract_content_and_usage("not json"), (String::new(), 0, 0));
     }
 }

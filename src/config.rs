@@ -52,6 +52,41 @@ impl Upstream {
     }
 }
 
+/// Per-million-token price for one model (`prompt` = input tokens, `completion` = output tokens),
+/// in USD. Used only to estimate the cost shown on the console — never to gate a request.
+#[derive(Clone, Copy, Debug)]
+pub struct Price {
+    pub prompt_per_1m: f64,
+    pub completion_per_1m: f64,
+}
+
+/// Optional `client-model -> price` table (`RELAY_PRICE_MAP`). Empty by default, so every model
+/// costs `0` and the cost column simply reads `$0.0000` until prices are configured. The estimate
+/// is purely informational and additive — it never affects auth, caching, or rate limiting.
+#[derive(Clone, Debug, Default)]
+pub struct PriceMap {
+    prices: HashMap<String, Price>,
+}
+
+impl PriceMap {
+    /// Estimated USD cost of one request for `model` given its token counts. Unknown models (and
+    /// the default empty map) cost `0`.
+    pub fn cost(&self, model: &str, prompt_tokens: i64, completion_tokens: i64) -> f64 {
+        match self.prices.get(model) {
+            Some(p) => {
+                (prompt_tokens as f64 / 1_000_000.0) * p.prompt_per_1m
+                    + (completion_tokens as f64 / 1_000_000.0) * p.completion_per_1m
+            }
+            None => 0.0,
+        }
+    }
+
+    /// Whether any price is configured (the console hides the cost column when none is).
+    pub fn is_empty(&self) -> bool {
+        self.prices.is_empty()
+    }
+}
+
 /// Runtime configuration. Cheap to clone; shared read-only behind `Arc`.
 #[derive(Clone, Debug)]
 pub struct Config {
@@ -65,6 +100,9 @@ pub struct Config {
     pub rate_capacity: f64,
     /// Per-key token-bucket refill rate, tokens/second (`RELAY_RATE_REFILL_PER_SEC`).
     pub rate_refill_per_sec: f64,
+    /// Optional per-model price table (`RELAY_PRICE_MAP`) for the console cost estimate. Empty by
+    /// default (every model costs `0`).
+    pub price_map: PriceMap,
 }
 
 impl Config {
@@ -76,6 +114,7 @@ impl Config {
             upstream: None,
             rate_capacity: DEFAULT_RATE_CAPACITY,
             rate_refill_per_sec: DEFAULT_RATE_REFILL_PER_SEC,
+            price_map: PriceMap::default(),
         }
     }
 
@@ -108,6 +147,9 @@ impl Config {
             if v > 0.0 {
                 config.rate_refill_per_sec = v;
             }
+        }
+        if let Some(spec) = env_nonempty("RELAY_PRICE_MAP") {
+            config.price_map = parse_price_map(&spec);
         }
         config
     }
@@ -145,6 +187,42 @@ fn parse_model_map(spec: &str) -> HashMap<String, String> {
     map
 }
 
+/// Parse a `model=prompt/completion,...` price spec (USD per 1M tokens) into a [`PriceMap`].
+/// Blank/garbled entries are skipped, so a malformed env var degrades to "no price" rather than
+/// failing startup. Example: `gpt-4o=2.5/10,relay-stub=0/0`.
+fn parse_price_map(spec: &str) -> PriceMap {
+    let mut prices = HashMap::new();
+    for pair in spec.split(',') {
+        let pair = pair.trim();
+        if pair.is_empty() {
+            continue;
+        }
+        let Some((model, rates)) = pair.split_once('=') else {
+            continue;
+        };
+        let model = model.trim();
+        let Some((p, c)) = rates.split_once('/') else {
+            continue;
+        };
+        let (Ok(prompt_per_1m), Ok(completion_per_1m)) =
+            (p.trim().parse::<f64>(), c.trim().parse::<f64>())
+        else {
+            continue;
+        };
+        if model.is_empty() || prompt_per_1m < 0.0 || completion_per_1m < 0.0 {
+            continue;
+        }
+        prices.insert(
+            model.to_string(),
+            Price {
+                prompt_per_1m,
+                completion_per_1m,
+            },
+        );
+    }
+    PriceMap { prices }
+}
+
 /// Read an env var, returning `None` when unset OR empty (empty never clobbers a default).
 pub fn env_nonempty(key: &str) -> Option<String> {
     match std::env::var(key) {
@@ -177,5 +255,25 @@ mod tests {
         assert_eq!(u.map_model("alias"), "real");
         assert_eq!(u.map_model("other"), "other");
         assert_eq!(u.advertised_models(), vec!["alias".to_string()]);
+    }
+
+    #[test]
+    fn price_map_parses_and_estimates_cost() {
+        let pm = parse_price_map("gpt-4o=2.5/10, free=0/0 ,,bad,nope=x/y,half=1/2");
+        assert!(!pm.is_empty());
+        // 1M prompt + 1M completion of gpt-4o = 2.5 + 10 = 12.5 USD.
+        assert!((pm.cost("gpt-4o", 1_000_000, 1_000_000) - 12.5).abs() < 1e-9);
+        // Known model with zero price, and an unknown model, both cost 0.
+        assert_eq!(pm.cost("free", 1_000_000, 1_000_000), 0.0);
+        assert_eq!(pm.cost("unknown", 1_000_000, 1_000_000), 0.0);
+        // Garbage entries were skipped; only the three valid models survive.
+        assert!((pm.cost("half", 1_000_000, 1_000_000) - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn empty_price_map_costs_zero() {
+        let pm = PriceMap::default();
+        assert!(pm.is_empty());
+        assert_eq!(pm.cost("anything", 9_999, 9_999), 0.0);
     }
 }
