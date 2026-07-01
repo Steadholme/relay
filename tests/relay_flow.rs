@@ -198,6 +198,87 @@ async fn models_lists_stub_for_keyed_caller() {
     assert_eq!(v["object"], "list");
     assert_eq!(v["data"][0]["id"], "relay-stub");
     assert_eq!(v["data"][0]["owned_by"], "relay");
+    // The embeddings stub model is advertised alongside the chat stub model.
+    let ids: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
+    assert!(ids.contains(&"relay-embed-stub"), "models must advertise the embeddings stub");
+}
+
+#[tokio::test]
+async fn embeddings_requires_a_key() {
+    let state = build_dev_state();
+    let req = Request::post("/v1/embeddings")
+        .header("content-type", "application/json")
+        .body(Body::from(r#"{"model":"relay-embed-stub","input":"hi"}"#))
+        .unwrap();
+    let resp = app(state).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
+    assert_eq!(
+        resp.headers().get(axum::http::header::WWW_AUTHENTICATE).unwrap(),
+        "Bearer"
+    );
+}
+
+#[tokio::test]
+async fn embeddings_stub_shape_and_determinism() {
+    let state = build_dev_state();
+    let secret = seed_key(&state).await;
+    let router = app(state);
+
+    // A batch (array) input returns one embedding per element, in order.
+    let batch = Request::post("/v1/embeddings")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(
+            r#"{"model":"relay-embed-stub","input":["the quick brown fox","a second sentence"]}"#,
+        ))
+        .unwrap();
+    let resp = router.clone().oneshot(batch).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["object"], "list");
+    assert_eq!(v["model"], "relay-embed-stub");
+    let data = v["data"].as_array().unwrap();
+    assert_eq!(data.len(), 2);
+    assert_eq!(data[0]["object"], "embedding");
+    assert_eq!(data[0]["index"], 0);
+    assert_eq!(data[1]["index"], 1);
+    let dim = data[0]["embedding"].as_array().unwrap().len();
+    assert_eq!(dim, 256);
+    assert_eq!(
+        v["usage"]["total_tokens"].as_i64().unwrap(),
+        v["usage"]["prompt_tokens"].as_i64().unwrap()
+    );
+
+    // Determinism: a single-string request for the same text reproduces the batch's first vector.
+    let single = Request::post("/v1/embeddings")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(r#"{"model":"relay-embed-stub","input":"the quick brown fox"}"#))
+        .unwrap();
+    let resp2 = router.clone().oneshot(single).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::OK);
+    let v2: serde_json::Value = serde_json::from_str(&body_string(resp2).await).unwrap();
+    assert_eq!(v2["data"][0]["embedding"], data[0]["embedding"]);
+}
+
+#[tokio::test]
+async fn embeddings_rejects_empty_input() {
+    let state = build_dev_state();
+    let secret = seed_key(&state).await;
+    let req = Request::post("/v1/embeddings")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(r#"{"model":"relay-embed-stub","input":[]}"#))
+        .unwrap();
+    let resp = app(state).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["error"]["type"], "invalid_request_error");
 }
 
 #[tokio::test]

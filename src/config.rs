@@ -17,6 +17,10 @@ pub const DEFAULT_PUBLIC_BASE_URL: &str = "https://ai.w33d.xyz";
 /// The synthetic model the stub serves (and advertises on `/v1/models`) when no upstream is set.
 pub const STUB_MODEL: &str = "relay-stub";
 
+/// The synthetic EMBEDDINGS model the offline stub serves (and advertises on `/v1/models`) when no
+/// upstream is set — a deterministic, purely local feature-hashing embedding.
+pub const EMBEDDING_STUB_MODEL: &str = "relay-embed-stub";
+
 /// Hard cap on how many request-log rows the console renders.
 pub const LOG_LIMIT: usize = 50;
 
@@ -53,6 +57,17 @@ impl Upstream {
         let mut v: Vec<String> = self.model_map.keys().cloned().collect();
         v.sort();
         v
+    }
+
+    /// The upstream embeddings endpoint URL, derived from the configured chat-completions [`url`]
+    /// by the OpenAI convention (`.../v1/chat/completions` -> `.../v1/embeddings`). When the URL
+    /// does not carry the `/chat/completions` suffix it is used verbatim (already an embeddings
+    /// endpoint, or a proxy that routes by body).
+    pub fn embeddings_url(&self) -> String {
+        match self.url.strip_suffix("/chat/completions") {
+            Some(base) => format!("{base}/embeddings"),
+            None => self.url.clone(),
+        }
     }
 }
 

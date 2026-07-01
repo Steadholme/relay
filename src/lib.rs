@@ -68,6 +68,7 @@ pub fn app(state: AppState) -> Router {
         .route("/keys/{id}/budget", post(handlers::console::set_budget))
         // --- public OpenAI-compatible gateway (own bearer-key auth) ---
         .route("/v1/chat/completions", post(handlers::v1::chat_completions))
+        .route("/v1/embeddings", post(handlers::v1::embeddings))
         .route("/v1/models", get(handlers::v1::list_models))
         // Reject a forged gateway identity (spoofed X-Auth-* from a rogue in-network peer):
         // when GATEWAY_HMAC_KEY is set, an injected identity MUST carry a valid X-Auth-Sig.

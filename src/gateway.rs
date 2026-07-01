@@ -11,9 +11,12 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
 
-use crate::config::{Upstream, STUB_MODEL};
+use crate::config::{Upstream, EMBEDDING_STUB_MODEL, STUB_MODEL};
 use crate::now_secs;
 use crate::random_alnum;
+
+/// Dimensionality of the deterministic offline stub embedding (the feature-hashing bucket count).
+pub const EMBEDDING_DIM: usize = 256;
 
 /// One chat message (`role` is `system` | `user` | `assistant`; `content` is plain text).
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -218,6 +221,181 @@ pub async fn forward_upstream(
 /// The model name to record / advertise for stub mode.
 pub fn stub_model() -> &'static str {
     STUB_MODEL
+}
+
+/// The embeddings model name to record / advertise for stub mode.
+pub fn embedding_stub_model() -> &'static str {
+    EMBEDDING_STUB_MODEL
+}
+
+// ---------------------------------------------------------------------------
+// Embeddings (`POST /v1/embeddings`)
+// ---------------------------------------------------------------------------
+
+/// The `input` field of an embeddings request: a single string OR an array of strings (OpenAI
+/// accepts both). Deserialized untagged — a JSON string becomes [`Single`], a JSON array becomes
+/// [`Batch`].
+#[derive(Clone, Debug, Deserialize)]
+#[serde(untagged)]
+pub enum EmbeddingInput {
+    Single(String),
+    Batch(Vec<String>),
+}
+
+impl EmbeddingInput {
+    /// Normalize to the list form (a single string becomes a one-element batch).
+    pub fn into_vec(self) -> Vec<String> {
+        match self {
+            EmbeddingInput::Single(s) => vec![s],
+            EmbeddingInput::Batch(v) => v,
+        }
+    }
+}
+
+/// An inbound `POST /v1/embeddings` body. Only the fields Relay acts on are typed.
+#[derive(Clone, Debug, Deserialize)]
+pub struct EmbeddingRequest {
+    pub model: String,
+    pub input: EmbeddingInput,
+}
+
+/// The result of serving one embeddings request: the full `list`-of-`embedding` JSON to return,
+/// plus the prompt-token count for the request log.
+#[derive(Clone, Debug)]
+pub struct Embeddings {
+    pub body: String,
+    pub prompt_tokens: i64,
+}
+
+/// Deterministic request identity for the embeddings log row: lowercase-hex SHA-256 of the model
+/// and every input, separated by a control byte so distinct inputs can never collide by
+/// concatenation. Never carries the raw text into the log (only the hash is stored).
+pub fn embedding_hash(model: &str, inputs: &[String]) -> String {
+    let mut h = Sha256::new();
+    h.update(model.as_bytes());
+    h.update([0x1e]); // record separator
+    for s in inputs {
+        h.update(s.as_bytes());
+        h.update([0x1e]);
+    }
+    hex::encode(h.finalize())
+}
+
+/// The deterministic OFFLINE stub embedding for one text: a purely-local, fixed-dimension
+/// feature-hashing (hashing-trick) bag-of-words vector, L2-normalized. Every token is lowercased,
+/// SHA-256 hashed, mapped into one of [`EMBEDDING_DIM`] buckets with a hash-derived sign, and
+/// accumulated; the result is L2-normalized so cosine similarity is well defined. Fully stable and
+/// reproducible with no network — the embeddings analogue of the chat stub. Empty / token-free text
+/// yields the zero vector (norm 0, left unnormalized).
+pub fn stub_embedding(text: &str) -> Vec<f32> {
+    let mut vec = vec![0f32; EMBEDDING_DIM];
+    for token in embed_tokens(text) {
+        let digest = Sha256::digest(token.as_bytes());
+        // Bucket index from the first 4 bytes; sign from the low bit of the 5th byte.
+        let idx = u32::from_le_bytes([digest[0], digest[1], digest[2], digest[3]]) as usize
+            % EMBEDDING_DIM;
+        let sign = if digest[4] & 1 == 0 { 1.0 } else { -1.0 };
+        vec[idx] += sign;
+    }
+    l2_normalize(&mut vec);
+    vec
+}
+
+/// Build the deterministic OFFLINE embeddings response for a batch of inputs. Shape is exactly
+/// OpenAI's `{ object:"list", data:[{object:"embedding", index, embedding:[f32...]}], model, usage }`.
+pub fn stub_embeddings(model: &str, inputs: &[String]) -> Embeddings {
+    let prompt_tokens: i64 = inputs.iter().map(|s| approx_tokens(s)).sum();
+    let data: Vec<serde_json::Value> = inputs
+        .iter()
+        .enumerate()
+        .map(|(i, s)| {
+            json!({
+                "object": "embedding",
+                "index": i,
+                "embedding": stub_embedding(s),
+            })
+        })
+        .collect();
+    let body = json!({
+        "object": "list",
+        "data": data,
+        "model": model,
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "total_tokens": prompt_tokens
+        }
+    })
+    .to_string();
+    Embeddings {
+        body,
+        prompt_tokens,
+    }
+}
+
+/// Forward an embeddings request to the configured upstream OpenAI-compatible endpoint (derived
+/// from the chat URL via [`Upstream::embeddings_url`]) and return its verbatim response. The client
+/// `model` is rewritten via the upstream model map. Token count comes from the upstream `usage`
+/// when present, else is estimated.
+pub async fn forward_upstream_embeddings(
+    client: &reqwest::Client,
+    upstream: &Upstream,
+    model: &str,
+    inputs: &[String],
+) -> Result<Embeddings, GatewayError> {
+    let upstream_model = upstream.map_model(model);
+    let payload = json!({ "model": upstream_model, "input": inputs });
+
+    let mut request = client.post(upstream.embeddings_url()).json(&payload);
+    if !upstream.key.is_empty() {
+        request = request.bearer_auth(&upstream.key);
+    }
+
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+    if !status.is_success() {
+        return Err(GatewayError::Upstream(format!(
+            "upstream returned {status}: {}",
+            text.chars().take(200).collect::<String>()
+        )));
+    }
+
+    let prompt_tokens = match serde_json::from_str::<serde_json::Value>(&text) {
+        Ok(v) => v["usage"]["prompt_tokens"]
+            .as_i64()
+            .unwrap_or_else(|| inputs.iter().map(|s| approx_tokens(s)).sum()),
+        Err(e) => return Err(GatewayError::Upstream(format!("invalid upstream JSON: {e}"))),
+    };
+
+    Ok(Embeddings {
+        body: text,
+        prompt_tokens,
+    })
+}
+
+/// Lowercased alphanumeric tokens of `text` (the bag-of-words basis for the stub embedding).
+fn embed_tokens(text: &str) -> Vec<String> {
+    text.split(|c: char| !c.is_alphanumeric())
+        .filter(|w| !w.is_empty())
+        .map(|w| w.to_ascii_lowercase())
+        .collect()
+}
+
+/// L2-normalize a vector in place. A zero vector (norm 0, e.g. empty text) is left untouched so no
+/// division by zero occurs.
+fn l2_normalize(vec: &mut [f32]) {
+    let norm = vec.iter().map(|x| x * x).sum::<f32>().sqrt();
+    if norm > 0.0 {
+        for x in vec.iter_mut() {
+            *x /= norm;
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -551,6 +729,60 @@ mod tests {
         assert!(saw_role, "first chunk must announce the assistant role");
         assert!(saw_stop, "a chunk must carry finish_reason=stop");
         assert_eq!(rebuilt, content, "concatenated deltas must reproduce the content");
+    }
+
+    #[test]
+    fn stub_embedding_is_deterministic_and_normalized() {
+        let a = stub_embedding("The quick brown fox");
+        let b = stub_embedding("The quick brown fox");
+        // Determinism: identical text -> byte-identical vector.
+        assert_eq!(a, b);
+        // Fixed dimensionality.
+        assert_eq!(a.len(), EMBEDDING_DIM);
+        // L2-normalized (unit length) for non-empty text.
+        let norm = a.iter().map(|x| x * x).sum::<f32>().sqrt();
+        assert!((norm - 1.0).abs() < 1e-5, "expected unit norm, got {norm}");
+        // Different text -> different vector.
+        let c = stub_embedding("a completely different sentence entirely");
+        assert_ne!(a, c);
+        // Case / punctuation fold to the same tokens -> identical vector.
+        assert_eq!(stub_embedding("HELLO, world!"), stub_embedding("hello world"));
+    }
+
+    #[test]
+    fn stub_embedding_empty_is_zero_vector() {
+        let z = stub_embedding("");
+        assert_eq!(z.len(), EMBEDDING_DIM);
+        assert!(z.iter().all(|x| *x == 0.0));
+    }
+
+    #[test]
+    fn stub_embeddings_response_shape_is_openai_compatible() {
+        let inputs = vec!["first text".to_string(), "second text".to_string()];
+        let e = stub_embeddings("relay-embed-stub", &inputs);
+        let v: serde_json::Value = serde_json::from_str(&e.body).unwrap();
+        assert_eq!(v["object"], "list");
+        assert_eq!(v["model"], "relay-embed-stub");
+        let data = v["data"].as_array().unwrap();
+        assert_eq!(data.len(), 2);
+        assert_eq!(data[0]["object"], "embedding");
+        assert_eq!(data[0]["index"], 0);
+        assert_eq!(data[1]["index"], 1);
+        assert_eq!(data[0]["embedding"].as_array().unwrap().len(), EMBEDDING_DIM);
+        assert_eq!(
+            v["usage"]["total_tokens"].as_i64().unwrap(),
+            v["usage"]["prompt_tokens"].as_i64().unwrap()
+        );
+        assert_eq!(v["usage"]["prompt_tokens"].as_i64().unwrap(), e.prompt_tokens);
+        assert!(e.prompt_tokens > 0);
+    }
+
+    #[test]
+    fn embedding_input_accepts_string_and_array() {
+        let single: EmbeddingInput = serde_json::from_str(r#""just one""#).unwrap();
+        assert_eq!(single.into_vec(), vec!["just one".to_string()]);
+        let batch: EmbeddingInput = serde_json::from_str(r#"["a","b"]"#).unwrap();
+        assert_eq!(batch.into_vec(), vec!["a".to_string(), "b".to_string()]);
     }
 
     #[test]

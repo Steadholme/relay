@@ -19,7 +19,7 @@ use axum::Json;
 use serde_json::json;
 
 use crate::audit::AuditEvent;
-use crate::gateway::{self, ChatRequest, Completion};
+use crate::gateway::{self, ChatRequest, Completion, EmbeddingRequest};
 use crate::model::{ApiKey, CacheEntry, RequestLog};
 use crate::{now_secs, random_alnum, AppState};
 
@@ -155,6 +155,102 @@ pub async fn chat_completions(
     json_body(response_body)
 }
 
+/// `POST /v1/embeddings` (OpenAI-compatible) — the audited, rate-limited embeddings endpoint.
+///
+/// Shares the SAME pipeline as `chat_completions`: own bearer-key auth, per-key rate limit,
+/// per-key monthly budget, request-log row, and non-blocking `relay.request` audit event. With no
+/// upstream configured it serves a DETERMINISTIC offline stub embedding (local feature-hashing,
+/// L2-normalized); when an upstream is configured it forwards verbatim. Embeddings are not cached
+/// (each vector is cheap + deterministic locally, and passthrough usage is authoritative).
+pub async fn embeddings(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Bytes,
+) -> Response {
+    // --- 1. own bearer-key auth --------------------------------------------
+    let key = match authenticate(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+
+    // --- 2. per-key rate limit ---------------------------------------------
+    if !state.rate.allow(&key.id) {
+        state.audit.emit(AuditEvent::warning(
+            "relay.rate_limited",
+            &key.id,
+            "embeddings",
+            "per-key token bucket empty",
+        ));
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+            "Rate limit exceeded for this API key. Slow down and retry.",
+        );
+    }
+
+    // --- 2b. per-key monthly budget ----------------------------------------
+    if let Some(resp) = enforce_budget(&state, &key).await {
+        return resp;
+    }
+
+    // --- 3. parse + validate the OpenAI request body -----------------------
+    let req: EmbeddingRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("Malformed request body: {e}"),
+            )
+        }
+    };
+    if req.model.trim().is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "`model` is required.",
+        );
+    }
+    let inputs = req.input.into_vec();
+    if inputs.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "`input` must contain at least one string.",
+        );
+    }
+
+    // --- 4. serve: forward upstream, or synthesize the offline stub --------
+    let embeddings = match &state.config.upstream {
+        Some(upstream) => {
+            match gateway::forward_upstream_embeddings(&state.http, upstream, &req.model, &inputs)
+                .await
+            {
+                Ok(e) => e,
+                Err(e) => {
+                    tracing::warn!(error = %e, "upstream embeddings forward failed");
+                    state.audit.emit(AuditEvent::warning(
+                        "relay.upstream_error",
+                        &key.id,
+                        &req.model,
+                        "upstream embeddings forward failed",
+                    ));
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_error",
+                        "The configured upstream model gateway is unavailable.",
+                    );
+                }
+            }
+        }
+        None => gateway::stub_embeddings(&req.model, &inputs),
+    };
+
+    let prompt_hash = gateway::embedding_hash(&req.model, &inputs);
+    log_and_audit(&state, &key, &req.model, &prompt_hash, embeddings.prompt_tokens, 0, false).await;
+    json_body(embeddings.body)
+}
+
 /// `GET /v1/models` — list the models this gateway serves (public path; requires a valid key).
 pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = authenticate(&state, &headers).await {
@@ -163,8 +259,12 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
     let created = now_secs();
     let names: Vec<String> = match &state.config.upstream {
         Some(u) if !u.advertised_models().is_empty() => u.advertised_models(),
-        // Stub mode (or an upstream with no rewrite map): advertise the synthetic stub model.
-        _ => vec![gateway::stub_model().to_string()],
+        // Stub mode (or an upstream with no rewrite map): advertise the synthetic chat + embeddings
+        // stub models.
+        _ => vec![
+            gateway::stub_model().to_string(),
+            gateway::embedding_stub_model().to_string(),
+        ],
     };
     let data: Vec<serde_json::Value> = names
         .iter()
