@@ -43,6 +43,9 @@ rand = "0.8"
 # the cache key is sha256(model+messages). RustCrypto — pure Rust, no OpenSSL. `hex` renders it.
 sha2 = "0.10"
 hex = "0.4"
+# HMAC-SHA256 verification of the gateway-injected identity signature (X-Auth-Sig). Shared
+# primitive with the rest of the estate; the canonical message matches Sluice's Go signer.
+hmac = "0.12"
 # Upstream OpenAI-compatible forwarding. rustls (NO OpenSSL), JSON helpers, and `stream` for
 # passing an upstream's SSE body straight through to a streaming client. default-features off so
 # no native-tls/openssl is dragged in — the binary stays glibc-only, matching the estate posture.

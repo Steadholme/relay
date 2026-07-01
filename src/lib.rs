@@ -68,7 +68,28 @@ pub fn app(state: AppState) -> Router {
         // --- public OpenAI-compatible gateway (own bearer-key auth) ---
         .route("/v1/chat/completions", post(handlers::v1::chat_completions))
         .route("/v1/models", get(handlers::v1::list_models))
+        // Reject a forged gateway identity (spoofed X-Auth-* from a rogue in-network peer):
+        // when GATEWAY_HMAC_KEY is set, an injected identity MUST carry a valid X-Auth-Sig.
+        // No-op when the key is unset or no identity is present (/v1 public / healthz / dev).
+        .layer(axum::middleware::from_fn(require_gateway_sig))
         .with_state(state)
+}
+
+/// Middleware enforcing [`auth::gateway_identity_ok`] — 401 on a missing/invalid signature.
+async fn require_gateway_sig(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if auth::gateway_identity_ok(req.headers()) {
+        next.run(req).await
+    } else {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            "invalid or missing gateway identity signature",
+        )
+            .into_response()
+    }
 }
 
 /// Construct dev state: dev [`Config`] (no upstream — stub mode), an empty [`InMemoryStore`], a
