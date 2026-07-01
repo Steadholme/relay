@@ -33,6 +33,11 @@ pub trait Store: Send + Sync {
     /// Insert a freshly minted API key (only the hash is stored).
     async fn create_api_key(&self, key: &ApiKey) -> Result<(), StoreError>;
 
+    /// Idempotently insert-or-update a key BY ID — used to seed internal service keys at boot.
+    /// On id conflict it refreshes the hash/name/owner and clears any revocation, so re-running
+    /// at every startup is safe and a rotated secret is picked up.
+    async fn upsert_api_key(&self, key: &ApiKey) -> Result<(), StoreError>;
+
     /// A user's keys, newest-first (for the console list/revoke view; the hash is never shown).
     async fn list_api_keys(&self, owner_sub: &str) -> Result<Vec<ApiKey>, StoreError>;
 
@@ -109,6 +114,15 @@ impl Store for InMemoryStore {
             .lock()
             .expect("api_keys lock poisoned")
             .push(key.clone());
+        Ok(())
+    }
+
+    async fn upsert_api_key(&self, key: &ApiKey) -> Result<(), StoreError> {
+        let mut keys = self.api_keys.lock().expect("api_keys lock poisoned");
+        match keys.iter_mut().find(|k| k.id == key.id) {
+            Some(existing) => *existing = key.clone(),
+            None => keys.push(key.clone()),
+        }
         Ok(())
     }
 
@@ -357,6 +371,25 @@ impl Store for PgStore {
         sqlx::query(
             "INSERT INTO api_keys (id, name, key_hash, owner_sub, created_at, revoked_at) \
              VALUES ($1, $2, $3, $4, $5, $6)",
+        )
+        .bind(&key.id)
+        .bind(&key.name)
+        .bind(&key.key_hash)
+        .bind(&key.owner_sub)
+        .bind(key.created_at)
+        .bind(key.revoked_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn upsert_api_key(&self, key: &ApiKey) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO api_keys (id, name, key_hash, owner_sub, created_at, revoked_at) \
+             VALUES ($1, $2, $3, $4, $5, $6) \
+             ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, key_hash = EXCLUDED.key_hash, \
+             owner_sub = EXCLUDED.owner_sub, revoked_at = EXCLUDED.revoked_at",
         )
         .bind(&key.id)
         .bind(&key.name)

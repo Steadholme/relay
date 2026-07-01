@@ -38,7 +38,9 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 
 use crate::audit::AuditSink;
+use crate::auth::hash_token;
 use crate::config::{env_nonempty, Config};
+use crate::model::ApiKey;
 use crate::ratelimit::RateLimiter;
 use crate::store::{InMemoryStore, PgStore, Store};
 
@@ -117,6 +119,41 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
         other => return Err(format!("unknown RELAY_STORE={other} (use memory|postgres)")),
     };
 
+    // Seed internal service API keys so the AI plane (Familiar/Warden/Grimoire/…) authenticates
+    // against /v1 out of the box. Idempotent: safe to re-run on every boot, and a rotated secret
+    // is picked up. Consumers already hold the plaintext keys in their own env.
+    if let Some(spec) = env_nonempty("RELAY_SERVICE_KEYS") {
+        let pairs = parse_service_keys(&spec);
+        let mut seeded = 0;
+        for (name, secret) in &pairs {
+            let key_hash = hash_token(secret);
+            // Idempotent on the ACTUAL goal — "this secret can authenticate". If a row with this
+            // hash already exists (possibly under another id), the consumer already works: skip
+            // quietly. Otherwise upsert by our stable id (which also rotates a changed secret).
+            match store.find_api_key_by_hash(&key_hash).await {
+                Ok(Some(_)) => {}
+                Ok(None) => {
+                    let key = ApiKey {
+                        id: format!("ak_svc_{name}"),
+                        name: name.clone(),
+                        key_hash,
+                        owner_sub: "service".to_string(),
+                        created_at: now_secs(),
+                        revoked_at: 0,
+                    };
+                    match store.upsert_api_key(&key).await {
+                        Ok(()) => seeded += 1,
+                        Err(e) => {
+                            tracing::error!(error = %e, service = %name, "failed to seed service api key")
+                        }
+                    }
+                }
+                Err(e) => tracing::error!(error = %e, service = %name, "service key lookup failed"),
+            }
+        }
+        tracing::info!(seeded, present = pairs.len(), "internal service api keys ensured");
+    }
+
     let rate = Arc::new(RateLimiter::new(
         config.rate_capacity,
         config.rate_refill_per_sec,
@@ -170,6 +207,36 @@ pub fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before UNIX epoch")
         .as_secs() as i64
+}
+
+/// Parse a `RELAY_SERVICE_KEYS` spec: comma-separated `name=secret` pairs (e.g.
+/// `familiar=sk-...,warden=sk-...`). Blank or malformed entries are skipped. `sk-*` secrets
+/// contain no comma, so a plain comma split is unambiguous.
+fn parse_service_keys(spec: &str) -> Vec<(String, String)> {
+    spec.split(',')
+        .filter_map(|pair| {
+            let (name, secret) = pair.split_once('=')?;
+            let (name, secret) = (name.trim(), secret.trim());
+            (!name.is_empty() && !secret.is_empty()).then(|| (name.to_string(), secret.to_string()))
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod service_key_tests {
+    use super::parse_service_keys;
+
+    #[test]
+    fn parses_pairs_and_skips_garbage() {
+        let got = parse_service_keys("familiar=sk-a, warden=sk-b ,,broken,empty=,=nokey");
+        assert_eq!(
+            got,
+            vec![
+                ("familiar".to_string(), "sk-a".to_string()),
+                ("warden".to_string(), "sk-b".to_string()),
+            ]
+        );
+    }
 }
 
 /// Generate a random URL-safe alphanumeric string of `len` characters from a 62-symbol alphabet,
