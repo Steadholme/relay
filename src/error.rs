@@ -15,6 +15,10 @@ pub enum AppError {
     #[error("bad_request: {0}")]
     BadRequest(String),
 
+    /// Authenticated but not authorized (e.g. a non-admin hitting the `/admin` subtree).
+    #[error("forbidden: {0}")]
+    Forbidden(String),
+
     /// No such resource (key id, page).
     #[error("not_found: {0}")]
     NotFound(String),
@@ -29,6 +33,7 @@ impl AppError {
     fn parts(&self) -> (StatusCode, &'static str, String) {
         match self {
             AppError::BadRequest(d) => (StatusCode::BAD_REQUEST, "Request rejected", d.clone()),
+            AppError::Forbidden(d) => (StatusCode::FORBIDDEN, "Forbidden", d.clone()),
             AppError::NotFound(d) => (StatusCode::NOT_FOUND, "Not found", d.clone()),
             AppError::Internal(d) => (
                 StatusCode::INTERNAL_SERVER_ERROR,

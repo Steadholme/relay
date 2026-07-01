@@ -9,6 +9,7 @@
 //! page, matching the HOLDFAST enterprise brand. All producer-supplied text (key names) is
 //! HTML-escaped on render — the console injects NO raw HTML.
 
+pub mod admin;
 pub mod console;
 pub mod health;
 pub mod v1;

@@ -15,6 +15,7 @@ use std::sync::OnceLock;
 use axum::http::{header, HeaderMap};
 use sha2::{Digest, Sha256};
 
+use crate::error::AppError;
 use crate::random_alnum;
 
 pub const HEADER_SUBJECT: &str = "x-auth-subject";
@@ -66,6 +67,53 @@ fn header_value(headers: &HeaderMap, name: &str) -> Option<String> {
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .map(str::to_string)
+}
+
+// ---------------------------------------------------------------------------
+// Admin authorization (X-Auth-Groups)
+// ---------------------------------------------------------------------------
+
+/// Group names that authorize the `/admin` panel. Membership in ANY of these lets a user manage
+/// every owner's keys + the shared response cache. Same shape as Echo's `MODERATOR_GROUPS`.
+pub const ADMIN_GROUPS: &[&str] = &["admins", "infra-admins"];
+
+/// The authenticated user's groups, parsed from the comma-separated `X-Auth-Groups` header
+/// (injected AND HMAC-verified by the gateway, so it is trustworthy). Empty when absent/blank.
+pub fn author_groups(headers: &HeaderMap) -> Vec<String> {
+    header_value(headers, HEADER_GROUPS)
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// Whether the authenticated user belongs to `group` (exact match against `X-Auth-Groups`).
+pub fn has_group(headers: &HeaderMap, group: &str) -> bool {
+    author_groups(headers).iter().any(|g| g == group)
+}
+
+/// Whether the authenticated user is in ANY [`ADMIN_GROUPS`] entry.
+pub fn is_admin(headers: &HeaderMap) -> bool {
+    let groups = author_groups(headers);
+    ADMIN_GROUPS
+        .iter()
+        .any(|a| groups.iter().any(|g| g == a))
+}
+
+/// Require admin group membership for the `/admin` subtree. `Forbidden` (403) when the
+/// authenticated user carries no admin group — an ordinary signed-in user never sees the panel.
+pub fn require_admin(headers: &HeaderMap) -> Result<(), AppError> {
+    if is_admin(headers) {
+        Ok(())
+    } else {
+        Err(AppError::Forbidden(
+            "the admin panel requires an admin group".to_string(),
+        ))
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -282,6 +330,35 @@ mod tests {
         let mut empty = HeaderMap::new();
         empty.insert(header::AUTHORIZATION, "Bearer ".parse().unwrap());
         assert!(parse_bearer(&empty).is_none());
+    }
+
+    #[test]
+    fn has_group_and_require_admin() {
+        // no X-Auth-Groups -> no groups, not an admin, require_admin rejects.
+        let mut none = HeaderMap::new();
+        none.insert(HEADER_SUBJECT, HeaderValue::from_static("u_eve"));
+        assert!(author_groups(&none).is_empty());
+        assert!(!has_group(&none, "admins"));
+        assert!(!is_admin(&none));
+        assert!(require_admin(&none).is_err());
+
+        // comma-separated groups, with whitespace, parse and match by exact name.
+        let mut admins = HeaderMap::new();
+        admins.insert(HEADER_GROUPS, HeaderValue::from_static("dev, infra-admins ,x"));
+        assert!(has_group(&admins, "infra-admins"));
+        assert!(has_group(&admins, "dev"));
+        assert!(!has_group(&admins, "admins"));
+        assert!(is_admin(&admins), "infra-admins authorizes the panel");
+        assert!(require_admin(&admins).is_ok());
+
+        // "admins" alone authorizes; a non-admin group alone does not.
+        let mut plain = HeaderMap::new();
+        plain.insert(HEADER_GROUPS, HeaderValue::from_static("admins"));
+        assert!(is_admin(&plain));
+        let mut other = HeaderMap::new();
+        other.insert(HEADER_GROUPS, HeaderValue::from_static("readers,writers"));
+        assert!(!is_admin(&other));
+        assert!(require_admin(&other).is_err());
     }
 
     #[test]

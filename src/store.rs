@@ -41,6 +41,14 @@ pub trait Store: Send + Sync {
     /// A user's keys, newest-first (for the console list/revoke view; the hash is never shown).
     async fn list_api_keys(&self, owner_sub: &str) -> Result<Vec<ApiKey>, StoreError>;
 
+    /// EVERY key across ALL owners, newest-first — the admin all-keys view. The hash is never
+    /// shown; `owner_sub` identifies whose key it is.
+    async fn list_all_api_keys(&self) -> Result<Vec<ApiKey>, StoreError>;
+
+    /// Find a key by its id (any owner) — the admin path uses this to resolve a key's owner before
+    /// reusing the owner-scoped [`set_api_key_budget`](Self::set_api_key_budget).
+    async fn find_api_key_by_id(&self, id: &str) -> Result<Option<ApiKey>, StoreError>;
+
     /// Find a key by its hash — the `/v1` bearer verification path. Returns the row even when
     /// revoked (the caller decides; that keeps "revoked" distinguishable from "unknown").
     async fn find_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKey>, StoreError>;
@@ -78,6 +86,13 @@ pub trait Store: Send + Sync {
     /// console "Usage & cost" table.
     async fn usage_by_key(&self, owner_sub: &str) -> Result<Vec<KeyUsage>, StoreError>;
 
+    /// Per-key usage rollup across ALL owners — the admin all-keys usage + cost table.
+    async fn usage_all_keys(&self) -> Result<Vec<KeyUsage>, StoreError>;
+
+    /// Aggregate (total, cached, tokens, cost) across the WHOLE request log — the admin cache
+    /// hit-rate + cost tiles (every owner).
+    async fn request_stats_all(&self) -> Result<RequestStats, StoreError>;
+
     /// One key's usage (total tokens + estimated cost) since `since` epoch-seconds inclusive — the
     /// per-key budget check. Reuses the request log's `cost_usd`, so it stays in lockstep with the
     /// console cost estimate.
@@ -94,6 +109,16 @@ pub trait Store: Send + Sync {
     /// Evict a cache row by its `prompt_hash` (used to expire a stale entry so the next miss can
     /// refresh it). A no-op when the row is already gone.
     async fn delete_cache(&self, prompt_hash: &str) -> Result<(), StoreError>;
+
+    /// Number of rows currently in the response cache — the admin "cache size" tile.
+    async fn cache_size(&self) -> Result<i64, StoreError>;
+
+    /// Purge the ENTIRE response cache. Returns how many rows were removed (admin destructive op).
+    async fn clear_cache_all(&self) -> Result<u64, StoreError>;
+
+    /// Purge only the cache rows produced by `owner_sub`'s keys — a cache row's `prompt_hash`
+    /// appears in that owner's request log. Returns how many rows were removed.
+    async fn clear_cache_by_owner(&self, owner_sub: &str) -> Result<u64, StoreError>;
 }
 
 // --------------------------------------------------------------------------------------
@@ -156,6 +181,26 @@ impl Store for InMemoryStore {
             .collect();
         v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
         Ok(v)
+    }
+
+    async fn list_all_api_keys(&self) -> Result<Vec<ApiKey>, StoreError> {
+        let mut v: Vec<ApiKey> = self
+            .api_keys
+            .lock()
+            .expect("api_keys lock poisoned")
+            .clone();
+        v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        Ok(v)
+    }
+
+    async fn find_api_key_by_id(&self, id: &str) -> Result<Option<ApiKey>, StoreError> {
+        Ok(self
+            .api_keys
+            .lock()
+            .expect("api_keys lock poisoned")
+            .iter()
+            .find(|k| k.id == id)
+            .cloned())
     }
 
     async fn find_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKey>, StoreError> {
@@ -271,6 +316,39 @@ impl Store for InMemoryStore {
         Ok(v)
     }
 
+    async fn usage_all_keys(&self) -> Result<Vec<KeyUsage>, StoreError> {
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut by_key: std::collections::HashMap<String, KeyUsage> = std::collections::HashMap::new();
+        for r in log.iter() {
+            let u = by_key.entry(r.api_key_id.clone()).or_insert_with(|| KeyUsage {
+                api_key_id: r.api_key_id.clone(),
+                ..KeyUsage::default()
+            });
+            u.requests += 1;
+            u.prompt_tokens += r.prompt_tokens;
+            u.completion_tokens += r.completion_tokens;
+            u.cost_usd += r.cost_usd;
+        }
+        let mut v: Vec<KeyUsage> = by_key.into_values().collect();
+        v.sort_by(|a, b| a.api_key_id.cmp(&b.api_key_id));
+        Ok(v)
+    }
+
+    async fn request_stats_all(&self) -> Result<RequestStats, StoreError> {
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut stats = RequestStats::default();
+        for r in log.iter() {
+            stats.total += 1;
+            if r.cached {
+                stats.cached += 1;
+            }
+            stats.prompt_tokens += r.prompt_tokens;
+            stats.completion_tokens += r.completion_tokens;
+            stats.cost_usd += r.cost_usd;
+        }
+        Ok(stats)
+    }
+
     async fn usage_since(&self, api_key_id: &str, since: i64) -> Result<PeriodUsage, StoreError> {
         let log = self.request_log.lock().expect("request_log lock poisoned");
         let mut usage = PeriodUsage::default();
@@ -307,6 +385,33 @@ impl Store for InMemoryStore {
             .expect("cache lock poisoned")
             .retain(|c| c.prompt_hash != prompt_hash);
         Ok(())
+    }
+
+    async fn cache_size(&self) -> Result<i64, StoreError> {
+        Ok(self.cache.lock().expect("cache lock poisoned").len() as i64)
+    }
+
+    async fn clear_cache_all(&self) -> Result<u64, StoreError> {
+        let mut cache = self.cache.lock().expect("cache lock poisoned");
+        let removed = cache.len() as u64;
+        cache.clear();
+        Ok(removed)
+    }
+
+    async fn clear_cache_by_owner(&self, owner_sub: &str) -> Result<u64, StoreError> {
+        let owned = self.owned_key_ids(owner_sub);
+        // The prompt_hashes this owner's keys produced (from the request log).
+        let hashes: std::collections::HashSet<String> = {
+            let log = self.request_log.lock().expect("request_log lock poisoned");
+            log.iter()
+                .filter(|r| owned.iter().any(|id| id == &r.api_key_id))
+                .map(|r| r.prompt_hash.clone())
+                .collect()
+        };
+        let mut cache = self.cache.lock().expect("cache lock poisoned");
+        let before = cache.len();
+        cache.retain(|c| !hashes.contains(&c.prompt_hash));
+        Ok((before - cache.len()) as u64)
     }
 }
 
@@ -499,6 +604,37 @@ impl Store for PgStore {
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
 
+    async fn list_all_api_keys(&self) -> Result<Vec<ApiKey>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd \
+             FROM api_keys ORDER BY created_at DESC, id DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(Self::api_key_from_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn find_api_key_by_id(&self, id: &str) -> Result<Option<ApiKey>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd \
+             FROM api_keys WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        match row {
+            Some(r) => Ok(Some(
+                Self::api_key_from_row(&r).map_err(|e| StoreError::Backend(e.to_string()))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
     async fn find_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKey>, StoreError> {
         let row = sqlx::query(
             "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd \
@@ -660,6 +796,60 @@ impl Store for PgStore {
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
 
+    async fn usage_all_keys(&self) -> Result<Vec<KeyUsage>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT api_key_id AS api_key_id, \
+                    COUNT(*) AS requests, \
+                    CAST(COALESCE(SUM(prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
+                    CAST(COALESCE(SUM(completion_tokens), 0) AS BIGINT) AS completion_tokens, \
+                    COALESCE(SUM(cost_usd), 0) AS cost_usd \
+             FROM request_log \
+             GROUP BY api_key_id ORDER BY api_key_id",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(KeyUsage {
+                    api_key_id: r.try_get("api_key_id")?,
+                    requests: r.try_get("requests")?,
+                    prompt_tokens: r.try_get("prompt_tokens")?,
+                    completion_tokens: r.try_get("completion_tokens")?,
+                    cost_usd: r.try_get("cost_usd")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn request_stats_all(&self) -> Result<RequestStats, StoreError> {
+        let row = sqlx::query(
+            "SELECT COUNT(*) AS total, \
+                    COUNT(*) FILTER (WHERE cached) AS cached, \
+                    CAST(COALESCE(SUM(prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
+                    CAST(COALESCE(SUM(completion_tokens), 0) AS BIGINT) AS completion_tokens, \
+                    COALESCE(SUM(cost_usd), 0) AS cost_usd \
+             FROM request_log",
+        )
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(RequestStats {
+            total: row.try_get("total").map_err(|e| StoreError::Backend(e.to_string()))?,
+            cached: row.try_get("cached").map_err(|e| StoreError::Backend(e.to_string()))?,
+            prompt_tokens: row
+                .try_get("prompt_tokens")
+                .map_err(|e| StoreError::Backend(e.to_string()))?,
+            completion_tokens: row
+                .try_get("completion_tokens")
+                .map_err(|e| StoreError::Backend(e.to_string()))?,
+            cost_usd: row
+                .try_get("cost_usd")
+                .map_err(|e| StoreError::Backend(e.to_string()))?,
+        })
+    }
+
     async fn usage_since(&self, api_key_id: &str, since: i64) -> Result<PeriodUsage, StoreError> {
         let row = sqlx::query(
             "SELECT CAST(COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS BIGINT) AS tokens, \
@@ -726,6 +916,37 @@ impl Store for PgStore {
             .await
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(())
+    }
+
+    async fn cache_size(&self) -> Result<i64, StoreError> {
+        let row = sqlx::query("SELECT COUNT(*) AS n FROM cache")
+            .fetch_one(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        row.try_get("n").map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn clear_cache_all(&self) -> Result<u64, StoreError> {
+        let result = sqlx::query("DELETE FROM cache")
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(result.rows_affected())
+    }
+
+    async fn clear_cache_by_owner(&self, owner_sub: &str) -> Result<u64, StoreError> {
+        // A cache row's prompt_hash appears in the owner's request log (key -> owner join).
+        let result = sqlx::query(
+            "DELETE FROM cache WHERE prompt_hash IN (\
+                 SELECT r.prompt_hash FROM request_log r \
+                 JOIN api_keys k ON r.api_key_id = k.id \
+                 WHERE k.owner_sub = $1)",
+        )
+        .bind(owner_sub)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(result.rows_affected())
     }
 }
 
@@ -860,6 +1081,72 @@ mod tests {
         assert!(store.get_cache("ph").await.unwrap().is_none());
         // Deleting a missing row is a no-op.
         store.delete_cache("ph").await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn admin_all_keys_usage_stats_and_cache_purge() {
+        let store = InMemoryStore::new();
+        store.create_api_key(&key("ak_1", "alice", "h1")).await.unwrap();
+        store.create_api_key(&key("ak_2", "bob", "h2")).await.unwrap();
+        // Two prompt hashes: pa produced by alice's key, pb by bob's.
+        for (i, (kid, ph, cached)) in
+            [("ak_1", "pa", false), ("ak_2", "pb", true)].into_iter().enumerate()
+        {
+            store
+                .insert_request_log(&RequestLog {
+                    id: format!("rq_{i}"),
+                    api_key_id: kid.to_string(),
+                    model: "m".to_string(),
+                    prompt_hash: ph.to_string(),
+                    prompt_tokens: 2,
+                    completion_tokens: 3,
+                    cost_usd: 0.25,
+                    cached,
+                    created_at: i as i64,
+                })
+                .await
+                .unwrap();
+        }
+        store
+            .put_cache(&CacheEntry {
+                prompt_hash: "pa".to_string(),
+                model: "m".to_string(),
+                response_body: "A".to_string(),
+                created_at: 1,
+            })
+            .await
+            .unwrap();
+        store
+            .put_cache(&CacheEntry {
+                prompt_hash: "pb".to_string(),
+                model: "m".to_string(),
+                response_body: "B".to_string(),
+                created_at: 1,
+            })
+            .await
+            .unwrap();
+
+        // All-keys view spans both owners; find-by-id resolves a key's owner.
+        assert_eq!(store.list_all_api_keys().await.unwrap().len(), 2);
+        assert_eq!(
+            store.find_api_key_by_id("ak_2").await.unwrap().unwrap().owner_sub,
+            "bob"
+        );
+        // Cross-owner usage + global stats.
+        assert_eq!(store.usage_all_keys().await.unwrap().len(), 2);
+        let stats = store.request_stats_all().await.unwrap();
+        assert_eq!(stats.total, 2);
+        assert_eq!(stats.cached, 1);
+        assert_eq!(store.cache_size().await.unwrap(), 2);
+
+        // Purge by owner removes only alice's cache row (pa); pb (bob) survives.
+        assert_eq!(store.clear_cache_by_owner("alice").await.unwrap(), 1);
+        assert!(store.get_cache("pa").await.unwrap().is_none());
+        assert!(store.get_cache("pb").await.unwrap().is_some());
+        assert_eq!(store.cache_size().await.unwrap(), 1);
+        // Purge-all removes the remainder and reports the count.
+        assert_eq!(store.clear_cache_all().await.unwrap(), 1);
+        assert_eq!(store.cache_size().await.unwrap(), 0);
     }
 
     #[tokio::test]

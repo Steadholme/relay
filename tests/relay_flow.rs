@@ -337,6 +337,209 @@ async fn temperature_splits_cache_key() {
     assert_eq!(b0, b0_again, "same temperature must hit the cache");
 }
 
+// ---------------------------------------------------------------------------
+// /admin subtree: gated by require_admin (X-Auth-Groups) + CSRF on mutations.
+// ---------------------------------------------------------------------------
+
+/// A `__Host-csrf` cookie + matching hidden-field token, for the double-submit POSTs.
+fn csrf_pair() -> (String, String) {
+    let token = auth::new_csrf_token();
+    (format!("__Host-csrf={token}"), token)
+}
+
+#[tokio::test]
+async fn admin_forbidden_for_non_admin() {
+    let state = build_dev_state();
+    // A signed-in but non-admin user: an X-Auth-Groups that carries no admin group.
+    let req = Request::get("/admin")
+        .header("x-auth-subject", "u_eve")
+        .header("x-auth-email", "eve@w33d.xyz")
+        .header("x-auth-groups", "readers,writers")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app(state).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_forbidden_without_groups() {
+    // No X-Auth-Groups at all => not an admin => 403.
+    let state = build_dev_state();
+    let req = Request::get("/admin")
+        .header("x-auth-subject", "u_nobody")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app(state).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
+#[tokio::test]
+async fn admin_dashboard_visible_for_admin() {
+    let state = build_dev_state();
+    // Seed keys for two different owners so the all-keys view spans owners.
+    seed_key(&state).await; // owner u_test
+    state
+        .store
+        .create_api_key(&ApiKey {
+            id: "ak_other".to_string(),
+            name: "bob-key".to_string(),
+            key_hash: auth::hash_token(&auth::new_api_key_secret()),
+            owner_sub: "u_bob".to_string(),
+            created_at: now_secs(),
+            revoked_at: 0,
+            budget_tokens: 0,
+            budget_usd: 0.0,
+        })
+        .await
+        .unwrap();
+
+    let req = Request::get("/admin")
+        .header("x-auth-subject", "u_admin")
+        .header("x-auth-email", "admin@w33d.xyz")
+        .header("x-auth-groups", "admins")
+        .body(Body::empty())
+        .unwrap();
+    let resp = app(state).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Relay Admin"));
+    // Both owners' keys are listed across owners.
+    assert!(body.contains("u_test"));
+    assert!(body.contains("u_bob"));
+    assert!(body.contains("Cache admin"));
+}
+
+#[tokio::test]
+async fn admin_set_budget_on_any_key() {
+    let state = build_dev_state();
+    // A key owned by someone OTHER than the acting admin.
+    state
+        .store
+        .create_api_key(&ApiKey {
+            id: "ak_bob".to_string(),
+            name: "bob-key".to_string(),
+            key_hash: auth::hash_token(&auth::new_api_key_secret()),
+            owner_sub: "u_bob".to_string(),
+            created_at: now_secs(),
+            revoked_at: 0,
+            budget_tokens: 0,
+            budget_usd: 0.0,
+        })
+        .await
+        .unwrap();
+
+    let (cookie, token) = csrf_pair();
+    let req = Request::post("/admin/keys/ak_bob/budget")
+        .header("x-auth-subject", "u_admin")
+        .header("x-auth-email", "admin@w33d.xyz")
+        .header("x-auth-groups", "infra-admins")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", cookie)
+        .body(Body::from(format!("csrf_token={token}&budget_tokens=500&budget_usd=2.5")))
+        .unwrap();
+    let resp = app(state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+
+    // The budget landed on another owner's key.
+    let k = state.store.find_api_key_by_id("ak_bob").await.unwrap().unwrap();
+    assert_eq!(k.budget_tokens, 500);
+    assert!((k.budget_usd - 2.5).abs() < 1e-9);
+}
+
+#[tokio::test]
+async fn admin_budget_requires_admin_and_csrf() {
+    let state = build_dev_state();
+    // Non-admin cannot mutate: 403 even with a valid CSRF pair.
+    let (cookie, token) = csrf_pair();
+    let req = Request::post("/admin/keys/ak_x/budget")
+        .header("x-auth-subject", "u_eve")
+        .header("x-auth-groups", "readers")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", cookie)
+        .body(Body::from(format!("csrf_token={token}&budget_tokens=1")))
+        .unwrap();
+    let resp = app(state.clone()).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+
+    // Admin but MISSING CSRF => 400 (double-submit mismatch).
+    let req = Request::post("/admin/keys/ak_x/budget")
+        .header("x-auth-groups", "admins")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .body(Body::from("budget_tokens=1"))
+        .unwrap();
+    let resp = app(state).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+}
+
+#[tokio::test]
+async fn admin_cache_purge_all_and_by_owner() {
+    let state = build_dev_state();
+    let secret = seed_key(&state).await; // key ak_test owned by u_test
+    let router = app(state.clone());
+
+    // Serve two DIFFERENT prompts so two cache rows exist, both under owner u_test.
+    for content in ["first admin prompt here", "second admin prompt here"] {
+        let req = Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {secret}"))
+            .body(Body::from(format!(
+                r#"{{"model":"relay-stub","messages":[{{"role":"user","content":"{content}"}}]}}"#
+            )))
+            .unwrap();
+        assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    }
+    assert_eq!(state.store.cache_size().await.unwrap(), 2);
+
+    // Purge by owner (u_test) removes both rows.
+    let (cookie, token) = csrf_pair();
+    let req = Request::post("/admin/cache/purge")
+        .header("x-auth-groups", "admins")
+        .header("x-auth-email", "admin@w33d.xyz")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", cookie)
+        .body(Body::from(format!("csrf_token={token}&owner_sub=u_test")))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(state.store.cache_size().await.unwrap(), 0);
+
+    // Repopulate one row, then purge the ENTIRE cache (blank owner_sub).
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(
+            r#"{"model":"relay-stub","messages":[{"role":"user","content":"a third admin prompt"}]}"#,
+        ))
+        .unwrap();
+    assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(state.store.cache_size().await.unwrap(), 1);
+
+    let (cookie, token) = csrf_pair();
+    let req = Request::post("/admin/cache/purge")
+        .header("x-auth-groups", "admins")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", cookie)
+        .body(Body::from(format!("csrf_token={token}")))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(state.store.cache_size().await.unwrap(), 0);
+}
+
+#[tokio::test]
+async fn admin_cache_purge_forbidden_for_non_admin() {
+    let state = build_dev_state();
+    let (cookie, token) = csrf_pair();
+    let req = Request::post("/admin/cache/purge")
+        .header("x-auth-groups", "writers")
+        .header("content-type", "application/x-www-form-urlencoded")
+        .header("cookie", cookie)
+        .body(Body::from(format!("csrf_token={token}")))
+        .unwrap();
+    let resp = app(state).oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::FORBIDDEN);
+}
+
 #[tokio::test]
 async fn revoked_key_is_rejected() {
     let state = build_dev_state();

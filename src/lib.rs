@@ -66,6 +66,10 @@ pub fn app(state: AppState) -> Router {
         .route("/keys", post(handlers::console::create_key))
         .route("/keys/{id}/revoke", post(handlers::console::revoke_key))
         .route("/keys/{id}/budget", post(handlers::console::set_budget))
+        // --- admin panel (gated by require_admin on every handler) ---
+        .route("/admin", get(handlers::admin::index))
+        .route("/admin/keys/{id}/budget", post(handlers::admin::set_budget))
+        .route("/admin/cache/purge", post(handlers::admin::purge_cache))
         // --- public OpenAI-compatible gateway (own bearer-key auth) ---
         .route("/v1/chat/completions", post(handlers::v1::chat_completions))
         .route("/v1/embeddings", post(handlers::v1::embeddings))
