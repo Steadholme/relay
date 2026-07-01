@@ -41,6 +41,12 @@ pub struct ChatRequest {
     pub max_tokens: Option<i64>,
     #[serde(default)]
     pub stream: Option<bool>,
+    /// OpenAI `stream_options` (e.g. `{"include_usage":true}`), forwarded on the streaming path.
+    /// When absent (or not an object) Relay injects `include_usage:true` itself so the upstream's
+    /// final SSE chunk carries authoritative token usage for the accounting tee. Ignored on the
+    /// non-streaming path (which stays byte-identical).
+    #[serde(default)]
+    pub stream_options: Option<serde_json::Value>,
 }
 
 /// The result of serving one request: the full `chat.completion` JSON to return (and cache), plus
@@ -423,9 +429,15 @@ pub fn extract_content_and_usage(body: &str) -> (String, i64, i64) {
 /// Render a complete OpenAI-style SSE stream for an already-known `content` string: a first chunk
 /// carrying the assistant `role`, one `delta.content` chunk per whitespace-delimited token (so a
 /// streaming client surfaces the answer token-by-token and the concatenated deltas reproduce
-/// `content` byte-for-byte), a final `finish_reason:"stop"` chunk, and the terminating
-/// `data: [DONE]`. Deterministic — used for the stub and for streamed cache hits.
-pub fn content_to_sse(model: &str, content: &str) -> String {
+/// `content` byte-for-byte), a final `finish_reason:"stop"` chunk, a `stream_options.include_usage`
+/// style usage chunk (empty `choices` + a `usage` object — the exact shape an OpenAI upstream
+/// emits), and the terminating `data: [DONE]`. Deterministic — the offline stub's SSE stream.
+pub fn content_to_sse(
+    model: &str,
+    content: &str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+) -> String {
     let id = format!("chatcmpl-{}", random_alnum(24));
     let created = now_secs();
     let mut out = String::new();
@@ -436,8 +448,77 @@ pub fn content_to_sse(model: &str, content: &str) -> String {
         out.push_str(&sse_chunk(&id, created, model, json!({ "content": token }), None));
     }
     out.push_str(&sse_chunk(&id, created, model, json!({}), Some("stop")));
+    // The explicit usage chunk, so a streaming consumer — and Relay's own accounting tee — reads
+    // authoritative token counts instead of estimating (mirrors an upstream honoring
+    // `stream_options.include_usage`).
+    let usage = json!({
+        "id": id,
+        "object": "chat.completion.chunk",
+        "created": created,
+        "model": model,
+        "choices": [],
+        "usage": {
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": prompt_tokens + completion_tokens
+        }
+    });
+    out.push_str(&format!("data: {usage}\n\n"));
     out.push_str("data: [DONE]\n\n");
     out
+}
+
+/// Token usage attributed to one STREAMED request, recovered from the tee'd pass-through bytes
+/// after the stream ends. `estimated == false` means an explicit `usage` chunk was parsed
+/// (authoritative); `true` means the upstream never emitted one and the counts are estimated.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct StreamUsage {
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    /// `true` when no usage chunk was seen and the counts came from the content-length estimate.
+    pub estimated: bool,
+}
+
+/// Recover token usage from an accumulated SSE stream. Prefers the LAST `usage` object carried by
+/// any `data:` chunk (the `stream_options.include_usage` final chunk); when the stream never emits
+/// one, falls back to `prompt_estimate` plus [`approx_tokens`] over the concatenated
+/// `delta.content` text, marked [`StreamUsage::estimated`]. Unparseable lines are skipped — a
+/// malformed or truncated stream degrades to the estimate rather than erroring.
+pub fn usage_from_sse(sse: &str, prompt_estimate: i64) -> StreamUsage {
+    let mut reported: Option<(i64, i64)> = None;
+    let mut content = String::new();
+    for line in sse.lines() {
+        let Some(payload) = line.strip_prefix("data:").map(str::trim_start) else {
+            continue;
+        };
+        if payload == "[DONE]" {
+            continue;
+        }
+        let Ok(v) = serde_json::from_str::<serde_json::Value>(payload) else {
+            continue;
+        };
+        if let (Some(pt), Some(ct)) = (
+            v["usage"]["prompt_tokens"].as_i64(),
+            v["usage"]["completion_tokens"].as_i64(),
+        ) {
+            reported = Some((pt, ct));
+        }
+        if let Some(c) = v["choices"][0]["delta"]["content"].as_str() {
+            content.push_str(c);
+        }
+    }
+    match reported {
+        Some((prompt_tokens, completion_tokens)) => StreamUsage {
+            prompt_tokens,
+            completion_tokens,
+            estimated: false,
+        },
+        None => StreamUsage {
+            prompt_tokens: prompt_estimate,
+            completion_tokens: approx_tokens(&content),
+            estimated: true,
+        },
+    }
 }
 
 /// One `data: {chunk}\n\n` SSE event with the `chat.completion.chunk` envelope.
@@ -462,16 +543,12 @@ fn sse_chunk(
     format!("data: {obj}\n\n")
 }
 
-/// Forward a streaming request to the configured upstream (`stream:true`) and return the live
-/// response so the handler can pass its SSE body straight through to the client. The client `model`
-/// is rewritten via the upstream model map, exactly like [`forward_upstream`]. A connect failure or
-/// non-2xx status is surfaced as [`GatewayError`] BEFORE any bytes are streamed (so the handler can
-/// still answer `502`); once streaming begins the status is already committed.
-pub async fn forward_upstream_stream(
-    client: &reqwest::Client,
-    upstream: &Upstream,
-    req: &ChatRequest,
-) -> Result<reqwest::Response, GatewayError> {
+/// Build the upstream `stream:true` payload: model rewritten via the upstream map, sampling
+/// parameters copied, and `stream_options.include_usage` injected as `true` when the client did
+/// not set it — so the upstream's final SSE chunk carries authoritative token usage for the
+/// accounting tee. A client-supplied `stream_options` object is passed through with its explicit
+/// `include_usage` respected; a non-object value is dropped (replaced by the injection).
+fn stream_payload(upstream: &Upstream, req: &ChatRequest) -> serde_json::Value {
     let upstream_model = upstream.map_model(&req.model);
     let mut payload = json!({
         "model": upstream_model,
@@ -484,7 +561,27 @@ pub async fn forward_upstream_stream(
     if let Some(m) = req.max_tokens {
         payload["max_tokens"] = json!(m);
     }
+    let mut opts = match &req.stream_options {
+        Some(serde_json::Value::Object(m)) => m.clone(),
+        _ => serde_json::Map::new(),
+    };
+    opts.entry("include_usage".to_string()).or_insert(json!(true));
+    payload["stream_options"] = serde_json::Value::Object(opts);
+    payload
+}
 
+/// Forward a streaming request to the configured upstream (`stream:true`, with
+/// `stream_options.include_usage` injected via [`stream_payload`]) and return the live response so
+/// the handler can pass its SSE body straight through to the client. The client `model` is
+/// rewritten via the upstream model map, exactly like [`forward_upstream`]. A connect failure or
+/// non-2xx status is surfaced as [`GatewayError`] BEFORE any bytes are streamed (so the handler can
+/// still answer `502`); once streaming begins the status is already committed.
+pub async fn forward_upstream_stream(
+    client: &reqwest::Client,
+    upstream: &Upstream,
+    req: &ChatRequest,
+) -> Result<reqwest::Response, GatewayError> {
+    let payload = stream_payload(upstream, req);
     let mut request = client.post(&upstream.url).json(&payload);
     if !upstream.key.is_empty() {
         request = request.bearer_auth(&upstream.key);
@@ -699,15 +796,16 @@ mod tests {
     #[test]
     fn sse_reconstructs_content_and_terminates() {
         let content = "Hello there, general kenobi.\nA new line too.";
-        let sse = content_to_sse("relay-stub", content);
+        let sse = content_to_sse("relay-stub", content, 11, 12);
         // Terminates with [DONE].
         assert!(sse.trim_end().ends_with("data: [DONE]"));
 
         // Parse each `data:` chunk; the role chunk first, deltas reconstruct the content exactly,
-        // and the final chunk carries finish_reason="stop".
+        // a chunk carries finish_reason="stop", and a usage chunk reports the token counts.
         let mut rebuilt = String::new();
         let mut saw_role = false;
         let mut saw_stop = false;
+        let mut saw_usage = false;
         for line in sse.lines().filter(|l| l.starts_with("data: ")) {
             let payload = line.trim_start_matches("data: ");
             if payload == "[DONE]" {
@@ -725,10 +823,86 @@ mod tests {
             if v["choices"][0]["finish_reason"] == "stop" {
                 saw_stop = true;
             }
+            if v["usage"].is_object() {
+                saw_usage = true;
+                assert_eq!(v["usage"]["prompt_tokens"], 11);
+                assert_eq!(v["usage"]["completion_tokens"], 12);
+                assert_eq!(v["usage"]["total_tokens"], 23);
+                assert!(v["choices"].as_array().unwrap().is_empty());
+            }
         }
         assert!(saw_role, "first chunk must announce the assistant role");
         assert!(saw_stop, "a chunk must carry finish_reason=stop");
+        assert!(saw_usage, "a usage chunk must report the token counts");
         assert_eq!(rebuilt, content, "concatenated deltas must reproduce the content");
+    }
+
+    #[test]
+    fn usage_from_sse_prefers_reported_usage() {
+        let sse = content_to_sse("relay-stub", "hello world out there", 7, 3);
+        // The explicit usage chunk wins; the prompt estimate is ignored.
+        assert_eq!(
+            usage_from_sse(&sse, 999),
+            StreamUsage {
+                prompt_tokens: 7,
+                completion_tokens: 3,
+                estimated: false
+            }
+        );
+    }
+
+    #[test]
+    fn usage_from_sse_estimates_when_usage_never_emitted() {
+        // A stream whose chunks never carry usage (an upstream ignoring include_usage): the
+        // completion count is estimated from the accumulated delta content and MARKED estimated.
+        let sse = concat!(
+            "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\"},\"finish_reason\":null}]}\n\n",
+            "data: {\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"twelve chars\"},\"finish_reason\":null}]}\n\n",
+            "data: not-json-keepalive\n\n",
+            "data: [DONE]\n\n",
+        );
+        let u = usage_from_sse(sse, 42);
+        assert!(u.estimated, "missing usage chunk must be marked estimated");
+        assert_eq!(u.prompt_tokens, 42);
+        assert_eq!(u.completion_tokens, approx_tokens("twelve chars"));
+    }
+
+    #[test]
+    fn stream_payload_injects_include_usage_only_when_absent() {
+        let upstream = Upstream {
+            url: "http://x/v1/chat/completions".to_string(),
+            key: String::new(),
+            model_map: std::collections::HashMap::new(),
+        };
+        let req = ChatRequest {
+            model: "m".to_string(),
+            messages: vec![msg("user", "hi")],
+            temperature: Some(0.5),
+            max_tokens: None,
+            stream: Some(true),
+            stream_options: None,
+        };
+        // Absent stream_options: include_usage is injected.
+        let p = stream_payload(&upstream, &req);
+        assert_eq!(p["stream"], json!(true));
+        assert_eq!(p["temperature"], json!(0.5));
+        assert_eq!(p["stream_options"]["include_usage"], json!(true));
+
+        // A client-set include_usage:false is respected (injection only fills the absence).
+        let explicit = ChatRequest {
+            stream_options: Some(json!({ "include_usage": false })),
+            ..req.clone()
+        };
+        let p = stream_payload(&upstream, &explicit);
+        assert_eq!(p["stream_options"]["include_usage"], json!(false));
+
+        // A non-object stream_options is dropped and replaced by the injection.
+        let garbage = ChatRequest {
+            stream_options: Some(json!("bogus")),
+            ..req
+        };
+        let p = stream_payload(&upstream, &garbage);
+        assert_eq!(p["stream_options"]["include_usage"], json!(true));
     }
 
     #[test]

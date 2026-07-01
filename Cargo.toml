@@ -50,6 +50,10 @@ hmac = "0.12"
 # passing an upstream's SSE body straight through to a streaming client. default-features off so
 # no native-tls/openssl is dragged in — the binary stays glibc-only, matching the estate posture.
 reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "stream"] }
+# Stream combinators for the SSE pass-through tee (`StreamExt::next`, `stream::iter`,
+# `stream::unfold`): the upstream byte stream is forwarded to the client UNBUFFERED while a copy
+# accumulates for post-stream usage accounting. Already in the tree via axum/reqwest.
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
 # Portable PostgreSQL data layer. Runtime queries only (sqlx::query/Row) — NO compile-time macros,
 # so the build needs NO database. rustls TLS (no openssl). Standard SQL only, so the same
 # statements later run unchanged on FusionDB over pgwire.

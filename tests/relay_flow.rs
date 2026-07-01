@@ -147,26 +147,33 @@ async fn stub_streams_sse_token_by_token() {
 }
 
 #[tokio::test]
-async fn streaming_request_populates_cache_for_nonstream() {
-    // A streamed stub request caches the completion, so a later identical NON-stream request is a
-    // cache hit — keeping the two surfaces consistent.
+async fn streaming_bypasses_cache_read_and_write() {
+    // Streamed responses BYPASS the response cache in BOTH directions: a streamed request must
+    // never create a cache row (the pass-through is unbuffered — there is no assembled body to
+    // store), and an existing cached row must never short-circuit a stream request into a
+    // synthetic replay.
     let state = build_dev_state();
     let secret = seed_key(&state).await;
-    let router = app(state);
+    let router = app(state.clone());
 
     let messages = r#"[{"role":"user","content":"only one line of context here please"}]"#;
-    let stream_req = Request::post("/v1/chat/completions")
-        .header("content-type", "application/json")
-        .header("authorization", format!("Bearer {secret}"))
-        .body(Body::from(format!(
-            r#"{{"model":"relay-stub","stream":true,"messages":{messages}}}"#
-        )))
-        .unwrap();
-    let resp = router.clone().oneshot(stream_req).await.unwrap();
+    let stream_req = || {
+        Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {secret}"))
+            .body(Body::from(format!(
+                r#"{{"model":"relay-stub","stream":true,"messages":{messages}}}"#
+            )))
+            .unwrap()
+    };
+
+    // 1. A streamed request does NOT write the cache.
+    let resp = router.clone().oneshot(stream_req()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let _ = body_string(resp).await;
+    assert_eq!(state.store.cache_size().await.unwrap(), 0, "stream must not write the cache");
 
-    // The follow-up non-stream request returns the stored JSON body verbatim (cache hit).
+    // 2. The identical NON-stream request is a miss served fresh, populating the cache as before.
     let json_req = Request::post("/v1/chat/completions")
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {secret}"))
@@ -182,6 +189,125 @@ async fn streaming_request_populates_cache_for_nonstream() {
     );
     let v: serde_json::Value = serde_json::from_str(&body_string(resp2).await).unwrap();
     assert_eq!(v["object"], "chat.completion");
+    assert_eq!(state.store.cache_size().await.unwrap(), 1);
+
+    // 3. A stream request over the now-cached prompt is NOT served from the cached JSON — it
+    //    still streams SSE (cache read bypassed) and the cache row is untouched.
+    let resp3 = router.clone().oneshot(stream_req()).await.unwrap();
+    assert_eq!(resp3.status(), StatusCode::OK);
+    assert_eq!(
+        resp3.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+        "text/event-stream"
+    );
+    let body3 = body_string(resp3).await;
+    assert!(body3.trim_end().ends_with("data: [DONE]"));
+    assert_eq!(state.store.cache_size().await.unwrap(), 1);
+}
+
+/// Poll the per-key usage rollup until the post-stream accounting task lands (bounded wait — the
+/// tee records usage asynchronously after the response body finishes streaming).
+async fn wait_for_usage(state: &AppState, key_id: &str) -> relay::model::PeriodUsage {
+    for _ in 0..200 {
+        let u = state.store.usage_since(key_id, 0).await.unwrap();
+        if u.tokens > 0 {
+            return u;
+        }
+        tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+    }
+    panic!("stream usage was never recorded");
+}
+
+#[tokio::test]
+async fn streamed_usage_is_recorded_from_usage_chunk() {
+    // The stream is teed: the final `usage` chunk is parsed after the stream ends and recorded in
+    // the request log exactly like the non-streaming path (same rollup the budget check reads).
+    let state = build_dev_state();
+    let secret = seed_key(&state).await;
+    let router = app(state.clone());
+
+    let req = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(
+            r#"{"model":"relay-stub","stream":true,"messages":[{"role":"user","content":"count my tokens please"}]}"#,
+        ))
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+
+    // The stub SSE carries an explicit usage chunk (the include_usage shape).
+    let mut reported: Option<i64> = None;
+    for line in body.lines().filter(|l| l.starts_with("data: ")) {
+        let payload = line.trim_start_matches("data: ");
+        if payload == "[DONE]" {
+            continue;
+        }
+        let v: serde_json::Value = serde_json::from_str(payload).unwrap();
+        if let (Some(pt), Some(ct)) = (
+            v["usage"]["prompt_tokens"].as_i64(),
+            v["usage"]["completion_tokens"].as_i64(),
+        ) {
+            reported = Some(pt + ct);
+        }
+    }
+    let reported = reported.expect("stub SSE must carry a usage chunk");
+
+    // The recorded rollup matches the usage the stream reported (exact, not estimated).
+    let usage = wait_for_usage(&state, "ak_test").await;
+    assert_eq!(usage.tokens, reported);
+
+    // One real (non-cached) request-log row for the streamed request.
+    let logs = state.store.list_request_log("u_test").await.unwrap();
+    assert_eq!(logs.len(), 1);
+    assert!(!logs[0].cached);
+    assert!(logs[0].completion_tokens > 0);
+}
+
+#[tokio::test]
+async fn stream_budget_precheck_enforces_429() {
+    // The budget precheck runs BEFORE any streaming starts: after the first request consumes the
+    // 1-token budget, a stream:true request is refused with the same JSON budget_exceeded
+    // envelope the non-streaming path returns — no SSE bytes, no upstream/stub contact.
+    let state = build_dev_state();
+    let secret = seed_key_with_budget(&state, 1, 0.0).await;
+    let router = app(state);
+
+    let resp1 = router
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {secret}"))
+                .body(Body::from(
+                    r#"{"model":"relay-stub","messages":[{"role":"user","content":"burn the budget"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    let resp2 = router
+        .clone()
+        .oneshot(
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {secret}"))
+                .body(Body::from(
+                    r#"{"model":"relay-stub","stream":true,"messages":[{"role":"user","content":"burn the budget"}]}"#,
+                ))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(
+        resp2.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+        "application/json"
+    );
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp2).await).unwrap();
+    assert_eq!(v["error"]["type"], "budget_exceeded");
 }
 
 #[tokio::test]

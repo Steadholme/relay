@@ -6,16 +6,20 @@
 //! Missing/invalid/revoked keys get a `401` OpenAI-style error envelope.
 //!
 //! `POST /v1/chat/completions` then: (1) per-key token-bucket rate limit (`429` on trip);
-//! (2) response cache keyed by sha256(model+messages) — a hit returns the cached body and logs
-//! `cached=true`; (3) a miss forwards to the configured upstream (or, with none, serves the
-//! deterministic offline STUB). Every served request is logged (no prompt text) and emits a
-//! non-blocking `relay.request` audit event.
+//! (2) per-key monthly budget precheck (`429 budget_exceeded`); (3) response cache keyed by
+//! sha256(model+messages) — a hit returns the cached body and logs `cached=true`; (4) a miss
+//! forwards to the configured upstream (or, with none, serves the deterministic offline STUB).
+//! A `stream:true` request shares steps 1–2 verbatim, then bypasses the cache and passes the
+//! upstream SSE bytes through UNBUFFERED (teed for usage accounting) — see [`stream_completion`].
+//! Every served request is logged (no prompt text) and emits a non-blocking `relay.request`
+//! audit event.
 
-use axum::body::Bytes;
+use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
+use futures_util::StreamExt;
 use serde_json::json;
 
 use crate::audit::AuditEvent;
@@ -88,8 +92,10 @@ pub async fn chat_completions(
     let prompt_hash = gateway::prompt_hash(&req.model, &req.messages, req.temperature, req.max_tokens);
 
     // --- 3b. streaming branch (additive) -----------------------------------
-    // Only when the client asked for `stream:true`. The non-streaming path below is byte-for-byte
-    // unchanged — auth, rate limit, parse, validate, cache, and audit are all shared above.
+    // Only when the client asked for `stream:true`. Auth, rate limit, and the BUDGET PRECHECK all
+    // ran above — shared with (and ordered exactly like) the non-streaming path, so an exhausted
+    // budget is refused 429 BEFORE any upstream contact. The non-streaming path below stays
+    // byte-for-byte unchanged; the streaming path bypasses the cache (see stream_completion).
     if req.stream == Some(true) {
         return stream_completion(&state, &key, &req, &prompt_hash).await;
     }
@@ -429,35 +435,40 @@ fn json_body(body: String) -> Response {
         .into_response()
 }
 
-/// Serve a `stream:true` request as Server-Sent Events. Mirrors the non-streaming path's cache +
-/// audit semantics: a cache HIT re-streams the stored completion token-by-token (`cached=true`);
-/// on a MISS the stub answer is cached (so future stream/non-stream hits stay consistent) and then
-/// streamed, while a configured upstream is forwarded with `stream:true` and its SSE is passed
-/// through verbatim. Errors degrade to a `502` JSON envelope — never a `500`.
+/// Serve a `stream:true` request as an UNBUFFERED Server-Sent-Events pass-through.
+///
+/// Auth, rate limit, and the BUDGET PRECHECK already ran in the shared pipeline above — an
+/// exhausted budget was refused `429` before any upstream contact. Streamed responses BYPASS the
+/// response cache in BOTH directions, deliberately:
+///
+/// - no cache READ: a cached row is one buffered `chat.completion` JSON; replaying it as
+///   synthetic SSE would fabricate chunk ids/timing no model produced, silently changing what a
+///   streaming caller observes versus a real pass-through;
+/// - no cache WRITE: caching would require buffering the entire stream in memory before the row
+///   exists — defeating the point of an unbuffered pass-through — and a partial/aborted stream
+///   must never poison the cache the non-streaming path serves verbatim.
+///
+/// Usage is still accounted exactly like the non-streaming path: the pass-through bytes are teed
+/// (see [`stream_with_accounting`]) and the final `usage` chunk — requested via the injected
+/// `stream_options.include_usage` — is parsed once the stream ends; when the upstream never emits
+/// usage the counts are estimated from the accumulated content and MARKED `usage=estimated` in
+/// the audit trail. With no upstream configured the deterministic stub completion is synthesized
+/// into a small SSE stream and fed through the SAME tee. A pre-stream upstream failure degrades
+/// to a `502` JSON envelope — never a `500`.
 async fn stream_completion(
     state: &AppState,
     key: &ApiKey,
     req: &ChatRequest,
     prompt_hash: &str,
 ) -> Response {
-    // --- cache lookup: re-stream the stored body token-by-token (TTL-aware) ------------
-    if let Some(hit) = fresh_cache(state, prompt_hash).await {
-        let (content, prompt_tokens, completion_tokens) =
-            gateway::extract_content_and_usage(&hit.response_body);
-        log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, completion_tokens, true)
-            .await;
-        return sse_body(gateway::content_to_sse(&req.model, &content));
-    }
-
-    // --- miss: forward upstream (SSE passthrough), or stream the stub ------
+    let prompt_estimate = gateway::prompt_token_estimate(&req.messages);
     match &state.config.upstream {
         Some(upstream) => match gateway::forward_upstream_stream(&state.http, upstream, req).await {
             Ok(resp) => {
-                // Token usage is not parsed from the passthrough stream: log the prompt estimate
-                // (completion unknown ⇒ 0). The non-streaming path still records exact upstream usage.
-                let prompt_tokens = gateway::prompt_token_estimate(&req.messages);
-                log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, 0, false).await;
-                sse_passthrough(resp)
+                let upstream_bytes = resp
+                    .bytes_stream()
+                    .map(|r| r.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)));
+                stream_with_accounting(state, key, &req.model, prompt_hash, prompt_estimate, upstream_bytes)
             }
             Err(e) => {
                 tracing::warn!(error = %e, "upstream stream forward failed");
@@ -475,53 +486,134 @@ async fn stream_completion(
             }
         },
         None => {
+            // Offline dev: synthesize the SSE stream from the deterministic stub completion,
+            // chunked per SSE event and fed through the SAME accounting tee as a real upstream,
+            // so tests exercise the streaming + usage-parsing path with no network.
             let completion = gateway::stub_completion(&req.model, &req.messages);
-            // Cache the full completion (first writer wins) so a later identical request — streaming
-            // or not — is served from cache, exactly like the non-streaming path.
-            if let Err(e) = state
-                .store
-                .put_cache(&CacheEntry {
-                    prompt_hash: prompt_hash.to_string(),
-                    model: req.model.clone(),
-                    response_body: completion.body.clone(),
-                    created_at: now_secs(),
-                })
-                .await
-            {
-                tracing::warn!(error = %e, "cache write failed (response still served)");
-            }
             let (content, _, _) = gateway::extract_content_and_usage(&completion.body);
-            log_and_audit(
+            let sse = gateway::content_to_sse(
+                &req.model,
+                &content,
+                completion.prompt_tokens,
+                completion.completion_tokens,
+            );
+            let events: Vec<Result<Bytes, std::io::Error>> = sse
+                .split_inclusive("\n\n")
+                .map(|event| Ok(Bytes::copy_from_slice(event.as_bytes())))
+                .collect();
+            stream_with_accounting(
                 state,
                 key,
                 &req.model,
                 prompt_hash,
-                completion.prompt_tokens,
-                completion.completion_tokens,
-                false,
+                prompt_estimate,
+                futures_util::stream::iter(events),
             )
-            .await;
-            sse_body(gateway::content_to_sse(&req.model, &content))
         }
     }
 }
 
-/// SSE response headers (the `chat.completion.chunk` content type + no-cache) shared by both the
-/// stub/cache-hit streams and the upstream passthrough.
+/// Tee `stream` to the client UNBUFFERED while accumulating a copy for usage accounting.
+///
+/// Each chunk is forwarded to the response body the moment it arrives (a bounded channel — a slow
+/// client back-pressures the upstream pull instead of buffering). When the stream ends — normally,
+/// on an upstream mid-stream error, or because the client disconnected — the accumulated SSE text
+/// is parsed for the final `usage` chunk and the request is recorded via [`record_stream_usage`],
+/// so a streamed request never escapes the request log / budget rollup.
+fn stream_with_accounting<S>(
+    state: &AppState,
+    key: &ApiKey,
+    model: &str,
+    prompt_hash: &str,
+    prompt_estimate: i64,
+    stream: S,
+) -> Response
+where
+    S: futures_util::Stream<Item = Result<Bytes, std::io::Error>> + Send + 'static,
+{
+    let (tx, rx) = tokio::sync::mpsc::channel::<Result<Bytes, std::io::Error>>(16);
+    let state = state.clone();
+    let key = key.clone();
+    let model = model.to_string();
+    let prompt_hash = prompt_hash.to_string();
+    tokio::spawn(async move {
+        let mut stream = Box::pin(stream);
+        let mut seen = String::new();
+        while let Some(item) = stream.next().await {
+            match item {
+                Ok(bytes) => {
+                    seen.push_str(&String::from_utf8_lossy(&bytes));
+                    if tx.send(Ok(bytes)).await.is_err() {
+                        // Client went away mid-stream: stop pulling from the upstream and
+                        // account for what was actually delivered.
+                        break;
+                    }
+                }
+                Err(e) => {
+                    // Mid-stream upstream failure: the 200 status line is already committed, so
+                    // the best we can do is end the body; what streamed before the failure is
+                    // still accounted below.
+                    let _ = tx.send(Err(e)).await;
+                    break;
+                }
+            }
+        }
+        drop(tx);
+        let usage = gateway::usage_from_sse(&seen, prompt_estimate);
+        record_stream_usage(&state, &key, &model, &prompt_hash, usage).await;
+    });
+    let body = Body::from_stream(futures_util::stream::unfold(rx, |mut rx| async move {
+        rx.recv().await.map(|item| (item, rx))
+    }));
+    (StatusCode::OK, sse_headers(), body).into_response()
+}
+
+/// Record a STREAMED request exactly like [`log_and_audit`] records a buffered one — the same
+/// request-log row shape and the same price table — plus a `usage=` mark in the audit detail
+/// saying whether the counts came from an explicit usage chunk (`reported`) or from the
+/// content-length fallback (`estimated`). Streamed responses are never cache hits (`cached=false`).
+async fn record_stream_usage(
+    state: &AppState,
+    key: &ApiKey,
+    model: &str,
+    prompt_hash: &str,
+    usage: gateway::StreamUsage,
+) {
+    let cost_usd = state
+        .config
+        .price_map
+        .cost(model, usage.prompt_tokens, usage.completion_tokens);
+    let entry = RequestLog {
+        id: format!("rq_{}", random_alnum(20)),
+        api_key_id: key.id.clone(),
+        model: model.to_string(),
+        prompt_hash: prompt_hash.to_string(),
+        prompt_tokens: usage.prompt_tokens,
+        completion_tokens: usage.completion_tokens,
+        cost_usd,
+        cached: false,
+        created_at: now_secs(),
+    };
+    if let Err(e) = state.store.insert_request_log(&entry).await {
+        tracing::warn!(error = %e, "request log insert failed (stream already served)");
+    }
+    let mark = if usage.estimated { "estimated" } else { "reported" };
+    state.audit.emit(AuditEvent::info(
+        "relay.request",
+        &key.id,
+        model,
+        &format!(
+            "cached=false streamed=true usage={mark} prompt_tokens={} completion_tokens={}",
+            usage.prompt_tokens, usage.completion_tokens
+        ),
+    ));
+}
+
+/// SSE response headers (the `chat.completion.chunk` content type + no-cache) shared by the stub
+/// stream and the upstream passthrough.
 fn sse_headers() -> [(header::HeaderName, &'static str); 2] {
     [
         (header::CONTENT_TYPE, "text/event-stream"),
         (header::CACHE_CONTROL, "no-cache"),
     ]
-}
-
-/// A fully-rendered SSE body (stub / cache hit) returned in one response.
-fn sse_body(body: String) -> Response {
-    (StatusCode::OK, sse_headers(), body).into_response()
-}
-
-/// Stream an upstream response's SSE body straight through to the client.
-fn sse_passthrough(resp: reqwest::Response) -> Response {
-    let body = axum::body::Body::from_stream(resp.bytes_stream());
-    (StatusCode::OK, sse_headers(), body).into_response()
 }
