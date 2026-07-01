@@ -24,6 +24,10 @@ pub const LOG_LIMIT: usize = 50;
 pub const DEFAULT_RATE_CAPACITY: f64 = 60.0;
 pub const DEFAULT_RATE_REFILL_PER_SEC: f64 = 1.0;
 
+/// Default response-cache time-to-live, seconds. `0` disables expiry (a cached completion is kept
+/// forever — the original behavior), so leaving `RELAY_CACHE_TTL_SECS` unset changes nothing.
+pub const DEFAULT_CACHE_TTL_SECS: i64 = 0;
+
 /// Upstream OpenAI-compatible target. Present only when `RELAY_UPSTREAM_URL` (the full
 /// chat-completions endpoint, e.g. `https://api.openai.com/v1/chat/completions`) is configured.
 #[derive(Clone, Debug)]
@@ -100,6 +104,8 @@ pub struct Config {
     pub rate_capacity: f64,
     /// Per-key token-bucket refill rate, tokens/second (`RELAY_RATE_REFILL_PER_SEC`).
     pub rate_refill_per_sec: f64,
+    /// Response-cache TTL in seconds (`RELAY_CACHE_TTL_SECS`); `0` = never expire (default).
+    pub cache_ttl_secs: i64,
     /// Optional per-model price table (`RELAY_PRICE_MAP`) for the console cost estimate. Empty by
     /// default (every model costs `0`).
     pub price_map: PriceMap,
@@ -114,6 +120,7 @@ impl Config {
             upstream: None,
             rate_capacity: DEFAULT_RATE_CAPACITY,
             rate_refill_per_sec: DEFAULT_RATE_REFILL_PER_SEC,
+            cache_ttl_secs: DEFAULT_CACHE_TTL_SECS,
             price_map: PriceMap::default(),
         }
     }
@@ -148,10 +155,21 @@ impl Config {
                 config.rate_refill_per_sec = v;
             }
         }
+        if let Some(v) = env_nonempty("RELAY_CACHE_TTL_SECS").and_then(|v| v.parse::<i64>().ok()) {
+            if v >= 0 {
+                config.cache_ttl_secs = v;
+            }
+        }
         if let Some(spec) = env_nonempty("RELAY_PRICE_MAP") {
             config.price_map = parse_price_map(&spec);
         }
         config
+    }
+
+    /// Whether a cache row created at `created_at` is still fresh at `now` under `cache_ttl_secs`.
+    /// A TTL of `0` (the default) means "never expire" — the original cache behavior.
+    pub fn cache_is_fresh(&self, created_at: i64, now: i64) -> bool {
+        self.cache_ttl_secs <= 0 || now.saturating_sub(created_at) < self.cache_ttl_secs
     }
 
     /// Short human label for the upstream status shown on the console.
@@ -268,6 +286,19 @@ mod tests {
         assert_eq!(pm.cost("unknown", 1_000_000, 1_000_000), 0.0);
         // Garbage entries were skipped; only the three valid models survive.
         assert!((pm.cost("half", 1_000_000, 1_000_000) - 3.0).abs() < 1e-9);
+    }
+
+    #[test]
+    fn cache_ttl_zero_never_expires_positive_expires() {
+        let mut c = Config::dev();
+        // Default TTL 0 => a very old row is still fresh (never expires).
+        assert_eq!(c.cache_ttl_secs, 0);
+        assert!(c.cache_is_fresh(0, 1_000_000));
+        // A positive TTL expires rows older than the window.
+        c.cache_ttl_secs = 60;
+        assert!(c.cache_is_fresh(100, 159)); // 59s old — fresh
+        assert!(!c.cache_is_fresh(100, 160)); // exactly 60s old — expired
+        assert!(!c.cache_is_fresh(100, 5_000)); // long stale
     }
 
     #[test]

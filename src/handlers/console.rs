@@ -70,6 +70,8 @@ pub async fn create_key(
         owner_sub: who.subject.clone(),
         created_at: now_secs(),
         revoked_at: 0,
+        budget_tokens: 0,
+        budget_usd: 0.0,
     };
     state.store.create_api_key(&key).await?;
     tracing::info!(owner = who.subject, key = key.id, "api key minted");
@@ -113,6 +115,53 @@ pub async fn revoke_key(
             &who.email,
             &id,
             "api key revoked",
+        ));
+    }
+    Ok(redirect("/"))
+}
+
+// ===========================================================================
+// POST /keys/{id}/budget — set the monthly token/USD budget
+// ===========================================================================
+
+#[derive(Debug, Deserialize)]
+pub struct BudgetForm {
+    #[serde(default)]
+    pub csrf_token: String,
+    /// Monthly token budget; blank / `0` / unparseable => unlimited.
+    #[serde(default)]
+    pub budget_tokens: String,
+    /// Monthly USD budget; blank / `0` / unparseable => unlimited.
+    #[serde(default)]
+    pub budget_usd: String,
+}
+
+pub async fn set_budget(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<BudgetForm>,
+) -> Result<Response, AppError> {
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and try again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    // Blank / negative / unparseable degrade to `0` = unlimited (a forgiving, boring form).
+    let budget_tokens = form.budget_tokens.trim().parse::<i64>().unwrap_or(0).max(0);
+    let budget_usd = form.budget_usd.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+    // Ownership-scoped: a user can only budget their own keys.
+    let changed = state
+        .store
+        .set_api_key_budget(&id, &who.subject, budget_tokens, budget_usd)
+        .await?;
+    if changed {
+        state.audit.emit(AuditEvent::notice(
+            "relay.key_budget",
+            &who.email,
+            &id,
+            "api key budget updated",
         ));
     }
     Ok(redirect("/"))
@@ -316,7 +365,7 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
     }
     keys.iter()
         .map(|k| {
-            let (state_badge, action) = if k.is_active() {
+            let (state_badge, action, budget) = if k.is_active() {
                 (
                     "<span class=\"state-badge state-badge--open\">active</span>".to_string(),
                     format!(
@@ -327,10 +376,12 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
                         id = esc(&k.id),
                         csrf = esc(csrf),
                     ),
+                    render_budget_form(k, csrf),
                 )
             } else {
                 (
                     "<span class=\"state-badge state-badge--closed\">revoked</span>".to_string(),
+                    String::new(),
                     String::new(),
                 )
             };
@@ -342,16 +393,62 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
     {action}
   </div>
   <span class="key-item__meta"><code>{id}</code> · created {created}</span>
+  {budget}
 </li>"##,
                 name = esc(&k.name),
                 state_badge = state_badge,
                 action = action,
                 id = esc(&k.id),
                 created = esc(&fmt_ts(k.created_at)),
+                budget = budget,
             )
         })
         .collect::<Vec<_>>()
         .join("")
+}
+
+/// Inline "monthly budget" form for one active key. Shows the current limits (or "unlimited") and
+/// lets the owner set a token and/or USD cap; a `0`/blank field means unlimited. CSRF-protected.
+fn render_budget_form(k: &ApiKey, csrf: &str) -> String {
+    let tokens_val = if k.budget_tokens > 0 {
+        k.budget_tokens.to_string()
+    } else {
+        String::new()
+    };
+    let usd_val = if k.budget_usd > 0.0 {
+        format!("{:.4}", k.budget_usd)
+    } else {
+        String::new()
+    };
+    let summary = if k.has_budget() {
+        let t = if k.budget_tokens > 0 {
+            format!("{} tokens/mo", k.budget_tokens)
+        } else {
+            "unlimited tokens".to_string()
+        };
+        let u = if k.budget_usd > 0.0 {
+            format!("${:.2}/mo", k.budget_usd)
+        } else {
+            "unlimited $".to_string()
+        };
+        format!("{t} · {u}")
+    } else {
+        "no budget (unlimited)".to_string()
+    };
+    format!(
+        r##"<form class="budget-form" method="post" action="/keys/{id}/budget">
+    <input type="hidden" name="csrf_token" value="{csrf}">
+    <span class="key-item__meta">Budget: {summary}</span>
+    <input class="budget-input" type="number" min="0" step="1" name="budget_tokens" value="{tokens}" placeholder="tokens/mo" aria-label="Monthly token budget" autocomplete="off">
+    <input class="budget-input" type="number" min="0" step="0.0001" name="budget_usd" value="{usd}" placeholder="$/mo" aria-label="Monthly USD budget" autocomplete="off">
+    <button class="btn btn-ghost btn-sm" type="submit">Save budget</button>
+  </form>"##,
+        id = esc(&k.id),
+        csrf = esc(csrf),
+        summary = esc(&summary),
+        tokens = esc(&tokens_val),
+        usd = esc(&usd_val),
+    )
 }
 
 fn render_log(log: &[RequestLog]) -> String {

@@ -50,6 +50,15 @@ pub async fn chat_completions(
         );
     }
 
+    // --- 2b. per-key monthly budget ----------------------------------------
+    // Only when a budget is set on the key (the default unlimited key skips the extra rollup).
+    // Reuses the request log's estimated cost pipeline: sum this month's tokens + USD and refuse
+    // once EITHER configured cap is reached. Fails OPEN on a store error (never blocks on an
+    // infra hiccup — the same posture as the cache-miss path).
+    if let Some(resp) = enforce_budget(&state, &key).await {
+        return resp;
+    }
+
     // --- 3. parse the OpenAI request body ----------------------------------
     let req: ChatRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
@@ -76,7 +85,7 @@ pub async fn chat_completions(
         );
     }
 
-    let prompt_hash = gateway::prompt_hash(&req.model, &req.messages);
+    let prompt_hash = gateway::prompt_hash(&req.model, &req.messages, req.temperature, req.max_tokens);
 
     // --- 3b. streaming branch (additive) -----------------------------------
     // Only when the client asked for `stream:true`. The non-streaming path below is byte-for-byte
@@ -85,15 +94,11 @@ pub async fn chat_completions(
         return stream_completion(&state, &key, &req, &prompt_hash).await;
     }
 
-    // --- 4. cache lookup ----------------------------------------------------
-    match state.store.get_cache(&prompt_hash).await {
-        Ok(Some(hit)) => {
-            let prompt_tokens = gateway::prompt_token_estimate(&req.messages);
-            log_and_audit(&state, &key, &req.model, &prompt_hash, prompt_tokens, 0, true).await;
-            return json_body(hit.response_body);
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(error = %e, "cache lookup failed — treating as miss"),
+    // --- 4. cache lookup (TTL-aware; a stale row is evicted so the miss below refreshes it) ---
+    if let Some(hit) = fresh_cache(&state, &prompt_hash).await {
+        let prompt_tokens = gateway::prompt_token_estimate(&req.messages);
+        log_and_audit(&state, &key, &req.model, &prompt_hash, prompt_tokens, 0, true).await;
+        return json_body(hit.response_body);
     }
 
     // --- 5. miss: forward upstream, or serve the offline stub --------------
@@ -201,6 +206,40 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<ApiKey, R
     }
 }
 
+/// Enforce the key's monthly budget. Returns `Some(429 budget_exceeded)` when a configured
+/// token OR USD cap is already reached for the current calendar month; `None` (allow) when the
+/// key has no budget, is under budget, or the usage rollup fails (fail-open). Emits a `warning`
+/// audit event on refusal.
+async fn enforce_budget(state: &AppState, key: &ApiKey) -> Option<Response> {
+    if !key.has_budget() {
+        return None;
+    }
+    let since = crate::month_start_secs(now_secs());
+    let usage = match state.store.usage_since(&key.id, since).await {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!(error = %e, "budget usage rollup failed — allowing request");
+            return None;
+        }
+    };
+    let over_tokens = key.budget_tokens > 0 && usage.tokens >= key.budget_tokens;
+    let over_cost = key.budget_usd > 0.0 && usage.cost_usd >= key.budget_usd;
+    if over_tokens || over_cost {
+        state.audit.emit(AuditEvent::warning(
+            "relay.budget_exceeded",
+            &key.id,
+            "chat.completions",
+            "monthly per-key budget reached",
+        ));
+        return Some(error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "budget_exceeded",
+            "Monthly budget exceeded for this API key. Raise the budget or wait for the next month.",
+        ));
+    }
+    None
+}
+
 /// Record the request-log row and emit the non-blocking audit event. Never carries prompt text.
 async fn log_and_audit(
     state: &AppState,
@@ -259,6 +298,27 @@ fn error_response(status: StatusCode, type_: &str, message: &str) -> Response {
     resp
 }
 
+/// TTL-aware cache read. Returns the stored [`CacheEntry`] only when it is still fresh under
+/// `RELAY_CACHE_TTL_SECS`; a stale row is EVICTED (so the caller's miss path re-inserts a fresh
+/// answer, since `put_cache` is first-writer-wins) and treated as a miss. A store error also
+/// degrades to a miss — the request is still served.
+async fn fresh_cache(state: &AppState, prompt_hash: &str) -> Option<CacheEntry> {
+    match state.store.get_cache(prompt_hash).await {
+        Ok(Some(hit)) if state.config.cache_is_fresh(hit.created_at, now_secs()) => Some(hit),
+        Ok(Some(_)) => {
+            if let Err(e) = state.store.delete_cache(prompt_hash).await {
+                tracing::warn!(error = %e, "stale cache eviction failed");
+            }
+            None
+        }
+        Ok(None) => None,
+        Err(e) => {
+            tracing::warn!(error = %e, "cache lookup failed — treating as miss");
+            None
+        }
+    }
+}
+
 /// Return a pre-serialized `chat.completion` JSON string with the right content type.
 fn json_body(body: String) -> Response {
     (
@@ -280,17 +340,13 @@ async fn stream_completion(
     req: &ChatRequest,
     prompt_hash: &str,
 ) -> Response {
-    // --- cache lookup: re-stream the stored body token-by-token ------------
-    match state.store.get_cache(prompt_hash).await {
-        Ok(Some(hit)) => {
-            let (content, prompt_tokens, completion_tokens) =
-                gateway::extract_content_and_usage(&hit.response_body);
-            log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, completion_tokens, true)
-                .await;
-            return sse_body(gateway::content_to_sse(&req.model, &content));
-        }
-        Ok(None) => {}
-        Err(e) => tracing::warn!(error = %e, "cache lookup failed — treating as miss"),
+    // --- cache lookup: re-stream the stored body token-by-token (TTL-aware) ------------
+    if let Some(hit) = fresh_cache(state, prompt_hash).await {
+        let (content, prompt_tokens, completion_tokens) =
+            gateway::extract_content_and_usage(&hit.response_body);
+        log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, completion_tokens, true)
+            .await;
+        return sse_body(gateway::content_to_sse(&req.model, &content));
     }
 
     // --- miss: forward upstream (SSE passthrough), or stream the stub ------

@@ -65,6 +65,7 @@ pub fn app(state: AppState) -> Router {
         .route("/", get(handlers::console::index))
         .route("/keys", post(handlers::console::create_key))
         .route("/keys/{id}/revoke", post(handlers::console::revoke_key))
+        .route("/keys/{id}/budget", post(handlers::console::set_budget))
         // --- public OpenAI-compatible gateway (own bearer-key auth) ---
         .route("/v1/chat/completions", post(handlers::v1::chat_completions))
         .route("/v1/models", get(handlers::v1::list_models))
@@ -177,6 +178,8 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
                         owner_sub: "service".to_string(),
                         created_at: now_secs(),
                         revoked_at: 0,
+                        budget_tokens: 0,
+                        budget_usd: 0.0,
                     };
                     match store.upsert_api_key(&key).await {
                         Ok(()) => seeded += 1,
@@ -254,6 +257,20 @@ pub fn now_secs() -> i64 {
         .duration_since(UNIX_EPOCH)
         .expect("system clock before UNIX epoch")
         .as_secs() as i64
+}
+
+/// Epoch-seconds of the start of the UTC calendar month containing `now` — the per-key budget
+/// period boundary. Usage is summed from this instant to enforce a MONTHLY budget. Falls back to
+/// `now` on the (unreachable) date-conversion error, so a budget check never panics.
+pub fn month_start_secs(now: i64) -> i64 {
+    use time::{Date, OffsetDateTime, Time};
+    let Ok(dt) = OffsetDateTime::from_unix_timestamp(now) else {
+        return now;
+    };
+    match Date::from_calendar_date(dt.year(), dt.month(), 1) {
+        Ok(first) => first.with_time(Time::MIDNIGHT).assume_utc().unix_timestamp(),
+        Err(_) => now,
+    }
 }
 
 /// Parse a `RELAY_SERVICE_KEYS` spec: comma-separated `name=secret` pairs (e.g.

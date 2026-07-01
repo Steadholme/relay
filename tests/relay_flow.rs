@@ -12,6 +12,11 @@ use tower::ServiceExt;
 
 /// Seed an active API key into the dev store and return its plaintext secret.
 async fn seed_key(state: &AppState) -> String {
+    seed_key_with_budget(state, 0, 0.0).await
+}
+
+/// Seed an active API key with an optional monthly token/USD budget (`0` = unlimited).
+async fn seed_key_with_budget(state: &AppState, budget_tokens: i64, budget_usd: f64) -> String {
     let secret = auth::new_api_key_secret();
     state
         .store
@@ -22,6 +27,8 @@ async fn seed_key(state: &AppState) -> String {
             owner_sub: "u_test".to_string(),
             created_at: now_secs(),
             revoked_at: 0,
+            budget_tokens,
+            budget_usd,
         })
         .await
         .unwrap();
@@ -191,6 +198,62 @@ async fn models_lists_stub_for_keyed_caller() {
     assert_eq!(v["object"], "list");
     assert_eq!(v["data"][0]["id"], "relay-stub");
     assert_eq!(v["data"][0]["owned_by"], "relay");
+}
+
+#[tokio::test]
+async fn budget_exceeded_after_first_request() {
+    // A tiny 1-token monthly budget: the first request (period usage 0) passes and logs tokens;
+    // the second is refused with 429 {"type":"budget_exceeded"} before any completion is served.
+    let state = build_dev_state();
+    let secret = seed_key_with_budget(&state, 1, 0.0).await;
+    let router = app(state);
+
+    let make = || {
+        Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {secret}"))
+            .body(Body::from(
+                r#"{"model":"relay-stub","messages":[{"role":"user","content":"hello there budget"}]}"#,
+            ))
+            .unwrap()
+    };
+
+    let resp1 = router.clone().oneshot(make()).await.unwrap();
+    assert_eq!(resp1.status(), StatusCode::OK);
+
+    let resp2 = router.clone().oneshot(make()).await.unwrap();
+    assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp2).await).unwrap();
+    assert_eq!(v["error"]["type"], "budget_exceeded");
+}
+
+#[tokio::test]
+async fn temperature_splits_cache_key() {
+    // temperature is folded into the cache key: temp=0 and temp=1.5 over identical messages no
+    // longer collide (distinct completions), while a repeated temp=0 is a byte-identical cache hit.
+    let state = build_dev_state();
+    let secret = seed_key(&state).await;
+    let router = app(state);
+
+    let make = |temp: &str| {
+        Request::post("/v1/chat/completions")
+            .header("content-type", "application/json")
+            .header("authorization", format!("Bearer {secret}"))
+            .body(Body::from(format!(
+                r#"{{"model":"relay-stub","temperature":{temp},"messages":[{{"role":"user","content":"same prompt different temp"}}]}}"#
+            )))
+            .unwrap()
+    };
+
+    let b0 = body_string(router.clone().oneshot(make("0")).await.unwrap()).await;
+    let b15 = body_string(router.clone().oneshot(make("1.5")).await.unwrap()).await;
+    let v0: serde_json::Value = serde_json::from_str(&b0).unwrap();
+    let v15: serde_json::Value = serde_json::from_str(&b15).unwrap();
+    assert_ne!(v0["id"], v15["id"], "different temperature must be a cache miss");
+
+    // Repeating temp=0 IS a cache hit -> the stored body verbatim (same id).
+    let b0_again = body_string(router.clone().oneshot(make("0")).await.unwrap()).await;
+    assert_eq!(b0, b0_again, "same temperature must hit the cache");
 }
 
 #[tokio::test]

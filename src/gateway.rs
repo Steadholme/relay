@@ -56,12 +56,25 @@ pub enum GatewayError {
     Upstream(String),
 }
 
-/// Deterministic cache key: lowercase-hex SHA-256 of the model plus every message, separated by
-/// control bytes so distinct messages can never collide by concatenation.
-pub fn prompt_hash(model: &str, messages: &[ChatMessage]) -> String {
+/// Deterministic cache key: lowercase-hex SHA-256 of the model, the sampling parameters
+/// (`temperature`, `max_tokens`), and every message, separated by control bytes so distinct inputs
+/// can never collide by concatenation. Folding the sampling parameters in means `temperature=0` and
+/// `temperature=1.5` over the same messages get DISTINCT cache keys (they no longer share a cached
+/// answer). An unset parameter hashes as the empty string, so a request that omits it keeps a
+/// stable key.
+pub fn prompt_hash(
+    model: &str,
+    messages: &[ChatMessage],
+    temperature: Option<f64>,
+    max_tokens: Option<i64>,
+) -> String {
     let mut h = Sha256::new();
     h.update(model.as_bytes());
     h.update([0x1e]); // record separator
+    h.update(fmt_opt_f64(temperature).as_bytes());
+    h.update([0x1f]); // unit separator
+    h.update(fmt_opt_i64(max_tokens).as_bytes());
+    h.update([0x1e]);
     for m in messages {
         h.update(m.role.as_bytes());
         h.update([0x1f]); // unit separator
@@ -69,6 +82,18 @@ pub fn prompt_hash(model: &str, messages: &[ChatMessage]) -> String {
         h.update([0x1e]);
     }
     hex::encode(h.finalize())
+}
+
+/// Canonical, deterministic rendering of an optional sampling float for the cache key. `None` is
+/// the empty string (distinct from any present value); a present value uses Rust's shortest
+/// round-trip float formatting, so `0.0`→`"0"` and `1.5`→`"1.5"` never collide.
+fn fmt_opt_f64(v: Option<f64>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_default()
+}
+
+/// Canonical rendering of an optional integer sampling parameter for the cache key.
+fn fmt_opt_i64(v: Option<i64>) -> String {
+    v.map(|x| x.to_string()).unwrap_or_default()
 }
 
 /// Coarse token estimate (~4 chars/token, min 1 for non-empty text). Good enough for the cost log;
@@ -433,9 +458,33 @@ mod tests {
         let a = vec![msg("user", "hello")];
         let b = vec![msg("user", "hello")];
         let c = vec![msg("user", "Hello")];
-        assert_eq!(prompt_hash("m", &a), prompt_hash("m", &b));
-        assert_ne!(prompt_hash("m", &a), prompt_hash("m", &c));
-        assert_ne!(prompt_hash("m1", &a), prompt_hash("m2", &a));
+        assert_eq!(prompt_hash("m", &a, None, None), prompt_hash("m", &b, None, None));
+        assert_ne!(prompt_hash("m", &a, None, None), prompt_hash("m", &c, None, None));
+        assert_ne!(prompt_hash("m1", &a, None, None), prompt_hash("m2", &a, None, None));
+    }
+
+    #[test]
+    fn prompt_hash_folds_in_sampling_params() {
+        let m = vec![msg("user", "hello")];
+        // temperature=0 and temperature=1.5 over identical messages must NOT collide.
+        assert_ne!(
+            prompt_hash("m", &m, Some(0.0), None),
+            prompt_hash("m", &m, Some(1.5), None)
+        );
+        // max_tokens changes the key too.
+        assert_ne!(
+            prompt_hash("m", &m, Some(0.0), Some(16)),
+            prompt_hash("m", &m, Some(0.0), Some(256))
+        );
+        // Omitting a parameter (None) is distinct from any present value, and stable.
+        assert_ne!(
+            prompt_hash("m", &m, None, None),
+            prompt_hash("m", &m, Some(0.0), None)
+        );
+        assert_eq!(
+            prompt_hash("m", &m, Some(0.7), Some(64)),
+            prompt_hash("m", &m, Some(0.7), Some(64))
+        );
     }
 
     #[test]

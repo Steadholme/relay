@@ -250,6 +250,15 @@ hr { border: none; border-top: 1px solid var(--border); margin: 20px 0; }
 .state-badge--closed { background: var(--surface-2); color: var(--ink-3); border: 1px solid var(--border-2); }
 .inline-form { margin: 0 0 0 auto; display: inline-flex; }
 
+/* -------------------------------------------------------------- per-key budget form */
+.budget-form { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; margin-top: 4px; }
+.budget-form .key-item__meta { margin-right: 4px; }
+.budget-input {
+  width: 108px; font-size: 12.5px; font-family: var(--mono);
+  padding: 5px 8px; border: 1px solid var(--border); border-radius: var(--radius-sm);
+  background: var(--surface); color: var(--ink);
+}
+
 /* -------------------------------------------------------------- token reveal */
 .token-reveal { background: var(--ok-soft); border: 1px solid var(--ok-border); border-radius: var(--radius); padding: 16px 18px; margin-bottom: 20px; }
 .token-reveal__label { margin: 0 0 8px; font-weight: 600; color: var(--ok-ink); font-size: 13px; }

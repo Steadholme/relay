@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 use crate::config::LOG_LIMIT;
-use crate::model::{ApiKey, CacheEntry, KeyUsage, RequestLog, RequestStats};
+use crate::model::{ApiKey, CacheEntry, KeyUsage, PeriodUsage, RequestLog, RequestStats};
 
 /// Storage failure surfaced to the handler layer (mapped to a 500 `server_error`).
 #[derive(Debug, Error)]
@@ -53,6 +53,16 @@ pub trait Store: Send + Sync {
         revoked_at: i64,
     ) -> Result<bool, StoreError>;
 
+    /// Set (or clear, with `0`) a key's monthly token/USD budget, scoped to its owner. Returns
+    /// whether a row changed (an active, owned key existed).
+    async fn set_api_key_budget(
+        &self,
+        id: &str,
+        owner_sub: &str,
+        budget_tokens: i64,
+        budget_usd: f64,
+    ) -> Result<bool, StoreError>;
+
     // --- request log ---------------------------------------------------------
     /// Append one served-request row (audit/cost). Carries NO prompt text.
     async fn insert_request_log(&self, entry: &RequestLog) -> Result<(), StoreError>;
@@ -68,6 +78,11 @@ pub trait Store: Send + Sync {
     /// console "Usage & cost" table.
     async fn usage_by_key(&self, owner_sub: &str) -> Result<Vec<KeyUsage>, StoreError>;
 
+    /// One key's usage (total tokens + estimated cost) since `since` epoch-seconds inclusive — the
+    /// per-key budget check. Reuses the request log's `cost_usd`, so it stays in lockstep with the
+    /// console cost estimate.
+    async fn usage_since(&self, api_key_id: &str, since: i64) -> Result<PeriodUsage, StoreError>;
+
     // --- response cache ------------------------------------------------------
     /// Fetch a cached completion by its `prompt_hash`.
     async fn get_cache(&self, prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError>;
@@ -75,6 +90,10 @@ pub trait Store: Send + Sync {
     /// Store a completion in the cache. First writer wins (`ON CONFLICT DO NOTHING`): a concurrent
     /// identical miss simply keeps the existing row.
     async fn put_cache(&self, entry: &CacheEntry) -> Result<(), StoreError>;
+
+    /// Evict a cache row by its `prompt_hash` (used to expire a stale entry so the next miss can
+    /// refresh it). A no-op when the row is already gone.
+    async fn delete_cache(&self, prompt_hash: &str) -> Result<(), StoreError>;
 }
 
 // --------------------------------------------------------------------------------------
@@ -168,6 +187,27 @@ impl Store for InMemoryStore {
         }
     }
 
+    async fn set_api_key_budget(
+        &self,
+        id: &str,
+        owner_sub: &str,
+        budget_tokens: i64,
+        budget_usd: f64,
+    ) -> Result<bool, StoreError> {
+        let mut keys = self.api_keys.lock().expect("api_keys lock poisoned");
+        match keys
+            .iter_mut()
+            .find(|k| k.id == id && k.owner_sub == owner_sub && k.revoked_at == 0)
+        {
+            Some(k) => {
+                k.budget_tokens = budget_tokens.max(0);
+                k.budget_usd = budget_usd.max(0.0);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
     async fn insert_request_log(&self, entry: &RequestLog) -> Result<(), StoreError> {
         self.request_log
             .lock()
@@ -231,6 +271,18 @@ impl Store for InMemoryStore {
         Ok(v)
     }
 
+    async fn usage_since(&self, api_key_id: &str, since: i64) -> Result<PeriodUsage, StoreError> {
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut usage = PeriodUsage::default();
+        for r in log.iter() {
+            if r.api_key_id == api_key_id && r.created_at >= since {
+                usage.tokens += r.prompt_tokens + r.completion_tokens;
+                usage.cost_usd += r.cost_usd;
+            }
+        }
+        Ok(usage)
+    }
+
     async fn get_cache(&self, prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError> {
         Ok(self
             .cache
@@ -246,6 +298,14 @@ impl Store for InMemoryStore {
         if !cache.iter().any(|c| c.prompt_hash == entry.prompt_hash) {
             cache.push(entry.clone());
         }
+        Ok(())
+    }
+
+    async fn delete_cache(&self, prompt_hash: &str) -> Result<(), StoreError> {
+        self.cache
+            .lock()
+            .expect("cache lock poisoned")
+            .retain(|c| c.prompt_hash != prompt_hash);
         Ok(())
     }
 }
@@ -299,6 +359,18 @@ impl PgStore {
         sqlx::query("CREATE INDEX IF NOT EXISTS idx_api_keys_owner ON api_keys (owner_sub)")
             .execute(&self.pool)
             .await?;
+        // Additive: optional monthly per-key budgets for existing deployments (idempotent, standard
+        // SQL). `0` means unlimited, so pre-existing rows default to the unchanged (no-budget) path.
+        sqlx::query(
+            "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS budget_tokens BIGINT NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS budget_usd DOUBLE PRECISION NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS request_log (\
@@ -347,6 +419,8 @@ impl PgStore {
             owner_sub: row.try_get("owner_sub")?,
             created_at: row.try_get("created_at")?,
             revoked_at: row.try_get("revoked_at")?,
+            budget_tokens: row.try_get("budget_tokens")?,
+            budget_usd: row.try_get("budget_usd")?,
         })
     }
 
@@ -369,8 +443,9 @@ impl PgStore {
 impl Store for PgStore {
     async fn create_api_key(&self, key: &ApiKey) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO api_keys (id, name, key_hash, owner_sub, created_at, revoked_at) \
-             VALUES ($1, $2, $3, $4, $5, $6)",
+            "INSERT INTO api_keys \
+                 (id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
         )
         .bind(&key.id)
         .bind(&key.name)
@@ -378,6 +453,8 @@ impl Store for PgStore {
         .bind(&key.owner_sub)
         .bind(key.created_at)
         .bind(key.revoked_at)
+        .bind(key.budget_tokens)
+        .bind(key.budget_usd)
         .execute(&self.pool)
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -386,10 +463,12 @@ impl Store for PgStore {
 
     async fn upsert_api_key(&self, key: &ApiKey) -> Result<(), StoreError> {
         sqlx::query(
-            "INSERT INTO api_keys (id, name, key_hash, owner_sub, created_at, revoked_at) \
-             VALUES ($1, $2, $3, $4, $5, $6) \
+            "INSERT INTO api_keys \
+                 (id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, key_hash = EXCLUDED.key_hash, \
-             owner_sub = EXCLUDED.owner_sub, revoked_at = EXCLUDED.revoked_at",
+             owner_sub = EXCLUDED.owner_sub, revoked_at = EXCLUDED.revoked_at, \
+             budget_tokens = EXCLUDED.budget_tokens, budget_usd = EXCLUDED.budget_usd",
         )
         .bind(&key.id)
         .bind(&key.name)
@@ -397,6 +476,8 @@ impl Store for PgStore {
         .bind(&key.owner_sub)
         .bind(key.created_at)
         .bind(key.revoked_at)
+        .bind(key.budget_tokens)
+        .bind(key.budget_usd)
         .execute(&self.pool)
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -405,7 +486,7 @@ impl Store for PgStore {
 
     async fn list_api_keys(&self, owner_sub: &str) -> Result<Vec<ApiKey>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at \
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd \
              FROM api_keys WHERE owner_sub = $1 ORDER BY created_at DESC, id DESC",
         )
         .bind(owner_sub)
@@ -420,7 +501,7 @@ impl Store for PgStore {
 
     async fn find_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKey>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at \
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd \
              FROM api_keys WHERE key_hash = $1",
         )
         .bind(key_hash)
@@ -446,6 +527,27 @@ impl Store for PgStore {
              WHERE id = $2 AND owner_sub = $3 AND revoked_at = 0",
         )
         .bind(revoked_at)
+        .bind(id)
+        .bind(owner_sub)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn set_api_key_budget(
+        &self,
+        id: &str,
+        owner_sub: &str,
+        budget_tokens: i64,
+        budget_usd: f64,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE api_keys SET budget_tokens = $1, budget_usd = $2 \
+             WHERE id = $3 AND owner_sub = $4 AND revoked_at = 0",
+        )
+        .bind(budget_tokens.max(0))
+        .bind(budget_usd.max(0.0))
         .bind(id)
         .bind(owner_sub)
         .execute(&self.pool)
@@ -558,6 +660,25 @@ impl Store for PgStore {
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
 
+    async fn usage_since(&self, api_key_id: &str, since: i64) -> Result<PeriodUsage, StoreError> {
+        let row = sqlx::query(
+            "SELECT CAST(COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS BIGINT) AS tokens, \
+                    COALESCE(SUM(cost_usd), 0) AS cost_usd \
+             FROM request_log WHERE api_key_id = $1 AND created_at >= $2",
+        )
+        .bind(api_key_id)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(PeriodUsage {
+            tokens: row.try_get("tokens").map_err(|e| StoreError::Backend(e.to_string()))?,
+            cost_usd: row
+                .try_get("cost_usd")
+                .map_err(|e| StoreError::Backend(e.to_string()))?,
+        })
+    }
+
     async fn get_cache(&self, prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError> {
         let row = sqlx::query(
             "SELECT prompt_hash, model, response_body, created_at FROM cache WHERE prompt_hash = $1",
@@ -597,6 +718,15 @@ impl Store for PgStore {
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(())
     }
+
+    async fn delete_cache(&self, prompt_hash: &str) -> Result<(), StoreError> {
+        sqlx::query("DELETE FROM cache WHERE prompt_hash = $1")
+            .bind(prompt_hash)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -611,6 +741,8 @@ mod tests {
             owner_sub: owner.to_string(),
             created_at: 1,
             revoked_at: 0,
+            budget_tokens: 0,
+            budget_usd: 0.0,
         }
     }
 
@@ -674,6 +806,60 @@ mod tests {
         assert_eq!(usage[0].requests, 2);
         assert_eq!(usage[0].prompt_tokens, 2);
         assert!((usage[0].cost_usd - 1.0).abs() < 1e-9);
+    }
+
+    #[tokio::test]
+    async fn budget_set_scoped_and_usage_since_windowed() {
+        let store = InMemoryStore::new();
+        store.create_api_key(&key("ak_1", "alice", "h1")).await.unwrap();
+        // Owner-scoped: bob cannot set alice's budget; alice can.
+        assert!(!store.set_api_key_budget("ak_1", "bob", 100, 1.0).await.unwrap());
+        assert!(store.set_api_key_budget("ak_1", "alice", 100, 1.0).await.unwrap());
+        let k = store.find_api_key_by_hash("h1").await.unwrap().unwrap();
+        assert_eq!(k.budget_tokens, 100);
+        assert!((k.budget_usd - 1.0).abs() < 1e-9);
+        assert!(k.has_budget());
+
+        // usage_since sums tokens+cost for ONE key at/after the cutoff only.
+        for (i, (kid, ts)) in [("ak_1", 5), ("ak_1", 10), ("ak_1", 20)].into_iter().enumerate() {
+            store
+                .insert_request_log(&RequestLog {
+                    id: format!("rq_{i}"),
+                    api_key_id: kid.to_string(),
+                    model: "m".to_string(),
+                    prompt_hash: "p".to_string(),
+                    prompt_tokens: 3,
+                    completion_tokens: 2,
+                    cost_usd: 0.5,
+                    cached: false,
+                    created_at: ts,
+                })
+                .await
+                .unwrap();
+        }
+        // since=10 => rows at 10 and 20 count: tokens = (3+2)*2 = 10, cost = 1.0.
+        let u = store.usage_since("ak_1", 10).await.unwrap();
+        assert_eq!(u.tokens, 10);
+        assert!((u.cost_usd - 1.0).abs() < 1e-9);
+        // A different key sees none of ak_1's usage.
+        assert_eq!(store.usage_since("ak_2", 0).await.unwrap().tokens, 0);
+    }
+
+    #[tokio::test]
+    async fn delete_cache_evicts_row() {
+        let store = InMemoryStore::new();
+        let a = CacheEntry {
+            prompt_hash: "ph".to_string(),
+            model: "m".to_string(),
+            response_body: "A".to_string(),
+            created_at: 1,
+        };
+        store.put_cache(&a).await.unwrap();
+        assert!(store.get_cache("ph").await.unwrap().is_some());
+        store.delete_cache("ph").await.unwrap();
+        assert!(store.get_cache("ph").await.unwrap().is_none());
+        // Deleting a missing row is a no-op.
+        store.delete_cache("ph").await.unwrap();
     }
 
     #[tokio::test]

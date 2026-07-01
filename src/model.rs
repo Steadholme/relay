@@ -15,6 +15,10 @@ pub struct ApiKey {
     pub created_at: i64,
     /// `0` while active; the revocation epoch-seconds once revoked.
     pub revoked_at: i64,
+    /// Optional monthly token budget (prompt+completion). `0` means unlimited.
+    pub budget_tokens: i64,
+    /// Optional monthly USD budget (estimated, from the price table). `0` means unlimited.
+    pub budget_usd: f64,
 }
 
 impl ApiKey {
@@ -22,6 +26,22 @@ impl ApiKey {
     pub fn is_active(&self) -> bool {
         self.revoked_at == 0
     }
+
+    /// Whether ANY monthly budget (tokens or USD) is set on this key. `false` keys skip the
+    /// (extra) usage rollup entirely, so the default unlimited key path is unchanged.
+    pub fn has_budget(&self) -> bool {
+        self.budget_tokens > 0 || self.budget_usd > 0.0
+    }
+}
+
+/// A single key's usage over a bounded period (the current calendar month), used ONLY to enforce
+/// the per-key budget. Summed from the request log; carries NO prompt text.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct PeriodUsage {
+    /// prompt + completion tokens summed over the period.
+    pub tokens: i64,
+    /// Estimated USD cost summed over the period.
+    pub cost_usd: f64,
 }
 
 /// One served `/v1/chat/completions` request (audit/cost row). Carries NO prompt text — only the
