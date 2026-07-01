@@ -100,6 +100,7 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
     let config = Config::from_env();
 
     let store_kind = env_nonempty("RELAY_STORE").unwrap_or_else(|| "memory".to_string());
+    let require_persistence = require_persistence();
     let store: Arc<dyn Store> = match store_kind.as_str() {
         "postgres" => {
             let database_url = env_nonempty("RELAY_DATABASE_URL")
@@ -115,9 +116,24 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
             tracing::info!("postgres store ready (migrated)");
             Arc::new(pg)
         }
-        "memory" => Arc::new(InMemoryStore::new()),
+        "memory" => {
+            // Durability guard: under the prod profile (or an explicit REQUIRE_PERSISTENCE) the
+            // volatile in-memory store would silently drop every API key + request log on restart.
+            // Refuse at STARTUP naming the exact vars to set (never panic mid-request). Dev, with
+            // HOLDFAST_PROFILE unset, is untouched and stays memory-friendly.
+            if require_persistence {
+                return Err(
+                    "HOLDFAST_PROFILE=prod (or REQUIRE_PERSISTENCE) refuses the volatile in-memory \
+                     store: set RELAY_STORE=postgres and RELAY_DATABASE_URL (or DATABASE_URL) to \
+                     persist api keys + request logs"
+                        .to_string(),
+                );
+            }
+            Arc::new(InMemoryStore::new())
+        }
         other => return Err(format!("unknown RELAY_STORE={other} (use memory|postgres)")),
     };
+    tracing::info!(store = %store_kind, "durability posture");
 
     // Seed internal service API keys so the AI plane (Familiar/Warden/Grimoire/…) authenticates
     // against /v1 out of the box. Idempotent: safe to re-run on every boot, and a rotated secret
@@ -187,6 +203,16 @@ fn build_http_client() -> reqwest::Client {
         .connect_timeout(Duration::from_secs(10))
         .build()
         .expect("failed to build reqwest client")
+}
+
+/// Whether this boot must refuse a volatile (in-memory) store. True under the prod profile
+/// (`HOLDFAST_PROFILE=prod`, case-insensitive) or an explicit truthy `REQUIRE_PERSISTENCE`.
+/// When both are unset the dev in-memory path is preserved unchanged.
+fn require_persistence() -> bool {
+    env_nonempty("HOLDFAST_PROFILE")
+        .map(|p| p.trim().eq_ignore_ascii_case("prod"))
+        .unwrap_or(false)
+        || env_truthy("REQUIRE_PERSISTENCE")
 }
 
 /// Interpret a boolean-ish env var (`on` / `true` / `1` / `yes`, case-insensitive).
