@@ -186,7 +186,7 @@ fn render_stats(stats: &RequestStats, cache_size: i64) -> String {
         r##"<div class="stat-grid">
   <div class="stat"><div class="stat__num">{total}</div><div class="stat__label">Total requests</div></div>
   <div class="stat"><div class="stat__num">{cached}</div><div class="stat__label">Cache hits</div></div>
-  <div class="stat"><div class="stat__num">{rate}%</div><div class="stat__label">Hit rate</div></div>
+  <div class="stat"><div class="stat__num">{rate}%</div><div class="stat__meter" aria-hidden="true"><span style="width:{rate}%"></span></div><div class="stat__label">Hit rate</div></div>
   <div class="stat"><div class="stat__num">{size}</div><div class="stat__label">Cache size</div></div>
   <div class="stat"><div class="stat__num">{tokens}</div><div class="stat__label">Tokens (p+c)</div></div>
   <div class="stat"><div class="stat__num">${cost:.4}</div><div class="stat__label">Est. cost</div></div>

@@ -302,7 +302,7 @@ fn render_stats(state: &AppState, stats: &RequestStats) -> String {
         r##"<div class="stat-grid">
   <div class="stat"><div class="stat__num">{total}</div><div class="stat__label">Total requests</div></div>
   <div class="stat"><div class="stat__num">{cached}</div><div class="stat__label">Cache hits</div></div>
-  <div class="stat"><div class="stat__num">{rate}%</div><div class="stat__label">Hit rate</div></div>
+  <div class="stat"><div class="stat__num">{rate}%</div><div class="stat__meter" aria-hidden="true"><span style="width:{rate}%"></span></div><div class="stat__label">Hit rate</div></div>
   <div class="stat"><div class="stat__num">{tokens}</div><div class="stat__label">Tokens (p+c)</div></div>
   <div class="stat"><div class="stat__num">${cost:.4}</div><div class="stat__label">Est. cost</div></div>
   <div class="stat"><div class="stat__num {up_class}">{up_label}</div><div class="stat__label">Mode</div></div>
