@@ -8,15 +8,14 @@
   <style>{{CSS}}</style>
 </head>
 <body class="page-console">
-  <header class="topbar">
-    <div class="topbar__inner">
-      <a class="brand" href="/" aria-label="HOLDFAST Relay">
-        <span class="brand__glyph" aria-hidden="true">{{SHIELD}}</span>
-        <span class="brand__word">HOLDFAST</span>
-        <span class="brand__product">Relay</span>
-      </a>
-      <div class="topbar__right">{{USERBOX}}</div>
-    </div>
+  <header class="appbar">
+    <a class="appbar__brand" href="/" aria-label="HOLDFAST Relay">
+      <span class="app-tile" style="--app:#4f46e5;--app-soft:#eef0fe" aria-hidden="true">{{ICON}}</span>
+      <span class="appbar__name"><b>Relay</b><span>ai.w33d.xyz</span></span>
+    </a>
+    <nav class="appbar__nav" aria-label="Relay sections">{{NAV}}</nav>
+    <span class="appbar__spacer"></span>
+    <div class="appbar__right">{{USERBOX}}</div>
   </header>
 
   <main class="console">

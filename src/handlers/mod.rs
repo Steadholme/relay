@@ -20,8 +20,16 @@ use axum::response::{Html, IntoResponse, Response};
 /// Embedded design system, inlined into each rendered page's `<style>`.
 pub const APP_CSS: &str = include_str!("../../static/app.css");
 
-/// The HOLDFAST shield glyph (small, for the app-bar brand lockup).
-pub const SHIELD_SVG: &str = r##"<svg viewBox="0 0 48 48" fill="none" xmlns="http://www.w3.org/2000/svg"><defs><linearGradient id="hf-shield-sm" x1="8" y1="4" x2="40" y2="44" gradientUnits="userSpaceOnUse"><stop stop-color="#818CF8"/><stop offset="1" stop-color="#4F46E5"/></linearGradient></defs><path d="M24 4 8 9.5V22c0 11 7 17.4 16 21.5C33 39.4 40 33 40 22V9.5L24 4Z" fill="url(#hf-shield-sm)"/><rect x="20" y="19" width="8" height="13" rx="1" fill="#fff" fill-opacity="0.92"/><path d="M20 19v-2.5a4 4 0 0 1 8 0V19" stroke="#fff" stroke-width="2" stroke-opacity="0.92" fill="none"/></svg>"##;
+/// The Relay app-tile mark — a Lucide-style "zap" (the gateway energizes / routes calls).
+pub const APP_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>"##;
+
+/// Lucide-style line icons for the app-bar section nav + avatar menu.
+const ICON_CONSOLE: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>"##;
+const ICON_ADMIN: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>"##;
+const ICON_GRID: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>"##;
+const ICON_ACCOUNT: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>"##;
+const ICON_LOGOUT: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>"##;
+const ICON_CARET: &str = r##"<svg class="usermenu__caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>"##;
 
 /// Cross-subdomain SSO logout (terminated at the Keystone IdP behind the gateway).
 pub const LOGOUT_URL: &str = "https://sso.w33d.xyz/_gw/auth/logout";
@@ -56,9 +64,10 @@ pub fn short(s: &str, n: usize) -> String {
 pub fn page(title: &str, email: Option<&str>, body: &str) -> String {
     PAGE_HTML
         .replace("{{CSS}}", APP_CSS)
-        .replace("{{SHIELD}}", SHIELD_SVG)
+        .replace("{{ICON}}", APP_ICON_SVG)
         .replace("{{TITLE}}", &esc(title))
-        .replace("{{USERBOX}}", &userbox(title, email))
+        .replace("{{NAV}}", &nav(title))
+        .replace("{{USERBOX}}", &userbox(email))
         .replace("{{BODY}}", body)
 }
 
@@ -77,41 +86,89 @@ pub fn redirect(location: &str) -> Response {
     (StatusCode::SEE_OTHER, [(header::LOCATION, location.to_string())]).into_response()
 }
 
-/// The right side of the app-bar: the page title, an "All apps" link back to the apex portal, the
-/// signed-in identity chip (avatar initial + email, when known), and the cross-subdomain logout
-/// link. Shared by every page so the chrome stays identical across the estate.
-pub fn userbox(title: &str, email: Option<&str>) -> String {
-    // An "All apps" pill links back to the apex portal; a user chip (avatar initial + email)
-    // and the cross-subdomain logout complete the shared app-bar chrome.
-    let chip = match email {
-        Some(e) if !e.is_empty() => {
-            let initial = e
-                .chars()
-                .next()
-                .map(|c| c.to_uppercase().to_string())
-                .unwrap_or_else(|| "H".to_string());
-            format!(
-                "<span class=\"userchip\"><span class=\"userchip__avatar\" aria-hidden=\"true\">{}</span><span class=\"user-email\">{}</span></span>",
-                esc(&initial),
-                esc(e),
-            )
-        }
-        _ => String::new(),
+/// The app-bar section nav. It offers only this surface's real destinations: the per-owner
+/// console (`/`) and — when rendering the operator surface — the admin panel (`/admin`). The
+/// current section is marked `.is-active`. The admin link is emitted ONLY on the admin page
+/// (keyed off its title), so ordinary users are never handed a link that would 403.
+pub fn nav(title: &str) -> String {
+    let on_admin = title == "Relay Admin";
+    let console = format!(
+        "<a class=\"appnav{active}\" href=\"/\">{icon}<span>Console</span></a>",
+        active = if on_admin { "" } else { " is-active" },
+        icon = ICON_CONSOLE,
+    );
+    let admin = if on_admin {
+        format!(
+            "<a class=\"appnav is-active\" href=\"/admin\">{icon}<span>Admin</span></a>",
+            icon = ICON_ADMIN,
+        )
+    } else {
+        String::new()
+    };
+    format!("{console}{admin}")
+}
+
+/// The right side of the app-bar: an "All apps" waffle to the apex portal, then the avatar
+/// user-menu (a CSS focus-within dropdown) listing Account, All apps, and the SSO sign-out —
+/// PRESERVED as the same cross-subdomain GET link to [`LOGOUT_URL`]. When no identity is known
+/// the avatar falls back to a static glyph so the chrome never fails to render.
+pub fn userbox(email: Option<&str>) -> String {
+    // `avatar` is either escaped initials (identity known) or an inline SVG glyph (unknown).
+    let (avatar, name, sub) = match email {
+        Some(e) if !e.is_empty() => (esc(&initials(e)), esc(&local_part(e)), esc(e)),
+        _ => (ICON_ACCOUNT.to_string(), "Account".to_string(), "Not signed in".to_string()),
     };
     format!(
         concat!(
-            "<span class=\"topbar__title\">{title}</span>",
-            "<a class=\"allapps\" href=\"https://w33d.xyz\" title=\"All apps\">",
-            "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\">",
-            "<rect x=\"3\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"3\" width=\"7\" height=\"7\" rx=\"1.5\"/>",
-            "<rect x=\"3\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/><rect x=\"14\" y=\"14\" width=\"7\" height=\"7\" rx=\"1.5\"/></svg>All apps</a>",
-            "{chip}",
-            "<a class=\"btn btn-ghost btn-sm\" href=\"{LOGOUT_URL}\">Log out</a>",
+            "<a class=\"iconbtn\" href=\"https://w33d.xyz\" title=\"All apps\" aria-label=\"All apps\">{grid}</a>",
+            "<div class=\"usermenu\">",
+            "<button class=\"usermenu__btn\" type=\"button\" aria-haspopup=\"true\" aria-expanded=\"false\">",
+            "<span class=\"avatar\" aria-hidden=\"true\">{avatar}</span>",
+            "<span class=\"usermenu__name\">{name}</span>{caret}",
+            "</button>",
+            "<div class=\"usermenu__pop\" role=\"menu\">",
+            "<div class=\"usermenu__head\"><span class=\"avatar avatar--lg\" aria-hidden=\"true\">{avatar}</span>",
+            "<div><b>{name}</b><span>{sub}</span></div></div>",
+            "<a class=\"menuitem\" role=\"menuitem\" href=\"https://account.w33d.xyz\">{account}<span>Account</span></a>",
+            "<a class=\"menuitem\" role=\"menuitem\" href=\"https://w33d.xyz\">{grid}<span>All apps</span></a>",
+            "<a class=\"menuitem menuitem--danger\" role=\"menuitem\" href=\"{logout}\">{logout_ico}<span>Log out</span></a>",
+            "</div>",
+            "</div>",
         ),
-        title = esc(title),
-        chip = chip,
-        LOGOUT_URL = LOGOUT_URL,
+        grid = ICON_GRID,
+        avatar = avatar,
+        name = name,
+        sub = sub,
+        caret = ICON_CARET,
+        account = ICON_ACCOUNT,
+        logout = LOGOUT_URL,
+        logout_ico = ICON_LOGOUT,
     )
+}
+
+/// Up to two uppercased initials from an email's local part, for the avatar.
+fn initials(email: &str) -> String {
+    let local = email.split('@').next().unwrap_or(email);
+    let letters: Vec<char> = local
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|seg| !seg.is_empty())
+        .filter_map(|seg| seg.chars().next())
+        .take(2)
+        .collect();
+    if letters.is_empty() {
+        return email
+            .chars()
+            .next()
+            .unwrap_or('H')
+            .to_uppercase()
+            .to_string();
+    }
+    letters.into_iter().flat_map(|c| c.to_uppercase()).collect()
+}
+
+/// The local part of an email (`alice` from `alice@w33d.xyz`), for a compact display name.
+fn local_part(email: &str) -> String {
+    email.split('@').next().unwrap_or(email).to_string()
 }
 
 /// Render the branded error page (used by [`crate::error::AppError`]).
@@ -123,8 +180,9 @@ pub fn render_error(
 ) -> (StatusCode, Html<String>) {
     let body = ERROR_HTML
         .replace("{{CSS}}", APP_CSS)
-        .replace("{{SHIELD}}", SHIELD_SVG)
-        .replace("{{USERBOX}}", &userbox("Relay", email))
+        .replace("{{ICON}}", APP_ICON_SVG)
+        .replace("{{NAV}}", &nav("Relay"))
+        .replace("{{USERBOX}}", &userbox(email))
         .replace("{{STATUS}}", &status.as_u16().to_string())
         .replace("{{HEADING}}", &esc(heading))
         .replace("{{MESSAGE}}", &esc(message));
