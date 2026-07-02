@@ -34,6 +34,8 @@ async fn seed_key(state: &AppState) -> String {
             budget_tokens: 0,
             budget_usd: 0.0,
             group: String::new(),
+            token_quota: -1,
+            expires_at: 0,
         })
         .await
         .unwrap();

@@ -27,12 +27,39 @@ pub struct ApiKey {
     /// channels in group `X` (or the default/empty pool). Empty (`""`, the default) = any channel,
     /// so every pre-existing key stays unrestricted.
     pub group: String,
+    /// Optional per-token REMAINING spend quota in micro-USD (the self-service-token cap). `-1`
+    /// (the default) = unlimited, so every pre-existing key is unaffected; `>= 0` decrements as the
+    /// token spends and `0` means exhausted.
+    pub token_quota: i64,
+    /// Optional expiry, epoch-seconds. `0` (the default) = never expires, so pre-existing keys are
+    /// unaffected; a non-zero value at/after `now` makes the key unusable (`401`).
+    pub expires_at: i64,
 }
 
 impl ApiKey {
     /// A key authenticates only while it has not been revoked.
     pub fn is_active(&self) -> bool {
         self.revoked_at == 0
+    }
+
+    /// Whether this key is past its (optional) expiry at `now`. `expires_at == 0` never expires.
+    pub fn is_expired(&self, now: i64) -> bool {
+        self.expires_at != 0 && self.expires_at <= now
+    }
+
+    /// A key is usable on `/v1` only while active AND not expired.
+    pub fn is_usable(&self, now: i64) -> bool {
+        self.is_active() && !self.is_expired(now)
+    }
+
+    /// Whether a per-token spend quota is configured (`>= 0`; `-1` = unlimited).
+    pub fn has_token_quota(&self) -> bool {
+        self.token_quota >= 0
+    }
+
+    /// Whether the per-token quota is set AND already exhausted (`0` remaining).
+    pub fn token_quota_exhausted(&self) -> bool {
+        self.token_quota >= 0 && self.token_quota <= 0
     }
 
     /// Whether ANY monthly budget (tokens or USD) is set on this key. `false` keys skip the
@@ -71,6 +98,12 @@ pub struct RequestLog {
     /// existing flat/env cost rounded to micro-USD. `0` when no price applies.
     pub cost_micro: i64,
     pub cached: bool,
+    /// Outcome of the served request: `"ok"` (the default, backward compatible) or `"error"` (an
+    /// upstream/channel failure row). Drives the admin Logs status filter.
+    pub status: String,
+    /// End-to-end serve latency in milliseconds; `0` for pre-existing rows and cache-only paths that
+    /// were not timed. Purely additive — never gates a request.
+    pub latency_ms: i64,
     pub created_at: i64,
 }
 
@@ -373,6 +406,121 @@ impl Channel {
             format!("{root}/models/{model}:generateContent")
         }
     }
+}
+
+/// A per-user CREDIT balance (the `user_credits` table), keyed by the gateway-injected subject
+/// (`X-Auth-Subject`). The new balance layer applies to a caller ONLY when a row exists here; with
+/// no row the caller falls back to the existing per-key monthly budget behavior, byte-identical.
+#[derive(Clone, Debug)]
+pub struct UserCredit {
+    pub owner_sub: String,
+    /// Remaining balance in micro-USD (integer, float-free accounting). May go slightly negative on
+    /// the final overspending request; the precheck refuses once it is `<= 0`.
+    pub balance_micro: i64,
+    pub updated_at: i64,
+}
+
+/// A gift/recharge REDEMPTION code (the `redemptions` table). Single-use: `active` -> `used` on the
+/// first successful redeem (race-safe conditional UPDATE), or `disabled` by an admin. `redeemed_by`
+/// is `""` and `redeemed_at` is `0` until it is redeemed.
+#[derive(Clone, Debug)]
+pub struct Redemption {
+    pub code: String,
+    pub amount_micro: i64,
+    pub created_by: String,
+    pub redeemed_by: String,
+    pub redeemed_at: i64,
+    /// One of `"active"` | `"used"` | `"disabled"`.
+    pub status: String,
+    pub created_at: i64,
+}
+
+impl Redemption {
+    /// Canonical status strings.
+    pub const ACTIVE: &'static str = "active";
+    pub const USED: &'static str = "used";
+    pub const DISABLED: &'static str = "disabled";
+
+    /// Whether this code can still be redeemed.
+    pub fn is_active(&self) -> bool {
+        self.status == Self::ACTIVE
+    }
+}
+
+/// A per-GROUP cost MULTIPLIER (the `group_ratios` table). `multiplier_milli` is thousandths, so
+/// `1000` = 1.0x (no change). Applied to a request's micro-USD cost by the key/user group. An empty
+/// table (or an unmatched group) is a 1.0x no-op, so pricing is byte-identical until configured.
+#[derive(Clone, Debug)]
+pub struct GroupRatio {
+    pub group_name: String,
+    pub multiplier_milli: i64,
+}
+
+impl GroupRatio {
+    /// The identity multiplier (1.0x) in thousandths — the value an empty/unmatched group uses.
+    pub const IDENTITY_MILLI: i64 = 1000;
+
+    /// Apply this multiplier to a micro-USD cost: `micro * multiplier_milli / 1000` (multiply-first
+    /// so a small cost is not truncated to zero). A negative multiplier clamps to `0`.
+    pub fn apply(multiplier_milli: i64, micro: i64) -> i64 {
+        micro * multiplier_milli.max(0) / Self::IDENTITY_MILLI
+    }
+}
+
+/// A client-facing model ALIAS -> real model (the `model_aliases` table). A request naming `alias`
+/// is resolved to `target` for routing + pricing + logging. An empty table is a no-op.
+#[derive(Clone, Debug)]
+pub struct ModelAlias {
+    pub alias: String,
+    pub target: String,
+}
+
+/// Per-OWNER usage rollup over a window — the admin Analytics "top consumers" ranking. Aggregated
+/// across every one of the owner's keys (GROUP BY owner); carries NO prompt text.
+#[derive(Clone, Debug, Default)]
+pub struct OwnerUsage {
+    pub owner_sub: String,
+    pub requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cost_micro: i64,
+}
+
+/// One row of the admin Logs view: a `request_log` row joined to its key's owner + human name.
+#[derive(Clone, Debug)]
+pub struct LogEntry {
+    pub id: String,
+    pub api_key_id: String,
+    pub owner_sub: String,
+    pub key_name: String,
+    pub model: String,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cost_micro: i64,
+    pub latency_ms: i64,
+    pub status: String,
+    pub cached: bool,
+    pub created_at: i64,
+}
+
+/// Filters + keyset cursor for the admin log query. Empty string / zero fields mean "no constraint",
+/// so the default filter returns the newest page across every owner.
+#[derive(Clone, Debug, Default)]
+pub struct LogFilter {
+    /// Substring matched against owner_sub OR api_key_id OR key name. `""` = any.
+    pub term: String,
+    /// Substring matched against the model name. `""` = any.
+    pub model: String,
+    /// `"ok"` | `"error"`; `""` = any status.
+    pub status: String,
+    /// `created_at >= since`. `0` = no lower bound.
+    pub since: i64,
+    /// Keyset cursor: return rows strictly OLDER than `(cursor_created_at, cursor_id)`. A
+    /// `cursor_created_at` of `0` starts from the newest row (first page).
+    pub cursor_created_at: i64,
+    pub cursor_id: String,
+    /// Page size (rows returned).
+    pub limit: i64,
 }
 
 #[cfg(test)]

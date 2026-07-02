@@ -69,8 +69,22 @@ pub fn app(state: AppState) -> Router {
         .route("/keys", post(handlers::console::create_key))
         .route("/keys/{id}/revoke", post(handlers::console::revoke_key))
         .route("/keys/{id}/budget", post(handlers::console::set_budget))
+        // --- user credits: redeem a gift/recharge code into the caller's balance ---
+        .route("/redeem", post(handlers::assets::redeem_submit))
         // --- admin panel (gated by require_admin on every handler) ---
         .route("/admin", get(handlers::admin::index))
+        // --- admin: request-log query view (filters + keyset pagination) ---
+        .route("/admin/logs", get(handlers::assets::logs))
+        // --- admin: per-user credit adjust (audited) ---
+        .route("/admin/credits/adjust", post(handlers::assets::adjust_credit))
+        // --- admin: redemption codes (batch-generate / disable) ---
+        .route("/admin/redemptions", post(handlers::assets::create_redemptions))
+        .route("/admin/redemptions/disable", post(handlers::assets::disable_redemption))
+        // --- admin: group cost multipliers + model aliases ---
+        .route("/admin/ratios", post(handlers::assets::upsert_ratio))
+        .route("/admin/ratios/delete", post(handlers::assets::delete_ratio))
+        .route("/admin/aliases", post(handlers::assets::upsert_alias))
+        .route("/admin/aliases/delete", post(handlers::assets::delete_alias))
         .route("/admin/keys/{id}/budget", post(handlers::admin::set_budget))
         .route("/admin/keys/{id}/group", post(handlers::admin::set_group))
         .route("/admin/cache/purge", post(handlers::admin::purge_cache))
@@ -204,6 +218,8 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
                         budget_tokens: 0,
                         budget_usd: 0.0,
                         group: String::new(),
+                        token_quota: -1,
+                        expires_at: 0,
                     };
                     match store.upsert_api_key(&key).await {
                         Ok(()) => seeded += 1,

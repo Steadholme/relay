@@ -10,6 +10,7 @@
 //! HTML-escaped on render — the console injects NO raw HTML.
 
 pub mod admin;
+pub mod assets;
 pub mod console;
 pub mod health;
 pub mod v1;

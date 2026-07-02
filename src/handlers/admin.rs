@@ -29,6 +29,7 @@ use crate::auth::{self, Identity};
 use crate::config::DAY_SECS;
 use crate::error::AppError;
 use crate::gateway::{self, ChatMessage, ChatRequest};
+use crate::handlers::assets;
 use crate::handlers::v1::window_secs;
 use crate::handlers::{esc, fmt_ts, html_with_csrf, page, redirect, short};
 use crate::model::{ApiKey, Channel, DailyCost, KeyUsage, ModelPrice, ModelUsage, RequestStats};
@@ -622,6 +623,13 @@ async fn build_dashboard(state: &AppState, who: &Identity, csrf: &str, window: &
     let model_rollup = state.store.usage_by_model_since(now - win_secs).await.unwrap_or_default();
     let daily = state.store.daily_cost_since(now - DAY_SECS * 14).await.unwrap_or_default();
 
+    // Asset-management sections (all empty tables => the section renders its own empty state).
+    let owner_rollup = state.store.usage_by_owner_since(now - win_secs).await.unwrap_or_default();
+    let credits = state.store.list_user_credits().await.unwrap_or_default();
+    let redemptions = state.store.list_redemptions().await.unwrap_or_default();
+    let ratios = state.store.list_group_ratios().await.unwrap_or_default();
+    let aliases = state.store.list_model_aliases().await.unwrap_or_default();
+
     let usage_by_id: HashMap<&str, &KeyUsage> =
         usage.iter().map(|u| (u.api_key_id.as_str(), u)).collect();
     let name_by_id: HashMap<&str, &str> =
@@ -634,19 +642,29 @@ async fn build_dashboard(state: &AppState, who: &Identity, csrf: &str, window: &
     let cache_admin = render_cache_admin(csrf);
     let usage_panel = render_usage_panel(win_label, &key_rollup, &model_rollup, &daily, &name_by_id, now);
     let pricing = render_pricing(&prices, csrf);
+    let analytics = assets::render_analytics(&owner_rollup);
+    let credits_admin = assets::render_credits_admin(&credits, csrf);
+    let redemptions_card = assets::render_redemptions(&redemptions, csrf);
+    let ratios_aliases = assets::render_ratios_aliases(&ratios, &aliases, csrf);
 
     format!(
         r##"<div class="console__head">
   <h1>Relay Admin</h1>
-  <p class="sub">Estate-wide operator view for {email}. Upstream channels, per-model pricing, usage &amp; cost rollups, every owner's keys, and the shared response cache. <a href="/">Back to your console</a>.</p>
+  <p class="sub">Estate-wide operator view for {email}. Credits, redemption codes, upstream channels, per-model pricing, usage &amp; cost rollups, every owner's keys, and the shared response cache. <a href="/">Back to your console</a> · <a href="/admin/logs">Request logs</a>.</p>
 </div>
 {stat_grid}
 {usage_panel}
+{analytics}
+<div class="layout">
+  {credits_admin}
+  {redemptions_card}
+</div>
 <section class="card">
   <div class="card__head"><h2>Channels</h2></div>
   <div class="card__body--list">{channel_table}</div>
 </section>
 {pricing}
+{ratios_aliases}
 <div class="layout">
   <section class="card">
     <div class="card__head"><h2>All API keys</h2></div>
@@ -660,8 +678,12 @@ async fn build_dashboard(state: &AppState, who: &Identity, csrf: &str, window: &
         email = esc(&who.email),
         stat_grid = stat_grid,
         usage_panel = usage_panel,
+        analytics = analytics,
+        credits_admin = credits_admin,
+        redemptions_card = redemptions_card,
         channel_table = channel_table,
         pricing = pricing,
+        ratios_aliases = ratios_aliases,
         channel_create = channel_create,
         key_rows = key_rows,
         cache_admin = cache_admin,

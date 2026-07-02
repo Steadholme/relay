@@ -63,7 +63,7 @@ pub async fn chat_completions(
     // Reuses the request log's estimated cost pipeline: sum this month's tokens + USD and refuse
     // once EITHER configured cap is reached. Fails OPEN on a store error (never blocks on an
     // infra hiccup — the same posture as the cache-miss path).
-    if let Some(resp) = enforce_budget(&state, &key).await {
+    if let Some(resp) = enforce_limits(&state, &key).await {
         return resp;
     }
 
@@ -99,6 +99,10 @@ pub async fn chat_completions(
     // no-op (base == requested), so the whole path stays byte-identical.
     let prompt_hash = gateway::prompt_hash(&req.model, &req.messages, req.temperature, req.max_tokens);
     apply_reasoning(&mut req);
+    // Resolve the client-facing model through the alias map (no-op when unconfigured) so routing,
+    // pricing, and logging all use the real model. The cache key above stays keyed on the requested
+    // name (distinct aliases never share a cached answer), mirroring the reasoning-suffix behavior.
+    req.model = resolve_alias(&state, &req.model).await;
 
     // --- 3b. streaming branch (additive) -----------------------------------
     // Only when the client asked for `stream:true`. Auth, rate limit, and the BUDGET PRECHECK all
@@ -145,7 +149,7 @@ pub async fn messages(State(state): State<AppState>, headers: HeaderMap, body: B
             "Rate limit exceeded for this API key. Slow down and retry.",
         );
     }
-    if let Some(resp) = enforce_budget(&state, &key).await {
+    if let Some(resp) = enforce_limits(&state, &key).await {
         return resp;
     }
 
@@ -176,6 +180,7 @@ pub async fn messages(State(state): State<AppState>, headers: HeaderMap, body: B
 
     let prompt_hash = gateway::prompt_hash(&req.model, &req.messages, req.temperature, req.max_tokens);
     apply_reasoning(&mut req);
+    req.model = resolve_alias(&state, &req.model).await;
 
     let (openai_body, _, _, _) = match serve_completion(&state, &key, &req, &prompt_hash).await {
         Ok(t) => t,
@@ -208,9 +213,11 @@ async fn serve_completion(
     req: &ChatRequest,
     prompt_hash: &str,
 ) -> Result<(String, i64, i64, bool), Response> {
+    let started = std::time::Instant::now();
     if let Some(hit) = fresh_cache(state, prompt_hash).await {
         let prompt_tokens = gateway::prompt_token_estimate(&req.messages);
-        log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, 0, true).await;
+        let ms = started.elapsed().as_millis() as i64;
+        log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, 0, true, ms).await;
         return Ok((hit.response_body, prompt_tokens, 0, true));
     }
 
@@ -218,7 +225,15 @@ async fn serve_completion(
     // original env-upstream/stub path byte-identical.
     let channels = load_channels(state).await;
     let completion = if !channels.is_empty() {
-        channel_completion(state, key, req, &channels).await?
+        match channel_completion(state, key, req, &channels).await {
+            Ok(c) => c,
+            Err(resp) => {
+                // Terminal channel-mode failure => record an `error` log row for the admin Logs view.
+                let ms = started.elapsed().as_millis() as i64;
+                log_error(state, key, &req.model, prompt_hash, ms).await;
+                return Err(resp);
+            }
+        }
     } else {
         match &state.config.upstream {
             Some(upstream) => match gateway::forward_upstream(&state.http, upstream, req).await {
@@ -231,6 +246,8 @@ async fn serve_completion(
                         &req.model,
                         "upstream forward failed",
                     ));
+                    let ms = started.elapsed().as_millis() as i64;
+                    log_error(state, key, &req.model, prompt_hash, ms).await;
                     return Err(error_response(
                         StatusCode::BAD_GATEWAY,
                         "upstream_error",
@@ -261,7 +278,8 @@ async fn serve_completion(
         tracing::warn!(error = %e, "cache write failed (response still served)");
     }
 
-    log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, completion_tokens, false).await;
+    let ms = started.elapsed().as_millis() as i64;
+    log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, completion_tokens, false, ms).await;
     Ok((response_body, prompt_tokens, completion_tokens, false))
 }
 
@@ -315,7 +333,7 @@ pub async fn embeddings(
     }
 
     // --- 2b. per-key monthly budget ----------------------------------------
-    if let Some(resp) = enforce_budget(&state, &key).await {
+    if let Some(resp) = enforce_limits(&state, &key).await {
         return resp;
     }
 
@@ -346,17 +364,26 @@ pub async fn embeddings(
         );
     }
 
+    // Resolve the client-facing model through the alias map (no-op when unconfigured).
+    let model = resolve_alias(&state, &req.model).await;
+
     // --- 4. serve: forward via a channel, the env upstream, or the offline stub ---
+    let started = std::time::Instant::now();
+    let prompt_hash = gateway::embedding_hash(&model, &inputs);
     let channels = load_channels(&state).await;
     let embeddings = if !channels.is_empty() {
-        match channel_embeddings(&state, &key, &req.model, &inputs, &channels).await {
+        match channel_embeddings(&state, &key, &model, &inputs, &channels).await {
             Ok(e) => e,
-            Err(resp) => return resp,
+            Err(resp) => {
+                let ms = started.elapsed().as_millis() as i64;
+                log_error(&state, &key, &model, &prompt_hash, ms).await;
+                return resp;
+            }
         }
     } else {
         match &state.config.upstream {
             Some(upstream) => {
-                match gateway::forward_upstream_embeddings(&state.http, upstream, &req.model, &inputs)
+                match gateway::forward_upstream_embeddings(&state.http, upstream, &model, &inputs)
                     .await
                 {
                     Ok(e) => e,
@@ -365,9 +392,11 @@ pub async fn embeddings(
                         state.audit.emit(AuditEvent::warning(
                             "relay.upstream_error",
                             &key.id,
-                            &req.model,
+                            &model,
                             "upstream embeddings forward failed",
                         ));
+                        let ms = started.elapsed().as_millis() as i64;
+                        log_error(&state, &key, &model, &prompt_hash, ms).await;
                         return error_response(
                             StatusCode::BAD_GATEWAY,
                             "upstream_error",
@@ -376,12 +405,12 @@ pub async fn embeddings(
                     }
                 }
             }
-            None => gateway::stub_embeddings(&req.model, &inputs),
+            None => gateway::stub_embeddings(&model, &inputs),
         }
     };
 
-    let prompt_hash = gateway::embedding_hash(&req.model, &inputs);
-    log_and_audit(&state, &key, &req.model, &prompt_hash, embeddings.prompt_tokens, 0, false).await;
+    let ms = started.elapsed().as_millis() as i64;
+    log_and_audit(&state, &key, &model, &prompt_hash, embeddings.prompt_tokens, 0, false, ms).await;
     json_body(embeddings.body)
 }
 
@@ -668,8 +697,10 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<ApiKey, R
     })?;
     let hash = crate::auth::hash_token(&token);
     match state.store.find_api_key_by_hash(&hash).await {
-        Ok(Some(key)) if key.is_active() => Ok(key),
-        Ok(Some(_)) => Err(unauthorized("This API key has been revoked.")),
+        Ok(Some(key)) if key.is_usable(now_secs()) => Ok(key),
+        Ok(Some(key)) if !key.is_active() => Err(unauthorized("This API key has been revoked.")),
+        // Active but past its (optional) expiry.
+        Ok(Some(_)) => Err(unauthorized("This API key has expired.")),
         Ok(None) => Err(unauthorized("Invalid API key.")),
         Err(e) => {
             tracing::error!(error = %e, "api key lookup failed");
@@ -678,6 +709,57 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<ApiKey, R
                 "internal_error",
                 "Key verification failed.",
             ))
+        }
+    }
+}
+
+/// Enforce a caller's spend limits BEFORE serving, layered in order:
+///
+/// 1. per-token QUOTA — refuse `429 insufficient_quota` when the token's own remaining quota is
+///    exhausted (`token_quota == 0`; `-1` = unlimited, the default, never trips);
+/// 2. user CREDITS vs per-key BUDGET — when the key's OWNER has a `user_credits` row, refuse
+///    `429 insufficient_credit` once the balance is `<= 0`; otherwise fall back to the EXISTING
+///    monthly per-key budget behavior, BYTE-IDENTICAL. The two are mutually exclusive at the owner
+///    level, so an admin-issued key with a budget and NO credit row is completely unaffected.
+///
+/// Returns `Some(429)` to refuse, `None` to allow. Fails OPEN on a store error (never blocks on an
+/// infra hiccup — the same posture as the cache/budget path).
+async fn enforce_limits(state: &AppState, key: &ApiKey) -> Option<Response> {
+    if key.token_quota_exhausted() {
+        state.audit.emit(AuditEvent::warning(
+            "relay.quota_exceeded",
+            &key.id,
+            "chat.completions",
+            "per-token quota exhausted",
+        ));
+        return Some(error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "insufficient_quota",
+            "This API key's quota is exhausted. Ask an admin to raise it.",
+        ));
+    }
+    match state.store.find_user_credit(&key.owner_sub).await {
+        Ok(Some(credit)) => {
+            if credit.balance_micro <= 0 {
+                state.audit.emit(AuditEvent::warning(
+                    "relay.credit_exhausted",
+                    &key.id,
+                    "chat.completions",
+                    "user credit balance exhausted",
+                ));
+                return Some(error_response(
+                    StatusCode::TOO_MANY_REQUESTS,
+                    "insufficient_credit",
+                    "Your credit balance is exhausted. Redeem a code or ask an admin to top up.",
+                ));
+            }
+            None
+        }
+        // No credit row => the existing per-key monthly budget behavior, unchanged.
+        Ok(None) => enforce_budget(state, key).await,
+        Err(e) => {
+            tracing::warn!(error = %e, "credit lookup failed — falling back to budget check");
+            enforce_budget(state, key).await
         }
     }
 }
@@ -716,15 +798,34 @@ async fn enforce_budget(state: &AppState, key: &ApiKey) -> Option<Response> {
     None
 }
 
-/// Compute the `(cost_usd, cost_micro)` of one request.
+/// Compute the `(cost_usd, cost_micro)` of one request, INCLUDING the optional per-group multiplier.
 ///
-/// When the model has an ENABLED [`model_prices`](crate::store::Store::find_model_price) row, the
-/// cost is integer micro-USD per-1k math (`ModelPrice::cost_micro`) and `cost_usd` is derived from
-/// it. Otherwise it falls back to the EXISTING flat/env [`PriceMap`](crate::config::PriceMap) cost —
-/// so a deployment with NO price rows is byte-identical to before (`cost_usd` unchanged, `cost_micro`
-/// the same value rounded to micro-USD). A store lookup error fails OPEN to the flat path (never
-/// blocks the served request), mirroring the cache/budget posture.
+/// The base cost is: an ENABLED [`model_prices`](crate::store::Store::find_model_price) row's integer
+/// micro-USD per-1k math (`ModelPrice::cost_micro`), else the EXISTING flat/env
+/// [`PriceMap`](crate::config::PriceMap) cost. The key/user `group`'s multiplier (thousandths;
+/// `1000` = 1.0x) is then applied. When the group is empty OR has no ratio row (the default) the
+/// multiplier is the identity and the result is BYTE-IDENTICAL to the pre-ratio behavior — the empty
+/// group takes a fast path with NO extra query. A store lookup error fails OPEN (never blocks the
+/// served request), mirroring the cache/budget posture.
 async fn compute_cost(
+    state: &AppState,
+    model: &str,
+    group: &str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+) -> (f64, i64) {
+    let (usd, micro) = base_cost(state, model, prompt_tokens, completion_tokens).await;
+    let mult = group_multiplier(state, group).await;
+    if mult == crate::model::GroupRatio::IDENTITY_MILLI {
+        (usd, micro) // no multiplier => byte-identical to before
+    } else {
+        let m = crate::model::GroupRatio::apply(mult, micro);
+        (m as f64 / 1_000_000.0, m)
+    }
+}
+
+/// The base `(cost_usd, cost_micro)` (priced row else flat/env), before any group multiplier.
+async fn base_cost(
     state: &AppState,
     model: &str,
     prompt_tokens: i64,
@@ -743,6 +844,22 @@ async fn compute_cost(
     }
 }
 
+/// The optional per-group cost multiplier in thousandths. An empty group takes the identity fast
+/// path (no query); an unmatched group or a store error also degrades to the identity (1.0x).
+async fn group_multiplier(state: &AppState, group: &str) -> i64 {
+    if group.is_empty() {
+        return crate::model::GroupRatio::IDENTITY_MILLI;
+    }
+    match state.store.find_group_ratio(group).await {
+        Ok(Some(m)) => m,
+        Ok(None) => crate::model::GroupRatio::IDENTITY_MILLI,
+        Err(e) => {
+            tracing::warn!(error = %e, "group ratio lookup failed — using 1.0x");
+            crate::model::GroupRatio::IDENTITY_MILLI
+        }
+    }
+}
+
 /// The existing flat/env cost (USD) plus its micro-USD rounding — the backward-compatible fallback.
 fn flat_cost(state: &AppState, model: &str, prompt_tokens: i64, completion_tokens: i64) -> (f64, i64) {
     let usd = state
@@ -752,7 +869,22 @@ fn flat_cost(state: &AppState, model: &str, prompt_tokens: i64, completion_token
     (usd, (usd * 1_000_000.0).round() as i64)
 }
 
-/// Record the request-log row and emit the non-blocking audit event. Never carries prompt text.
+/// Resolve a client-facing model name through the ALIAS map: returns the alias TARGET when a row
+/// exists (and is non-blank), else the input unchanged. An empty alias table is a no-op; a store
+/// error fails OPEN to the input (mirrors the cost/cache posture).
+async fn resolve_alias(state: &AppState, model: &str) -> String {
+    match state.store.find_model_alias(model).await {
+        Ok(Some(target)) if !target.trim().is_empty() => target,
+        Ok(_) => model.to_string(),
+        Err(e) => {
+            tracing::warn!(error = %e, "model alias lookup failed — using requested model");
+            model.to_string()
+        }
+    }
+}
+
+/// Record the request-log row (status `ok`), decrement the caller's credit/quota, and emit the
+/// non-blocking audit event. Never carries prompt text.
 async fn log_and_audit(
     state: &AppState,
     key: &ApiKey,
@@ -761,8 +893,10 @@ async fn log_and_audit(
     prompt_tokens: i64,
     completion_tokens: i64,
     cached: bool,
+    latency_ms: i64,
 ) {
-    let (cost_usd, cost_micro) = compute_cost(state, model, prompt_tokens, completion_tokens).await;
+    let (cost_usd, cost_micro) =
+        compute_cost(state, model, &key.group, prompt_tokens, completion_tokens).await;
     let entry = RequestLog {
         id: format!("rq_{}", random_alnum(20)),
         api_key_id: key.id.clone(),
@@ -773,17 +907,60 @@ async fn log_and_audit(
         cost_usd,
         cost_micro,
         cached,
+        status: "ok".to_string(),
+        latency_ms: latency_ms.max(0),
         created_at: now_secs(),
     };
     if let Err(e) = state.store.insert_request_log(&entry).await {
         tracing::warn!(error = %e, "request log insert failed (response still served)");
     }
+    meter_spend(state, key, cost_micro).await;
     state.audit.emit(AuditEvent::info(
         "relay.request",
         &key.id,
         model,
         &format!("cached={cached} prompt_tokens={prompt_tokens} completion_tokens={completion_tokens}"),
     ));
+}
+
+/// Decrement the caller's CREDIT balance and the token's per-token QUOTA by `cost_micro` — the
+/// post-serve metering. Both are no-ops when there is no credit row / the quota is unlimited (`-1`),
+/// so a caller on the pure per-key-budget path is untouched. Best-effort: a store error only logs
+/// (the request was already served). Skips entirely for a zero cost (an unpriced request).
+async fn meter_spend(state: &AppState, key: &ApiKey, cost_micro: i64) {
+    if cost_micro <= 0 {
+        return;
+    }
+    if let Err(e) = state.store.deduct_user_credit(&key.owner_sub, cost_micro, now_secs()).await {
+        tracing::warn!(error = %e, "credit decrement failed (response already served)");
+    }
+    if key.has_token_quota() {
+        if let Err(e) = state.store.decrement_token_quota(&key.id, cost_micro).await {
+            tracing::warn!(error = %e, "token quota decrement failed (response already served)");
+        }
+    }
+}
+
+/// Record a FAILED (`status=error`) request-log row so the admin Logs status filter has error rows
+/// to match. Zero tokens/cost; never meters spend. Best-effort — a store error only logs.
+async fn log_error(state: &AppState, key: &ApiKey, model: &str, prompt_hash: &str, latency_ms: i64) {
+    let entry = RequestLog {
+        id: format!("rq_{}", random_alnum(20)),
+        api_key_id: key.id.clone(),
+        model: model.to_string(),
+        prompt_hash: prompt_hash.to_string(),
+        prompt_tokens: 0,
+        completion_tokens: 0,
+        cost_usd: 0.0,
+        cost_micro: 0,
+        cached: false,
+        status: "error".to_string(),
+        latency_ms: latency_ms.max(0),
+        created_at: now_secs(),
+    };
+    if let Err(e) = state.store.insert_request_log(&entry).await {
+        tracing::warn!(error = %e, "error request-log insert failed");
+    }
 }
 
 /// A `401` with the `WWW-Authenticate: Bearer` challenge + OpenAI error envelope.
@@ -1081,7 +1258,7 @@ async fn record_stream_usage(
     usage: gateway::StreamUsage,
 ) {
     let (cost_usd, cost_micro) =
-        compute_cost(state, model, usage.prompt_tokens, usage.completion_tokens).await;
+        compute_cost(state, model, &key.group, usage.prompt_tokens, usage.completion_tokens).await;
     let entry = RequestLog {
         id: format!("rq_{}", random_alnum(20)),
         api_key_id: key.id.clone(),
@@ -1092,11 +1269,14 @@ async fn record_stream_usage(
         cost_usd,
         cost_micro,
         cached: false,
+        status: "ok".to_string(),
+        latency_ms: 0,
         created_at: now_secs(),
     };
     if let Err(e) = state.store.insert_request_log(&entry).await {
         tracing::warn!(error = %e, "request log insert failed (stream already served)");
     }
+    meter_spend(state, key, cost_micro).await;
     let mark = if usage.estimated { "estimated" } else { "reported" };
     state.audit.emit(AuditEvent::info(
         "relay.request",

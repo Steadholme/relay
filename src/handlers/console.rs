@@ -14,7 +14,7 @@ use serde::Deserialize;
 
 use crate::audit::AuditEvent;
 use crate::auth::{self, Identity};
-use crate::config::STUB_MODEL;
+use crate::config::{DAY_SECS, STUB_MODEL};
 use crate::error::AppError;
 use crate::handlers::{esc, fmt_ts, html_with_csrf, page, redirect, short};
 use crate::model::{ApiKey, KeyUsage, RequestLog, RequestStats};
@@ -46,6 +46,12 @@ pub struct CreateForm {
     /// = unrestricted, so an omitted field is fully backward compatible.
     #[serde(default)]
     pub group: String,
+    /// Optional per-token spend cap in micro-USD; blank / `-1` / unparseable => unlimited.
+    #[serde(default)]
+    pub quota: String,
+    /// Optional expiry in DAYS from now; blank / `0` / unparseable => never expires.
+    #[serde(default)]
+    pub expires_days: String,
 }
 
 pub async fn create_key(
@@ -65,6 +71,17 @@ pub async fn create_key(
         return Ok(render_msg(&state, &who, &csrf, Reveal::Error("Key name cannot be empty.")).await);
     }
 
+    // Optional per-token quota: blank / negative / unparseable => -1 (unlimited).
+    let token_quota = match form.quota.trim().parse::<i64>() {
+        Ok(q) if q >= 0 => q,
+        _ => -1,
+    };
+    // Optional expiry: N days from now (blank / <= 0 / unparseable => 0 = never).
+    let expires_at = match form.expires_days.trim().parse::<i64>() {
+        Ok(days) if days > 0 => now_secs() + days * DAY_SECS,
+        _ => 0,
+    };
+
     // Mint the secret, persist ONLY its hash, then reveal the secret exactly once.
     let secret = auth::new_api_key_secret();
     let key = ApiKey {
@@ -77,6 +94,8 @@ pub async fn create_key(
         budget_tokens: 0,
         budget_usd: 0.0,
         group: form.group.trim().chars().take(64).collect(),
+        token_quota,
+        expires_at,
     };
     state.store.create_api_key(&key).await?;
     tracing::info!(owner = who.subject, key = key.id, "api key minted");
@@ -208,12 +227,14 @@ async fn build_dashboard(
     let log = state.store.list_request_log(&who.subject).await.unwrap_or_default();
     let stats = state.store.request_stats(&who.subject).await.unwrap_or_default();
     let usage = state.store.usage_by_key(&who.subject).await.unwrap_or_default();
+    let credit = state.store.find_user_credit(&who.subject).await.ok().flatten();
 
     let banner = render_banner(reveal);
-    let stat_grid = render_stats(state, &stats);
+    let stat_grid = render_stats(state, &stats, credit.as_ref());
     let key_list = render_keys(&keys, csrf);
     let log_table = render_log(&log);
     let usage_table = render_usage(&usage, &keys);
+    let wallet = render_wallet(credit.as_ref(), csrf);
 
     let upstream = esc(&state.config.upstream_label());
     let model_hint = match &state.config.upstream {
@@ -242,6 +263,7 @@ async fn build_dashboard(
     <div class="card__body--list">{usage_table}</div>
   </section>
   <div>
+    {wallet}
     <section class="card">
       <div class="card__head"><h2>Your API keys</h2></div>
       <div class="card__body">
@@ -262,6 +284,16 @@ async fn build_dashboard(
             <input type="text" id="group" name="group" maxlength="64" placeholder="blank = any channel" autocomplete="off">
             <p class="hint">Restrict this key to channels in the same group. Blank = unrestricted.</p>
           </div>
+          <div class="field">
+            <label for="quota">Spend cap <span class="key-item__meta">(µ$, optional)</span></label>
+            <input type="number" id="quota" name="quota" min="0" step="1" placeholder="blank = unlimited" autocomplete="off">
+            <p class="hint">Per-token lifetime cap in micro-USD (1 000 000 = $1). Blank = unlimited.</p>
+          </div>
+          <div class="field">
+            <label for="expires_days">Expires in <span class="key-item__meta">(days, optional)</span></label>
+            <input type="number" id="expires_days" name="expires_days" min="0" step="1" placeholder="blank = never" autocomplete="off">
+            <p class="hint">Auto-expire this key after N days. Blank = never expires.</p>
+          </div>
           <div class="actions"><button class="btn btn-primary" type="submit">Create key</button></div>
         </form>
       </div>
@@ -281,9 +313,41 @@ async fn build_dashboard(
         log_table = log_table,
         usage_table = usage_table,
         key_list = key_list,
+        wallet = wallet,
         csrf = esc(csrf),
         upstream = upstream,
         model_hint = model_hint,
+    )
+}
+
+/// The wallet card: the caller's current CREDIT balance (only when a credit row exists) and a
+/// "Redeem a code" form. When no credit row exists the balance line is omitted (the user is on the
+/// per-key budget path) but the redeem form still shows, so redeeming a code creates the balance.
+fn render_wallet(credit: Option<&crate::model::UserCredit>, csrf: &str) -> String {
+    let balance_line = match credit {
+        Some(c) => format!(
+            r#"<p class="upstream-line"><span class="upstream-line__label">Balance</span> <code>${:.4}</code></p>"#,
+            c.balance_micro as f64 / 1_000_000.0
+        ),
+        None => r#"<p class="muted">No credit balance yet. Redeem a code to start one.</p>"#.to_string(),
+    };
+    format!(
+        r##"<section class="card">
+  <div class="card__head"><h2>Credits</h2></div>
+  <div class="card__body">
+    {balance_line}
+    <form method="post" action="/redeem">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <div class="field">
+        <label for="code">Redeem a code</label>
+        <input type="text" id="code" name="code" maxlength="64" placeholder="paste a redemption code" autocomplete="off" required>
+      </div>
+      <div class="actions"><button class="btn btn-secondary" type="submit">Redeem</button></div>
+    </form>
+  </div>
+</section>"##,
+        balance_line = balance_line,
+        csrf = esc(csrf),
     )
 }
 
@@ -303,10 +367,23 @@ fn render_banner(reveal: &Reveal<'_>) -> String {
     }
 }
 
-fn render_stats(state: &AppState, stats: &RequestStats) -> String {
+fn render_stats(
+    state: &AppState,
+    stats: &RequestStats,
+    credit: Option<&crate::model::UserCredit>,
+) -> String {
     let (up_label, up_class) = match &state.config.upstream {
         Some(_) => ("Upstream", "stat__val--ok"),
         None => ("Stub", "stat__val--warn"),
+    };
+    // The balance tile is shown ONLY when a credit row exists (otherwise the user is on the per-key
+    // budget path and there is no balance to show).
+    let balance_tile = match credit {
+        Some(c) => format!(
+            r##"<div class="stat"><div class="stat__num">${bal:.4}</div><div class="stat__label">Credit balance</div></div>"##,
+            bal = c.balance_micro as f64 / 1_000_000.0
+        ),
+        None => String::new(),
     };
     format!(
         r##"<div class="stat-grid">
@@ -315,6 +392,7 @@ fn render_stats(state: &AppState, stats: &RequestStats) -> String {
   <div class="stat"><div class="stat__num">{rate}%</div><div class="stat__meter" aria-hidden="true"><span style="width:{rate}%"></span></div><div class="stat__label">Hit rate</div></div>
   <div class="stat"><div class="stat__num">{tokens}</div><div class="stat__label">Tokens (p+c)</div></div>
   <div class="stat"><div class="stat__num">${cost:.4}</div><div class="stat__label">Est. cost</div></div>
+  {balance_tile}
   <div class="stat"><div class="stat__num {up_class}">{up_label}</div><div class="stat__label">Mode</div></div>
 </div>"##,
         total = stats.total,
@@ -322,6 +400,7 @@ fn render_stats(state: &AppState, stats: &RequestStats) -> String {
         rate = stats.hit_rate_pct(),
         tokens = stats.prompt_tokens + stats.completion_tokens,
         cost = stats.cost_usd,
+        balance_tile = balance_tile,
         up_class = up_class,
         up_label = up_label,
     )
@@ -403,6 +482,7 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
     {action}
   </div>
   <span class="key-item__meta"><code>{id}</code> · created {created}</span>
+  {scope}
   {budget}
 </li>"##,
                 name = esc(&k.name),
@@ -410,11 +490,32 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
                 action = action,
                 id = esc(&k.id),
                 created = esc(&fmt_ts(k.created_at)),
+                scope = render_key_scope(k),
                 budget = budget,
             )
         })
         .collect::<Vec<_>>()
         .join("")
+}
+
+/// A compact meta line describing a key's per-token scope (group / spend quota / expiry). Renders
+/// the empty string when all three are at their defaults, so a pre-existing key's card is unchanged.
+fn render_key_scope(k: &ApiKey) -> String {
+    let mut parts: Vec<String> = Vec::new();
+    if !k.group.is_empty() {
+        parts.push(format!("group {}", esc(&k.group)));
+    }
+    if k.has_token_quota() {
+        parts.push(format!("quota ${:.4}", k.token_quota as f64 / 1_000_000.0));
+    }
+    if k.expires_at != 0 {
+        parts.push(format!("expires {}", esc(&fmt_ts(k.expires_at))));
+    }
+    if parts.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<span class="key-item__meta">{}</span>"#, parts.join(" · "))
+    }
 }
 
 /// Inline "monthly budget" form for one active key. Shows the current limits (or "unlimited") and

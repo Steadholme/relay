@@ -18,8 +18,9 @@ use thiserror::Error;
 
 use crate::config::LOG_LIMIT;
 use crate::model::{
-    ApiKey, CacheEntry, Channel, DailyCost, KeyUsage, ModelPrice, ModelUsage, PeriodUsage,
-    RequestLog, RequestStats,
+    ApiKey, CacheEntry, Channel, DailyCost, GroupRatio, KeyUsage, LogEntry, LogFilter, ModelAlias,
+    ModelPrice, ModelUsage, OwnerUsage, PeriodUsage, Redemption, RequestLog, RequestStats,
+    UserCredit,
 };
 
 /// Storage failure surfaced to the handler layer (mapped to a 500 `server_error`).
@@ -143,6 +144,93 @@ pub trait Store: Send + Sync {
     /// back to the flat/env cost).
     async fn delete_model_price(&self, model: &str) -> Result<bool, StoreError>;
 
+    // --- user credits (user_credits) -----------------------------------------
+    /// One user's credit balance, or `None` when no row exists (=> the caller falls back to the
+    /// existing per-key budget behavior, byte-identical).
+    async fn find_user_credit(&self, owner_sub: &str) -> Result<Option<UserCredit>, StoreError>;
+
+    /// Every credit row, highest balance first — the admin Credits view.
+    async fn list_user_credits(&self) -> Result<Vec<UserCredit>, StoreError>;
+
+    /// Adjust (create-or-increment) a user's balance by `delta_micro` (may be negative), stamping
+    /// `updated_at`. Race-safe via an upsert that adds to the stored balance. Returns the NEW
+    /// balance. This is the admin +/- grant and the redemption credit primitive.
+    async fn adjust_user_credit(
+        &self,
+        owner_sub: &str,
+        delta_micro: i64,
+        updated_at: i64,
+    ) -> Result<i64, StoreError>;
+
+    /// Decrement a user's balance by `amount_micro` ONLY when a credit row already exists (a no-op
+    /// otherwise, so a caller with no credit row is unaffected). Best-effort post-serve metering.
+    async fn deduct_user_credit(
+        &self,
+        owner_sub: &str,
+        amount_micro: i64,
+        updated_at: i64,
+    ) -> Result<(), StoreError>;
+
+    /// Decrement a token's remaining per-token quota by `amount_micro`, clamped at `0` and applied
+    /// ONLY when the quota is set (`>= 0`; the `-1` unlimited sentinel is never touched). No-op for
+    /// an unlimited or missing key.
+    async fn decrement_token_quota(&self, id: &str, amount_micro: i64) -> Result<(), StoreError>;
+
+    // --- redemption codes (redemptions) --------------------------------------
+    /// Insert a freshly generated redemption code.
+    async fn create_redemption(&self, r: &Redemption) -> Result<(), StoreError>;
+
+    /// Every redemption code, newest first — the admin Redemptions list.
+    async fn list_redemptions(&self) -> Result<Vec<Redemption>, StoreError>;
+
+    /// Disable an ACTIVE code (so it can no longer be redeemed). Returns whether a row changed.
+    async fn disable_redemption(&self, code: &str) -> Result<bool, StoreError>;
+
+    /// Atomically redeem `code` for `redeemer_sub`: flip `active` -> `used` (race-safe conditional
+    /// UPDATE — only one concurrent caller wins) AND credit the redeemer's balance by the code's
+    /// amount, stamping `now`. Returns `Some(amount_micro)` on success, or `None` when the code is
+    /// missing / already used / disabled (indistinguishable to the caller by design).
+    async fn redeem_code(
+        &self,
+        code: &str,
+        redeemer_sub: &str,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError>;
+
+    // --- group ratios + model aliases (group_ratios / model_aliases) ---------
+    /// Every group multiplier, group-ascending — the admin Pricing ratios table.
+    async fn list_group_ratios(&self) -> Result<Vec<GroupRatio>, StoreError>;
+
+    /// One group's multiplier (thousandths), or `None` when unset (=> 1.0x, no change).
+    async fn find_group_ratio(&self, group_name: &str) -> Result<Option<i64>, StoreError>;
+
+    /// Insert-or-update a group multiplier by `group_name`.
+    async fn upsert_group_ratio(&self, ratio: &GroupRatio) -> Result<(), StoreError>;
+
+    /// Delete a group multiplier. Returns whether a row was removed.
+    async fn delete_group_ratio(&self, group_name: &str) -> Result<bool, StoreError>;
+
+    /// Every model alias, alias-ascending — the admin Pricing aliases table.
+    async fn list_model_aliases(&self) -> Result<Vec<ModelAlias>, StoreError>;
+
+    /// Resolve one alias to its target model, or `None` when unset (=> the model is unchanged).
+    async fn find_model_alias(&self, alias: &str) -> Result<Option<String>, StoreError>;
+
+    /// Insert-or-update a model alias by `alias`.
+    async fn upsert_model_alias(&self, alias: &ModelAlias) -> Result<(), StoreError>;
+
+    /// Delete a model alias. Returns whether a row was removed.
+    async fn delete_model_alias(&self, alias: &str) -> Result<bool, StoreError>;
+
+    // --- admin analytics + logs ----------------------------------------------
+    /// Per-OWNER usage rollup across ALL owners for rows at or after `since` — the admin Analytics
+    /// top-consumers ranking. One GROUP BY aggregate, highest-cost first.
+    async fn usage_by_owner_since(&self, since: i64) -> Result<Vec<OwnerUsage>, StoreError>;
+
+    /// The admin Logs query: request-log rows (joined to their key's owner + name) matching
+    /// `filter`, newest first, keyset-paginated. One query.
+    async fn query_logs(&self, filter: &LogFilter) -> Result<Vec<LogEntry>, StoreError>;
+
     // --- response cache ------------------------------------------------------
     /// Fetch a cached completion by its `prompt_hash`.
     async fn get_cache(&self, prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError>;
@@ -217,6 +305,10 @@ pub struct InMemoryStore {
     cache: Mutex<Vec<CacheEntry>>,
     channels: Mutex<Vec<Channel>>,
     model_prices: Mutex<Vec<ModelPrice>>,
+    user_credits: Mutex<Vec<UserCredit>>,
+    redemptions: Mutex<Vec<Redemption>>,
+    group_ratios: Mutex<Vec<GroupRatio>>,
+    model_aliases: Mutex<Vec<ModelAlias>>,
 }
 
 impl InMemoryStore {
@@ -574,6 +666,304 @@ impl Store for InMemoryStore {
         Ok(prices.len() != before)
     }
 
+    async fn find_user_credit(&self, owner_sub: &str) -> Result<Option<UserCredit>, StoreError> {
+        Ok(self
+            .user_credits
+            .lock()
+            .expect("user_credits lock poisoned")
+            .iter()
+            .find(|c| c.owner_sub == owner_sub)
+            .cloned())
+    }
+
+    async fn list_user_credits(&self) -> Result<Vec<UserCredit>, StoreError> {
+        let mut v: Vec<UserCredit> = self
+            .user_credits
+            .lock()
+            .expect("user_credits lock poisoned")
+            .clone();
+        v.sort_by(|a, b| {
+            b.balance_micro
+                .cmp(&a.balance_micro)
+                .then_with(|| a.owner_sub.cmp(&b.owner_sub))
+        });
+        Ok(v)
+    }
+
+    async fn adjust_user_credit(
+        &self,
+        owner_sub: &str,
+        delta_micro: i64,
+        updated_at: i64,
+    ) -> Result<i64, StoreError> {
+        let mut credits = self.user_credits.lock().expect("user_credits lock poisoned");
+        match credits.iter_mut().find(|c| c.owner_sub == owner_sub) {
+            Some(c) => {
+                c.balance_micro += delta_micro;
+                c.updated_at = updated_at;
+                Ok(c.balance_micro)
+            }
+            None => {
+                credits.push(UserCredit {
+                    owner_sub: owner_sub.to_string(),
+                    balance_micro: delta_micro,
+                    updated_at,
+                });
+                Ok(delta_micro)
+            }
+        }
+    }
+
+    async fn deduct_user_credit(
+        &self,
+        owner_sub: &str,
+        amount_micro: i64,
+        updated_at: i64,
+    ) -> Result<(), StoreError> {
+        let mut credits = self.user_credits.lock().expect("user_credits lock poisoned");
+        if let Some(c) = credits.iter_mut().find(|c| c.owner_sub == owner_sub) {
+            c.balance_micro -= amount_micro;
+            c.updated_at = updated_at;
+        }
+        Ok(())
+    }
+
+    async fn decrement_token_quota(&self, id: &str, amount_micro: i64) -> Result<(), StoreError> {
+        let mut keys = self.api_keys.lock().expect("api_keys lock poisoned");
+        if let Some(k) = keys.iter_mut().find(|k| k.id == id) {
+            if k.token_quota >= 0 {
+                k.token_quota = (k.token_quota - amount_micro).max(0);
+            }
+        }
+        Ok(())
+    }
+
+    async fn create_redemption(&self, r: &Redemption) -> Result<(), StoreError> {
+        let mut reds = self.redemptions.lock().expect("redemptions lock poisoned");
+        if reds.iter().any(|x| x.code == r.code) {
+            return Err(StoreError::Backend("duplicate redemption code".to_string()));
+        }
+        reds.push(r.clone());
+        Ok(())
+    }
+
+    async fn list_redemptions(&self) -> Result<Vec<Redemption>, StoreError> {
+        let mut v: Vec<Redemption> = self
+            .redemptions
+            .lock()
+            .expect("redemptions lock poisoned")
+            .clone();
+        v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.code.cmp(&a.code)));
+        Ok(v)
+    }
+
+    async fn disable_redemption(&self, code: &str) -> Result<bool, StoreError> {
+        let mut reds = self.redemptions.lock().expect("redemptions lock poisoned");
+        match reds.iter_mut().find(|r| r.code == code && r.status == Redemption::ACTIVE) {
+            Some(r) => {
+                r.status = Redemption::DISABLED.to_string();
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn redeem_code(
+        &self,
+        code: &str,
+        redeemer_sub: &str,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        // Claim the code (active -> used) under the redemptions lock, then credit the balance.
+        // No `.await` is held across either guard, so the two locks are a linear critical section.
+        let amount = {
+            let mut reds = self.redemptions.lock().expect("redemptions lock poisoned");
+            match reds.iter_mut().find(|r| r.code == code && r.status == Redemption::ACTIVE) {
+                Some(r) => {
+                    r.status = Redemption::USED.to_string();
+                    r.redeemed_by = redeemer_sub.to_string();
+                    r.redeemed_at = now;
+                    r.amount_micro
+                }
+                None => return Ok(None),
+            }
+        };
+        self.adjust_user_credit(redeemer_sub, amount, now).await?;
+        Ok(Some(amount))
+    }
+
+    async fn list_group_ratios(&self) -> Result<Vec<GroupRatio>, StoreError> {
+        let mut v: Vec<GroupRatio> = self
+            .group_ratios
+            .lock()
+            .expect("group_ratios lock poisoned")
+            .clone();
+        v.sort_by(|a, b| a.group_name.cmp(&b.group_name));
+        Ok(v)
+    }
+
+    async fn find_group_ratio(&self, group_name: &str) -> Result<Option<i64>, StoreError> {
+        Ok(self
+            .group_ratios
+            .lock()
+            .expect("group_ratios lock poisoned")
+            .iter()
+            .find(|r| r.group_name == group_name)
+            .map(|r| r.multiplier_milli))
+    }
+
+    async fn upsert_group_ratio(&self, ratio: &GroupRatio) -> Result<(), StoreError> {
+        let mut ratios = self.group_ratios.lock().expect("group_ratios lock poisoned");
+        match ratios.iter_mut().find(|r| r.group_name == ratio.group_name) {
+            Some(existing) => existing.multiplier_milli = ratio.multiplier_milli,
+            None => ratios.push(ratio.clone()),
+        }
+        Ok(())
+    }
+
+    async fn delete_group_ratio(&self, group_name: &str) -> Result<bool, StoreError> {
+        let mut ratios = self.group_ratios.lock().expect("group_ratios lock poisoned");
+        let before = ratios.len();
+        ratios.retain(|r| r.group_name != group_name);
+        Ok(ratios.len() != before)
+    }
+
+    async fn list_model_aliases(&self) -> Result<Vec<ModelAlias>, StoreError> {
+        let mut v: Vec<ModelAlias> = self
+            .model_aliases
+            .lock()
+            .expect("model_aliases lock poisoned")
+            .clone();
+        v.sort_by(|a, b| a.alias.cmp(&b.alias));
+        Ok(v)
+    }
+
+    async fn find_model_alias(&self, alias: &str) -> Result<Option<String>, StoreError> {
+        Ok(self
+            .model_aliases
+            .lock()
+            .expect("model_aliases lock poisoned")
+            .iter()
+            .find(|a| a.alias == alias)
+            .map(|a| a.target.clone()))
+    }
+
+    async fn upsert_model_alias(&self, alias: &ModelAlias) -> Result<(), StoreError> {
+        let mut aliases = self.model_aliases.lock().expect("model_aliases lock poisoned");
+        match aliases.iter_mut().find(|a| a.alias == alias.alias) {
+            Some(existing) => existing.target = alias.target.clone(),
+            None => aliases.push(alias.clone()),
+        }
+        Ok(())
+    }
+
+    async fn delete_model_alias(&self, alias: &str) -> Result<bool, StoreError> {
+        let mut aliases = self.model_aliases.lock().expect("model_aliases lock poisoned");
+        let before = aliases.len();
+        aliases.retain(|a| a.alias != alias);
+        Ok(aliases.len() != before)
+    }
+
+    async fn usage_by_owner_since(&self, since: i64) -> Result<Vec<OwnerUsage>, StoreError> {
+        // Map api_key_id -> owner_sub, then roll the windowed log up by owner.
+        let owner_of: std::collections::HashMap<String, String> = self
+            .api_keys
+            .lock()
+            .expect("api_keys lock poisoned")
+            .iter()
+            .map(|k| (k.id.clone(), k.owner_sub.clone()))
+            .collect();
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut by_owner: std::collections::HashMap<String, OwnerUsage> =
+            std::collections::HashMap::new();
+        for r in log.iter().filter(|r| r.created_at >= since) {
+            let Some(owner) = owner_of.get(&r.api_key_id) else {
+                continue;
+            };
+            let u = by_owner.entry(owner.clone()).or_insert_with(|| OwnerUsage {
+                owner_sub: owner.clone(),
+                ..OwnerUsage::default()
+            });
+            u.requests += 1;
+            u.prompt_tokens += r.prompt_tokens;
+            u.completion_tokens += r.completion_tokens;
+            u.cost_micro += r.cost_micro;
+        }
+        let mut v: Vec<OwnerUsage> = by_owner.into_values().collect();
+        v.sort_by(|a, b| b.cost_micro.cmp(&a.cost_micro).then_with(|| a.owner_sub.cmp(&b.owner_sub)));
+        Ok(v)
+    }
+
+    async fn query_logs(&self, filter: &LogFilter) -> Result<Vec<LogEntry>, StoreError> {
+        // Resolve owner + name per key for the join, then filter/sort/keyset in memory.
+        let (owner_of, name_of): (
+            std::collections::HashMap<String, String>,
+            std::collections::HashMap<String, String>,
+        ) = {
+            let keys = self.api_keys.lock().expect("api_keys lock poisoned");
+            (
+                keys.iter().map(|k| (k.id.clone(), k.owner_sub.clone())).collect(),
+                keys.iter().map(|k| (k.id.clone(), k.name.clone())).collect(),
+            )
+        };
+        let term = filter.term.to_lowercase();
+        let model_term = filter.model.to_lowercase();
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut rows: Vec<LogEntry> = log
+            .iter()
+            .filter_map(|r| {
+                let owner = owner_of.get(&r.api_key_id).cloned().unwrap_or_default();
+                let name = name_of.get(&r.api_key_id).cloned().unwrap_or_default();
+                if filter.since > 0 && r.created_at < filter.since {
+                    return None;
+                }
+                if !filter.status.is_empty() && r.status != filter.status {
+                    return None;
+                }
+                if !model_term.is_empty() && !r.model.to_lowercase().contains(&model_term) {
+                    return None;
+                }
+                if !term.is_empty() {
+                    let hay = format!(
+                        "{} {} {}",
+                        owner.to_lowercase(),
+                        r.api_key_id.to_lowercase(),
+                        name.to_lowercase()
+                    );
+                    if !hay.contains(&term) {
+                        return None;
+                    }
+                }
+                Some(LogEntry {
+                    id: r.id.clone(),
+                    api_key_id: r.api_key_id.clone(),
+                    owner_sub: owner,
+                    key_name: name,
+                    model: r.model.clone(),
+                    prompt_tokens: r.prompt_tokens,
+                    completion_tokens: r.completion_tokens,
+                    cost_micro: r.cost_micro,
+                    latency_ms: r.latency_ms,
+                    status: r.status.clone(),
+                    cached: r.cached,
+                    created_at: r.created_at,
+                })
+            })
+            .collect();
+        // Newest first.
+        rows.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        // Keyset: keep rows strictly older than the cursor (created_at, id).
+        if filter.cursor_created_at > 0 {
+            rows.retain(|r| {
+                r.created_at < filter.cursor_created_at
+                    || (r.created_at == filter.cursor_created_at && r.id < filter.cursor_id)
+            });
+        }
+        let limit = filter.limit.max(0) as usize;
+        rows.truncate(limit);
+        Ok(rows)
+    }
+
     async fn get_cache(&self, prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError> {
         Ok(self
             .cache
@@ -800,6 +1190,18 @@ impl PgStore {
         sqlx::query("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS group_name TEXT NOT NULL DEFAULT ''")
             .execute(&self.pool)
             .await?;
+        // Additive self-service-token columns (idempotent; portable). `token_quota = -1` (unlimited)
+        // and `expires_at = 0` (never) keep every pre-existing key's behavior byte-identical.
+        sqlx::query(
+            "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS token_quota BIGINT NOT NULL DEFAULT -1",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS expires_at BIGINT NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS request_log (\
@@ -830,6 +1232,18 @@ impl PgStore {
         // rows default to `0` — the flat/env cost path stays unchanged for them.
         sqlx::query(
             "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS cost_micro BIGINT NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await?;
+        // Additive log columns: outcome + latency for the admin Logs view. Existing rows default to
+        // `status='ok'` and `latency_ms=0`, so historical data reads as successful/untimed.
+        sqlx::query(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS status TEXT NOT NULL DEFAULT 'ok'",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS latency_ms BIGINT NOT NULL DEFAULT 0",
         )
         .execute(&self.pool)
         .await?;
@@ -914,6 +1328,57 @@ impl PgStore {
             }
             tracing::info!("model_prices seeded with default rows (first migrate)");
         }
+
+        // Per-user credit balances. An EMPTY table keeps every caller on the existing per-key
+        // budget behavior — the new balance layer applies to a caller only once a row exists.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS user_credits (\
+                 owner_sub TEXT PRIMARY KEY, \
+                 balance_micro BIGINT NOT NULL DEFAULT 0, \
+                 updated_at BIGINT NOT NULL DEFAULT 0\
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // Gift/recharge redemption codes. `code` is the UNIQUE primary key; `redeemed_by=''` and
+        // `redeemed_at=0` mean "not yet redeemed"; `status` is active|used|disabled.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS redemptions (\
+                 code TEXT PRIMARY KEY, \
+                 amount_micro BIGINT NOT NULL DEFAULT 0, \
+                 created_by TEXT NOT NULL DEFAULT '', \
+                 redeemed_by TEXT NOT NULL DEFAULT '', \
+                 redeemed_at BIGINT NOT NULL DEFAULT 0, \
+                 status TEXT NOT NULL DEFAULT 'active', \
+                 created_at BIGINT NOT NULL DEFAULT 0\
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query("CREATE INDEX IF NOT EXISTS idx_redemptions_created ON redemptions (created_at)")
+            .execute(&self.pool)
+            .await?;
+
+        // Per-group cost multipliers (thousandths; 1000 = 1.0x). An EMPTY table is a 1.0x no-op.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS group_ratios (\
+                 group_name TEXT PRIMARY KEY, \
+                 multiplier_milli BIGINT NOT NULL DEFAULT 1000\
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
+
+        // Client-facing model aliases -> real model. An EMPTY table leaves every model unchanged.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS model_aliases (\
+                 alias TEXT PRIMARY KEY, \
+                 target TEXT NOT NULL DEFAULT ''\
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -928,6 +1393,8 @@ impl PgStore {
             budget_tokens: row.try_get("budget_tokens")?,
             budget_usd: row.try_get("budget_usd")?,
             group: row.try_get("group_name")?,
+            token_quota: row.try_get("token_quota")?,
+            expires_at: row.try_get("expires_at")?,
         })
     }
 
@@ -964,6 +1431,8 @@ impl PgStore {
             cost_usd: row.try_get("cost_usd")?,
             cost_micro: row.try_get("cost_micro")?,
             cached: row.try_get("cached")?,
+            status: row.try_get("status")?,
+            latency_ms: row.try_get("latency_ms")?,
             created_at: row.try_get("created_at")?,
         })
     }
@@ -997,8 +1466,9 @@ impl Store for PgStore {
     async fn create_api_key(&self, key: &ApiKey) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO api_keys \
-                 (id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                 (id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, \
+                  group_name, token_quota, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
         )
         .bind(&key.id)
         .bind(&key.name)
@@ -1009,6 +1479,8 @@ impl Store for PgStore {
         .bind(key.budget_tokens)
         .bind(key.budget_usd)
         .bind(&key.group)
+        .bind(key.token_quota)
+        .bind(key.expires_at)
         .execute(&self.pool)
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -1018,12 +1490,14 @@ impl Store for PgStore {
     async fn upsert_api_key(&self, key: &ApiKey) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO api_keys \
-                 (id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
+                 (id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, \
+                  group_name, token_quota, expires_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11) \
              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, key_hash = EXCLUDED.key_hash, \
              owner_sub = EXCLUDED.owner_sub, revoked_at = EXCLUDED.revoked_at, \
              budget_tokens = EXCLUDED.budget_tokens, budget_usd = EXCLUDED.budget_usd, \
-             group_name = EXCLUDED.group_name",
+             group_name = EXCLUDED.group_name, token_quota = EXCLUDED.token_quota, \
+             expires_at = EXCLUDED.expires_at",
         )
         .bind(&key.id)
         .bind(&key.name)
@@ -1034,6 +1508,8 @@ impl Store for PgStore {
         .bind(key.budget_tokens)
         .bind(key.budget_usd)
         .bind(&key.group)
+        .bind(key.token_quota)
+        .bind(key.expires_at)
         .execute(&self.pool)
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -1042,7 +1518,8 @@ impl Store for PgStore {
 
     async fn list_api_keys(&self, owner_sub: &str) -> Result<Vec<ApiKey>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name \
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, \
+                    group_name, token_quota, expires_at \
              FROM api_keys WHERE owner_sub = $1 ORDER BY created_at DESC, id DESC",
         )
         .bind(owner_sub)
@@ -1057,7 +1534,8 @@ impl Store for PgStore {
 
     async fn list_all_api_keys(&self) -> Result<Vec<ApiKey>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name \
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, \
+                    group_name, token_quota, expires_at \
              FROM api_keys ORDER BY created_at DESC, id DESC",
         )
         .fetch_all(&self.pool)
@@ -1071,7 +1549,8 @@ impl Store for PgStore {
 
     async fn find_api_key_by_id(&self, id: &str) -> Result<Option<ApiKey>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name \
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, \
+                    group_name, token_quota, expires_at \
              FROM api_keys WHERE id = $1",
         )
         .bind(id)
@@ -1088,7 +1567,8 @@ impl Store for PgStore {
 
     async fn find_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKey>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name \
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, \
+                    group_name, token_quota, expires_at \
              FROM api_keys WHERE key_hash = $1",
         )
         .bind(key_hash)
@@ -1147,8 +1627,8 @@ impl Store for PgStore {
         sqlx::query(
             "INSERT INTO request_log \
                  (id, api_key_id, model, prompt_hash, prompt_tokens, completion_tokens, cost_usd, \
-                  cost_micro, cached, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (id) DO NOTHING",
+                  cost_micro, cached, status, latency_ms, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12) ON CONFLICT (id) DO NOTHING",
         )
         .bind(&entry.id)
         .bind(&entry.api_key_id)
@@ -1159,6 +1639,8 @@ impl Store for PgStore {
         .bind(entry.cost_usd)
         .bind(entry.cost_micro)
         .bind(entry.cached)
+        .bind(&entry.status)
+        .bind(entry.latency_ms)
         .bind(entry.created_at)
         .execute(&self.pool)
         .await
@@ -1169,7 +1651,8 @@ impl Store for PgStore {
     async fn list_request_log(&self, owner_sub: &str) -> Result<Vec<RequestLog>, StoreError> {
         let rows = sqlx::query(
             "SELECT r.id, r.api_key_id, r.model, r.prompt_hash, r.prompt_tokens, \
-                    r.completion_tokens, r.cost_usd, r.cost_micro, r.cached, r.created_at \
+                    r.completion_tokens, r.cost_usd, r.cost_micro, r.cached, r.status, \
+                    r.latency_ms, r.created_at \
              FROM request_log r JOIN api_keys k ON r.api_key_id = k.id \
              WHERE k.owner_sub = $1 \
              ORDER BY r.created_at DESC, r.id DESC LIMIT $2",
@@ -1460,6 +1943,393 @@ impl Store for PgStore {
         Ok(result.rows_affected() > 0)
     }
 
+    async fn find_user_credit(&self, owner_sub: &str) -> Result<Option<UserCredit>, StoreError> {
+        let row = sqlx::query(
+            "SELECT owner_sub, balance_micro, updated_at FROM user_credits WHERE owner_sub = $1",
+        )
+        .bind(owner_sub)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        match row {
+            Some(r) => Ok(Some(UserCredit {
+                owner_sub: r.try_get("owner_sub").map_err(|e| StoreError::Backend(e.to_string()))?,
+                balance_micro: r
+                    .try_get("balance_micro")
+                    .map_err(|e| StoreError::Backend(e.to_string()))?,
+                updated_at: r.try_get("updated_at").map_err(|e| StoreError::Backend(e.to_string()))?,
+            })),
+            None => Ok(None),
+        }
+    }
+
+    async fn list_user_credits(&self) -> Result<Vec<UserCredit>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT owner_sub, balance_micro, updated_at FROM user_credits \
+             ORDER BY balance_micro DESC, owner_sub ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(UserCredit {
+                    owner_sub: r.try_get("owner_sub")?,
+                    balance_micro: r.try_get("balance_micro")?,
+                    updated_at: r.try_get("updated_at")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn adjust_user_credit(
+        &self,
+        owner_sub: &str,
+        delta_micro: i64,
+        updated_at: i64,
+    ) -> Result<i64, StoreError> {
+        // Race-safe upsert: a concurrent adjust adds to the STORED balance, never clobbers it.
+        let row = sqlx::query(
+            "INSERT INTO user_credits (owner_sub, balance_micro, updated_at) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (owner_sub) DO UPDATE SET \
+                 balance_micro = user_credits.balance_micro + EXCLUDED.balance_micro, \
+                 updated_at = EXCLUDED.updated_at \
+             RETURNING balance_micro",
+        )
+        .bind(owner_sub)
+        .bind(delta_micro)
+        .bind(updated_at)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        row.try_get("balance_micro").map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn deduct_user_credit(
+        &self,
+        owner_sub: &str,
+        amount_micro: i64,
+        updated_at: i64,
+    ) -> Result<(), StoreError> {
+        // Only decrements an EXISTING row (no upsert) — a caller with no credit row is untouched.
+        sqlx::query(
+            "UPDATE user_credits SET balance_micro = balance_micro - $1, updated_at = $2 \
+             WHERE owner_sub = $3",
+        )
+        .bind(amount_micro)
+        .bind(updated_at)
+        .bind(owner_sub)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn decrement_token_quota(&self, id: &str, amount_micro: i64) -> Result<(), StoreError> {
+        // Clamp at 0 with a portable CASE (never touch the -1 unlimited sentinel).
+        sqlx::query(
+            "UPDATE api_keys SET token_quota = \
+                 CASE WHEN token_quota - $1 < 0 THEN 0 ELSE token_quota - $1 END \
+             WHERE id = $2 AND token_quota >= 0",
+        )
+        .bind(amount_micro)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn create_redemption(&self, r: &Redemption) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO redemptions \
+                 (code, amount_micro, created_by, redeemed_by, redeemed_at, status, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7)",
+        )
+        .bind(&r.code)
+        .bind(r.amount_micro)
+        .bind(&r.created_by)
+        .bind(&r.redeemed_by)
+        .bind(r.redeemed_at)
+        .bind(&r.status)
+        .bind(r.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn list_redemptions(&self) -> Result<Vec<Redemption>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT code, amount_micro, created_by, redeemed_by, redeemed_at, status, created_at \
+             FROM redemptions ORDER BY created_at DESC, code DESC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(Redemption {
+                    code: r.try_get("code")?,
+                    amount_micro: r.try_get("amount_micro")?,
+                    created_by: r.try_get("created_by")?,
+                    redeemed_by: r.try_get("redeemed_by")?,
+                    redeemed_at: r.try_get("redeemed_at")?,
+                    status: r.try_get("status")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn disable_redemption(&self, code: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE redemptions SET status = 'disabled' WHERE code = $1 AND status = 'active'",
+        )
+        .bind(code)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn redeem_code(
+        &self,
+        code: &str,
+        redeemer_sub: &str,
+        now: i64,
+    ) -> Result<Option<i64>, StoreError> {
+        // One transaction: the conditional UPDATE (active -> used) is the race-safe claim — only the
+        // first concurrent caller flips it and sees a RETURNING row — and the credit is applied in
+        // the SAME transaction, so a code can never be consumed without crediting the redeemer.
+        let mut tx = self
+            .pool
+            .begin()
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let claimed = sqlx::query(
+            "UPDATE redemptions SET status = 'used', redeemed_by = $1, redeemed_at = $2 \
+             WHERE code = $3 AND status = 'active' RETURNING amount_micro",
+        )
+        .bind(redeemer_sub)
+        .bind(now)
+        .bind(code)
+        .fetch_optional(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let Some(row) = claimed else {
+            // Missing / already used / disabled — nothing to do.
+            tx.rollback().await.map_err(|e| StoreError::Backend(e.to_string()))?;
+            return Ok(None);
+        };
+        let amount: i64 = row.try_get("amount_micro").map_err(|e| StoreError::Backend(e.to_string()))?;
+        sqlx::query(
+            "INSERT INTO user_credits (owner_sub, balance_micro, updated_at) \
+             VALUES ($1, $2, $3) \
+             ON CONFLICT (owner_sub) DO UPDATE SET \
+                 balance_micro = user_credits.balance_micro + EXCLUDED.balance_micro, \
+                 updated_at = EXCLUDED.updated_at",
+        )
+        .bind(redeemer_sub)
+        .bind(amount)
+        .bind(now)
+        .execute(&mut *tx)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.commit().await.map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(Some(amount))
+    }
+
+    async fn list_group_ratios(&self) -> Result<Vec<GroupRatio>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT group_name, multiplier_milli FROM group_ratios ORDER BY group_name ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(GroupRatio {
+                    group_name: r.try_get("group_name")?,
+                    multiplier_milli: r.try_get("multiplier_milli")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn find_group_ratio(&self, group_name: &str) -> Result<Option<i64>, StoreError> {
+        let row = sqlx::query("SELECT multiplier_milli FROM group_ratios WHERE group_name = $1")
+            .bind(group_name)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        match row {
+            Some(r) => Ok(Some(
+                r.try_get("multiplier_milli").map_err(|e| StoreError::Backend(e.to_string()))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    async fn upsert_group_ratio(&self, ratio: &GroupRatio) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO group_ratios (group_name, multiplier_milli) VALUES ($1, $2) \
+             ON CONFLICT (group_name) DO UPDATE SET multiplier_milli = EXCLUDED.multiplier_milli",
+        )
+        .bind(&ratio.group_name)
+        .bind(ratio.multiplier_milli)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn delete_group_ratio(&self, group_name: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM group_ratios WHERE group_name = $1")
+            .bind(group_name)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn list_model_aliases(&self) -> Result<Vec<ModelAlias>, StoreError> {
+        let rows = sqlx::query("SELECT alias, target FROM model_aliases ORDER BY alias ASC")
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(ModelAlias {
+                    alias: r.try_get("alias")?,
+                    target: r.try_get("target")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn find_model_alias(&self, alias: &str) -> Result<Option<String>, StoreError> {
+        let row = sqlx::query("SELECT target FROM model_aliases WHERE alias = $1")
+            .bind(alias)
+            .fetch_optional(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        match row {
+            Some(r) => Ok(Some(r.try_get("target").map_err(|e| StoreError::Backend(e.to_string()))?)),
+            None => Ok(None),
+        }
+    }
+
+    async fn upsert_model_alias(&self, alias: &ModelAlias) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO model_aliases (alias, target) VALUES ($1, $2) \
+             ON CONFLICT (alias) DO UPDATE SET target = EXCLUDED.target",
+        )
+        .bind(&alias.alias)
+        .bind(&alias.target)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn delete_model_alias(&self, alias: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM model_aliases WHERE alias = $1")
+            .bind(alias)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn usage_by_owner_since(&self, since: i64) -> Result<Vec<OwnerUsage>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT k.owner_sub AS owner_sub, \
+                    COUNT(*) AS requests, \
+                    CAST(COALESCE(SUM(r.prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
+                    CAST(COALESCE(SUM(r.completion_tokens), 0) AS BIGINT) AS completion_tokens, \
+                    CAST(COALESCE(SUM(r.cost_micro), 0) AS BIGINT) AS cost_micro \
+             FROM request_log r JOIN api_keys k ON r.api_key_id = k.id \
+             WHERE r.created_at >= $1 \
+             GROUP BY k.owner_sub ORDER BY cost_micro DESC, owner_sub",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(OwnerUsage {
+                    owner_sub: r.try_get("owner_sub")?,
+                    requests: r.try_get("requests")?,
+                    prompt_tokens: r.try_get("prompt_tokens")?,
+                    completion_tokens: r.try_get("completion_tokens")?,
+                    cost_micro: r.try_get("cost_micro")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn query_logs(&self, filter: &LogFilter) -> Result<Vec<LogEntry>, StoreError> {
+        // One parameterized query with a JOIN for owner + name. Filters are optional (a blank term
+        // / model / status disables that predicate via an `OR $n = ''` guard), and the keyset cursor
+        // returns rows strictly older than (cursor_created_at, cursor_id) for newest-first paging.
+        // `%term%` LIKE patterns are parameterized (no injection); wildcard chars in an admin term
+        // simply widen the match.
+        let like_term = format!("%{}%", filter.term);
+        let like_model = format!("%{}%", filter.model);
+        let sql = "SELECT r.id, r.api_key_id, k.owner_sub AS owner_sub, k.name AS key_name, \
+                    r.model, r.prompt_tokens, r.completion_tokens, r.cost_micro, r.latency_ms, \
+                    r.status, r.cached, r.created_at \
+             FROM request_log r JOIN api_keys k ON r.api_key_id = k.id \
+             WHERE ($1 = '' OR r.created_at >= $2) \
+               AND ($3 = '' OR r.status = $3) \
+               AND ($4 = '' OR r.model LIKE $5) \
+               AND ($6 = '' OR (k.owner_sub LIKE $7 OR r.api_key_id LIKE $7 OR k.name LIKE $7)) \
+               AND ($8 = 0 OR r.created_at < $8 OR (r.created_at = $8 AND r.id < $9)) \
+             ORDER BY r.created_at DESC, r.id DESC LIMIT $10";
+        let since_guard = if filter.since > 0 { "1" } else { "" };
+        let rows = sqlx::query(sql)
+            .bind(since_guard)
+            .bind(filter.since)
+            .bind(&filter.status)
+            .bind(&filter.model)
+            .bind(&like_model)
+            .bind(&filter.term)
+            .bind(&like_term)
+            .bind(filter.cursor_created_at)
+            .bind(&filter.cursor_id)
+            .bind(filter.limit.max(0))
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(LogEntry {
+                    id: r.try_get("id")?,
+                    api_key_id: r.try_get("api_key_id")?,
+                    owner_sub: r.try_get("owner_sub")?,
+                    key_name: r.try_get("key_name")?,
+                    model: r.try_get("model")?,
+                    prompt_tokens: r.try_get("prompt_tokens")?,
+                    completion_tokens: r.try_get("completion_tokens")?,
+                    cost_micro: r.try_get("cost_micro")?,
+                    latency_ms: r.try_get("latency_ms")?,
+                    status: r.try_get("status")?,
+                    cached: r.try_get("cached")?,
+                    created_at: r.try_get("created_at")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
     async fn get_cache(&self, prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError> {
         let row = sqlx::query(
             "SELECT prompt_hash, model, response_body, created_at FROM cache WHERE prompt_hash = $1",
@@ -1731,6 +2601,8 @@ mod tests {
             budget_tokens: 0,
             budget_usd: 0.0,
             group: String::new(),
+            token_quota: -1,
+            expires_at: 0,
         }
     }
 
@@ -1772,6 +2644,8 @@ mod tests {
                     cost_usd: 0.5,
                     cost_micro: 500_000,
                     cached,
+                    status: "ok".to_string(),
+                    latency_ms: 0,
                     created_at: i as i64,
                 })
                 .await
@@ -1822,6 +2696,8 @@ mod tests {
                     cost_usd: 0.5,
                     cost_micro: 500_000,
                     cached: false,
+                    status: "ok".to_string(),
+                    latency_ms: 0,
                     created_at: ts,
                 })
                 .await
@@ -1872,6 +2748,8 @@ mod tests {
                     cost_usd: 0.25,
                     cost_micro: 250_000,
                     cached,
+                    status: "ok".to_string(),
+                    latency_ms: 0,
                     created_at: i as i64,
                 })
                 .await
@@ -2103,6 +2981,8 @@ mod tests {
                     cost_usd: micro as f64 / 1_000_000.0,
                     cost_micro: micro,
                     cached: false,
+                    status: "ok".to_string(),
+                    latency_ms: 0,
                     created_at: ts,
                 })
                 .await
@@ -2147,5 +3027,204 @@ mod tests {
         let none = store.usage_for_key_since("ak_2", DAY_SECS * 3).await.unwrap();
         assert_eq!(none.requests, 0);
         assert_eq!(none.cost_micro, 0);
+    }
+
+    /// A request-log row with an explicit status/model, for the asset-management tests.
+    fn logrow(id: &str, kid: &str, model: &str, micro: i64, status: &str, at: i64) -> RequestLog {
+        RequestLog {
+            id: id.to_string(),
+            api_key_id: kid.to_string(),
+            model: model.to_string(),
+            prompt_hash: "p".to_string(),
+            prompt_tokens: 3,
+            completion_tokens: 2,
+            cost_usd: micro as f64 / 1_000_000.0,
+            cost_micro: micro,
+            cached: false,
+            status: status.to_string(),
+            latency_ms: 7,
+            created_at: at,
+        }
+    }
+
+    #[tokio::test]
+    async fn user_credit_adjust_deduct_and_fallback() {
+        let store = InMemoryStore::new();
+        // No row => None (the caller falls back to per-key budget).
+        assert!(store.find_user_credit("alice").await.unwrap().is_none());
+        // First adjust CREATES the row; a second ADDS to the stored balance (race-safe).
+        assert_eq!(store.adjust_user_credit("alice", 5_000_000, 10).await.unwrap(), 5_000_000);
+        assert_eq!(store.adjust_user_credit("alice", -1_000_000, 20).await.unwrap(), 4_000_000);
+        let c = store.find_user_credit("alice").await.unwrap().unwrap();
+        assert_eq!(c.balance_micro, 4_000_000);
+        assert_eq!(c.updated_at, 20);
+        // Deduct only touches an EXISTING row.
+        store.deduct_user_credit("alice", 500_000, 30).await.unwrap();
+        assert_eq!(store.find_user_credit("alice").await.unwrap().unwrap().balance_micro, 3_500_000);
+        // Deducting a non-existent owner is a silent no-op (the fallback contract).
+        store.deduct_user_credit("nobody", 999, 40).await.unwrap();
+        assert!(store.find_user_credit("nobody").await.unwrap().is_none());
+        // list is highest-balance first.
+        store.adjust_user_credit("bob", 9_000_000, 5).await.unwrap();
+        let list = store.list_user_credits().await.unwrap();
+        assert_eq!(list[0].owner_sub, "bob");
+        assert_eq!(list[1].owner_sub, "alice");
+    }
+
+    #[tokio::test]
+    async fn token_quota_decrement_clamps_and_skips_unlimited() {
+        let store = InMemoryStore::new();
+        // Unlimited (-1) key is NEVER touched by a decrement (the sentinel is preserved).
+        let mut unlimited = key("ak_u", "alice", "hu");
+        unlimited.token_quota = -1;
+        store.create_api_key(&unlimited).await.unwrap();
+        store.decrement_token_quota("ak_u", 1_000_000).await.unwrap();
+        assert_eq!(store.find_api_key_by_id("ak_u").await.unwrap().unwrap().token_quota, -1);
+        // A metered key decrements, clamped at 0 (never crosses into the -1 sentinel).
+        let mut capped = key("ak_c", "alice", "hc");
+        capped.token_quota = 1_500_000;
+        store.create_api_key(&capped).await.unwrap();
+        store.decrement_token_quota("ak_c", 1_000_000).await.unwrap();
+        assert_eq!(store.find_api_key_by_id("ak_c").await.unwrap().unwrap().token_quota, 500_000);
+        store.decrement_token_quota("ak_c", 9_000_000).await.unwrap();
+        assert_eq!(store.find_api_key_by_id("ak_c").await.unwrap().unwrap().token_quota, 0);
+    }
+
+    #[tokio::test]
+    async fn redemption_single_use_race_safe_and_credits() {
+        let store = InMemoryStore::new();
+        let code = Redemption {
+            code: "GIFT-1".to_string(),
+            amount_micro: 2_000_000,
+            created_by: "admin".to_string(),
+            redeemed_by: String::new(),
+            redeemed_at: 0,
+            status: Redemption::ACTIVE.to_string(),
+            created_at: 1,
+        };
+        store.create_redemption(&code).await.unwrap();
+        // First redeem credits the user and returns the amount.
+        assert_eq!(store.redeem_code("GIFT-1", "alice", 100).await.unwrap(), Some(2_000_000));
+        assert_eq!(store.find_user_credit("alice").await.unwrap().unwrap().balance_micro, 2_000_000);
+        // Second redeem is refused (single-use) and credits nothing more.
+        assert_eq!(store.redeem_code("GIFT-1", "bob", 200).await.unwrap(), None);
+        assert!(store.find_user_credit("bob").await.unwrap().is_none());
+        // A missing code and a disabled code both return None.
+        assert_eq!(store.redeem_code("NOPE", "alice", 1).await.unwrap(), None);
+        let code2 = Redemption { code: "GIFT-2".to_string(), ..code.clone() };
+        store.create_redemption(&code2).await.unwrap();
+        assert!(store.disable_redemption("GIFT-2").await.unwrap());
+        assert_eq!(store.redeem_code("GIFT-2", "alice", 1).await.unwrap(), None);
+        // A duplicate code cannot be created.
+        assert!(store.create_redemption(&code).await.is_err());
+    }
+
+    #[tokio::test]
+    async fn group_ratio_and_alias_crud() {
+        let store = InMemoryStore::new();
+        // Ratios: unset => None (=> 1.0x); upsert then update-in-place; delete.
+        assert!(store.find_group_ratio("team-a").await.unwrap().is_none());
+        store
+            .upsert_group_ratio(&GroupRatio { group_name: "team-a".to_string(), multiplier_milli: 1500 })
+            .await
+            .unwrap();
+        store
+            .upsert_group_ratio(&GroupRatio { group_name: "team-a".to_string(), multiplier_milli: 2000 })
+            .await
+            .unwrap();
+        assert_eq!(store.find_group_ratio("team-a").await.unwrap(), Some(2000));
+        assert_eq!(store.list_group_ratios().await.unwrap().len(), 1);
+        assert!(store.delete_group_ratio("team-a").await.unwrap());
+        assert!(!store.delete_group_ratio("team-a").await.unwrap());
+        // Aliases: unset => None; upsert; resolve; delete.
+        assert!(store.find_model_alias("gpt-4").await.unwrap().is_none());
+        store
+            .upsert_model_alias(&ModelAlias { alias: "gpt-4".to_string(), target: "gpt-4o".to_string() })
+            .await
+            .unwrap();
+        assert_eq!(store.find_model_alias("gpt-4").await.unwrap().as_deref(), Some("gpt-4o"));
+        assert_eq!(store.list_model_aliases().await.unwrap().len(), 1);
+        assert!(store.delete_model_alias("gpt-4").await.unwrap());
+        assert!(store.find_model_alias("gpt-4").await.unwrap().is_none());
+    }
+
+    #[tokio::test]
+    async fn owner_rollup_and_log_query_filters_and_keyset() {
+        let store = InMemoryStore::new();
+        store.create_api_key(&key("ak_1", "alice", "h1")).await.unwrap();
+        store.create_api_key(&key("ak_2", "bob", "h2")).await.unwrap();
+        // alice: two ok rows (gpt-4o), bob: one error row (mini).
+        store.insert_request_log(&logrow("rq_1", "ak_1", "gpt-4o", 300, "ok", 10)).await.unwrap();
+        store.insert_request_log(&logrow("rq_2", "ak_1", "gpt-4o", 100, "ok", 20)).await.unwrap();
+        store.insert_request_log(&logrow("rq_3", "ak_2", "mini", 0, "error", 30)).await.unwrap();
+
+        // Per-owner rollup, highest cost first (alice 400 > bob 0).
+        let owners = store.usage_by_owner_since(0).await.unwrap();
+        assert_eq!(owners.len(), 2);
+        assert_eq!(owners[0].owner_sub, "alice");
+        assert_eq!(owners[0].requests, 2);
+        assert_eq!(owners[0].cost_micro, 400);
+
+        // Unfiltered newest-first.
+        let all = store
+            .query_logs(&LogFilter { limit: 10, ..LogFilter::default() })
+            .await
+            .unwrap();
+        assert_eq!(all.len(), 3);
+        assert_eq!(all[0].id, "rq_3");
+        assert_eq!(all[0].owner_sub, "bob");
+        assert_eq!(all[0].key_name, "k");
+
+        // Filter by owner term.
+        let alice = store
+            .query_logs(&LogFilter { term: "alice".to_string(), limit: 10, ..LogFilter::default() })
+            .await
+            .unwrap();
+        assert_eq!(alice.len(), 2);
+        assert!(alice.iter().all(|r| r.owner_sub == "alice"));
+
+        // Filter by status=error.
+        let errs = store
+            .query_logs(&LogFilter { status: "error".to_string(), limit: 10, ..LogFilter::default() })
+            .await
+            .unwrap();
+        assert_eq!(errs.len(), 1);
+        assert_eq!(errs[0].id, "rq_3");
+
+        // Filter by model substring.
+        let g4 = store
+            .query_logs(&LogFilter { model: "gpt".to_string(), limit: 10, ..LogFilter::default() })
+            .await
+            .unwrap();
+        assert_eq!(g4.len(), 2);
+
+        // Keyset pagination: page size 2 then the cursor yields the 3rd (oldest) row.
+        let page1 = store
+            .query_logs(&LogFilter { limit: 2, ..LogFilter::default() })
+            .await
+            .unwrap();
+        assert_eq!(page1.len(), 2);
+        assert_eq!(page1[0].id, "rq_3");
+        assert_eq!(page1[1].id, "rq_2");
+        let last = &page1[1];
+        let page2 = store
+            .query_logs(&LogFilter {
+                limit: 2,
+                cursor_created_at: last.created_at,
+                cursor_id: last.id.clone(),
+                ..LogFilter::default()
+            })
+            .await
+            .unwrap();
+        assert_eq!(page2.len(), 1);
+        assert_eq!(page2[0].id, "rq_1");
+
+        // A window `since` drops older rows.
+        let recent = store
+            .query_logs(&LogFilter { since: 25, limit: 10, ..LogFilter::default() })
+            .await
+            .unwrap();
+        assert_eq!(recent.len(), 1);
+        assert_eq!(recent[0].id, "rq_3");
     }
 }

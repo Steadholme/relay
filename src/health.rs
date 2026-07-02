@@ -184,6 +184,8 @@ mod tests {
                 budget_tokens: 0,
                 budget_usd: 0.0,
                 group: String::new(),
+                token_quota: -1,
+                expires_at: 0,
             })
             .await
             .unwrap();

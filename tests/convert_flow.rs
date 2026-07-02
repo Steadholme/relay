@@ -41,6 +41,8 @@ async fn seed_key_group(state: &AppState, group: &str) -> String {
             budget_tokens: 0,
             budget_usd: 0.0,
             group: group.to_string(),
+            token_quota: -1,
+            expires_at: 0,
         })
         .await
         .unwrap();
