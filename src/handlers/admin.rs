@@ -18,7 +18,7 @@
 
 use std::collections::HashMap;
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Form;
@@ -26,21 +26,35 @@ use serde::Deserialize;
 
 use crate::audit::AuditEvent;
 use crate::auth::{self, Identity};
+use crate::config::DAY_SECS;
 use crate::error::AppError;
 use crate::gateway::{self, ChatMessage, ChatRequest};
+use crate::handlers::v1::window_secs;
 use crate::handlers::{esc, fmt_ts, html_with_csrf, page, redirect, short};
-use crate::model::{ApiKey, Channel, KeyUsage, RequestStats};
+use crate::model::{ApiKey, Channel, DailyCost, KeyUsage, ModelPrice, ModelUsage, RequestStats};
 use crate::{now_secs, random_alnum, AppState};
 
 // ===========================================================================
 // GET /admin — estate-wide dashboard
 // ===========================================================================
 
-pub async fn index(State(state): State<AppState>, headers: HeaderMap) -> Result<Response, AppError> {
+pub async fn index(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<AdminQuery>,
+) -> Result<Response, AppError> {
     auth::require_admin(&headers)?;
     let who = auth::identity(&headers);
     let csrf = auth::new_csrf_token();
-    Ok(render(&state, &who, &csrf).await)
+    Ok(render(&state, &who, &csrf, &q.window).await)
+}
+
+/// The `?window=` selector for the Usage panel (`24h` | `7d` | `30d`; default `30d`). Also drives
+/// which window tab is marked active.
+#[derive(Debug, Deserialize)]
+pub struct AdminQuery {
+    #[serde(default)]
+    pub window: String,
 }
 
 // ===========================================================================
@@ -137,6 +151,97 @@ pub async fn purge_cache(
     state
         .audit
         .emit(AuditEvent::notice("relay.admin_cache_purge", &who.email, &target, &detail));
+    Ok(redirect("/admin"))
+}
+
+// ===========================================================================
+// Pricing: upsert / delete a per-model price (micro-USD per 1k tokens)
+// ===========================================================================
+
+/// The create/edit price form body. Rates are micro-USD per 1000 tokens; blank / negative /
+/// unparseable degrade to `0` (the forgiving-form convention). `enabled` arrives as `on` when
+/// ticked (absent = false).
+#[derive(Debug, Deserialize)]
+pub struct PriceForm {
+    #[serde(default)]
+    pub csrf_token: String,
+    #[serde(default)]
+    pub model: String,
+    #[serde(default)]
+    pub prompt_per_1k: String,
+    #[serde(default)]
+    pub completion_per_1k: String,
+    #[serde(default)]
+    pub enabled: String,
+}
+
+/// `POST /admin/prices` — insert-or-update one model's price (idempotent by `model`).
+pub async fn upsert_price(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<PriceForm>,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and try again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    let model = form.model.trim();
+    if model.is_empty() {
+        return Err(AppError::BadRequest("A model name is required.".to_string()));
+    }
+    let price = ModelPrice {
+        model: model.chars().take(200).collect(),
+        prompt_per_1k: form.prompt_per_1k.trim().parse::<i64>().unwrap_or(0).max(0),
+        completion_per_1k: form.completion_per_1k.trim().parse::<i64>().unwrap_or(0).max(0),
+        enabled: !form.enabled.is_empty(),
+    };
+    state.store.upsert_model_price(&price).await?;
+    tracing::info!(admin = who.email, model = price.model, "model price upserted");
+    state.audit.emit(AuditEvent::notice(
+        "relay.price_upsert",
+        &who.email,
+        &price.model,
+        "admin set per-model price",
+    ));
+    Ok(redirect("/admin"))
+}
+
+/// The delete-price form body (model + CSRF; `model` in the body avoids URL-encoding a `/` in a
+/// model name).
+#[derive(Debug, Deserialize)]
+pub struct PriceDeleteForm {
+    #[serde(default)]
+    pub csrf_token: String,
+    #[serde(default)]
+    pub model: String,
+}
+
+/// `POST /admin/prices/delete` — remove a model's price (it then falls back to the flat/env cost).
+pub async fn delete_price(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<PriceDeleteForm>,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and try again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    let model = form.model.trim();
+    let changed = state.store.delete_model_price(model).await?;
+    if changed {
+        state.audit.emit(AuditEvent::notice(
+            "relay.price_delete",
+            &who.email,
+            model,
+            "admin removed per-model price",
+        ));
+    }
     Ok(redirect("/admin"))
 }
 
@@ -441,37 +546,51 @@ pub struct CsrfOnlyForm {
 // Rendering
 // ===========================================================================
 
-async fn render(state: &AppState, who: &Identity, csrf: &str) -> Response {
-    let body = build_dashboard(state, who, csrf).await;
+async fn render(state: &AppState, who: &Identity, csrf: &str, window: &str) -> Response {
+    let body = build_dashboard(state, who, csrf, window).await;
     html_with_csrf(StatusCode::OK, page("Relay Admin", Some(&who.email), &body), csrf)
 }
 
-async fn build_dashboard(state: &AppState, who: &Identity, csrf: &str) -> String {
+async fn build_dashboard(state: &AppState, who: &Identity, csrf: &str, window: &str) -> String {
     let keys = state.store.list_all_api_keys().await.unwrap_or_default();
     let usage = state.store.usage_all_keys().await.unwrap_or_default();
     let stats = state.store.request_stats_all().await.unwrap_or_default();
     let cache_size = state.store.cache_size().await.unwrap_or(0);
     let channels = state.store.list_channels().await.unwrap_or_default();
+    let prices = state.store.list_model_prices().await.unwrap_or_default();
+
+    // Windowed usage rollups (per key + per model) + the 14-day daily-cost chart.
+    let (win_label, win_secs) = window_secs(window);
+    let now = now_secs();
+    let key_rollup = state.store.usage_by_key_since(now - win_secs).await.unwrap_or_default();
+    let model_rollup = state.store.usage_by_model_since(now - win_secs).await.unwrap_or_default();
+    let daily = state.store.daily_cost_since(now - DAY_SECS * 14).await.unwrap_or_default();
 
     let usage_by_id: HashMap<&str, &KeyUsage> =
         usage.iter().map(|u| (u.api_key_id.as_str(), u)).collect();
+    let name_by_id: HashMap<&str, &str> =
+        keys.iter().map(|k| (k.id.as_str(), k.name.as_str())).collect();
 
     let stat_grid = render_stats(&stats, cache_size);
     let channel_table = render_channels(&channels, csrf);
     let channel_create = render_channel_create(csrf);
     let key_rows = render_all_keys(&keys, &usage_by_id, csrf);
     let cache_admin = render_cache_admin(csrf);
+    let usage_panel = render_usage_panel(win_label, &key_rollup, &model_rollup, &daily, &name_by_id, now);
+    let pricing = render_pricing(&prices, csrf);
 
     format!(
         r##"<div class="console__head">
   <h1>Relay Admin</h1>
-  <p class="sub">Estate-wide operator view for {email}. Upstream channels, every owner's keys, usage &amp; cost, and the shared response cache. <a href="/">Back to your console</a>.</p>
+  <p class="sub">Estate-wide operator view for {email}. Upstream channels, per-model pricing, usage &amp; cost rollups, every owner's keys, and the shared response cache. <a href="/">Back to your console</a>.</p>
 </div>
 {stat_grid}
+{usage_panel}
 <section class="card">
   <div class="card__head"><h2>Channels</h2></div>
   <div class="card__body--list">{channel_table}</div>
 </section>
+{pricing}
 <div class="layout">
   <section class="card">
     <div class="card__head"><h2>All API keys</h2></div>
@@ -484,7 +603,9 @@ async fn build_dashboard(state: &AppState, who: &Identity, csrf: &str) -> String
 </div>"##,
         email = esc(&who.email),
         stat_grid = stat_grid,
+        usage_panel = usage_panel,
         channel_table = channel_table,
+        pricing = pricing,
         channel_create = channel_create,
         key_rows = key_rows,
         cache_admin = cache_admin,
@@ -729,6 +850,231 @@ fn render_stats(stats: &RequestStats, cache_size: i64) -> String {
         size = cache_size,
         tokens = stats.prompt_tokens + stats.completion_tokens,
         cost = stats.cost_usd,
+    )
+}
+
+/// Micro-USD rendered as a 4-decimal USD figure (the float-free store value, shown as dollars).
+fn usd(micro: i64) -> String {
+    format!("${:.4}", micro as f64 / 1_000_000.0)
+}
+
+/// A compact `MM-DD` label for a whole-day bucket (`day_index` = days since epoch).
+fn day_label(day_index: i64) -> String {
+    match time::OffsetDateTime::from_unix_timestamp(day_index * DAY_SECS) {
+        Ok(dt) => format!("{:02}-{:02}", dt.month() as u8, dt.day()),
+        Err(_) => day_index.to_string(),
+    }
+}
+
+/// The Usage panel: a window selector (24h/7d/30d), per-key and per-model rollup tables (computed
+/// with GROUP BY aggregates — one query each, not N), and a pure-CSS 14-day daily-cost bar chart.
+fn render_usage_panel(
+    win_label: &str,
+    by_key: &[KeyUsage],
+    by_model: &[ModelUsage],
+    daily: &[DailyCost],
+    name_by_id: &HashMap<&str, &str>,
+    now: i64,
+) -> String {
+    let tab = |w: &str, label: &str| {
+        let active = if w == win_label { " is-active" } else { "" };
+        format!(r#"<a class="tab{active}" href="/admin?window={w}">{label}</a>"#)
+    };
+    let tabs = format!(
+        r#"<div class="tabs">{}{}{}</div>"#,
+        tab("24h", "24h"),
+        tab("7d", "7d"),
+        tab("30d", "30d"),
+    );
+
+    let key_rows = if by_key.is_empty() {
+        r#"<tr><td colspan="4" class="muted">No usage in this window.</td></tr>"#.to_string()
+    } else {
+        by_key
+            .iter()
+            .map(|u| {
+                let name = name_by_id.get(u.api_key_id.as_str()).copied().unwrap_or("—");
+                format!(
+                    r##"<tr><td>{name} <span class="key-item__meta"><code>{id}</code></span></td><td class="log__tokens">{req}</td><td class="log__tokens">{pt} / {ct}</td><td class="usage__cost">{cost}</td></tr>"##,
+                    name = esc(name),
+                    id = esc(&u.api_key_id),
+                    req = u.requests,
+                    pt = u.prompt_tokens,
+                    ct = u.completion_tokens,
+                    cost = usd(u.cost_micro),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    let model_rows = if by_model.is_empty() {
+        r#"<tr><td colspan="4" class="muted">No usage in this window.</td></tr>"#.to_string()
+    } else {
+        by_model
+            .iter()
+            .map(|u| {
+                format!(
+                    r##"<tr><td><code>{model}</code></td><td class="log__tokens">{req}</td><td class="log__tokens">{pt} / {ct}</td><td class="usage__cost">{cost}</td></tr>"##,
+                    model = esc(&u.model),
+                    req = u.requests,
+                    pt = u.prompt_tokens,
+                    ct = u.completion_tokens,
+                    cost = usd(u.cost_micro),
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+
+    let chart = render_daily_chart(daily, now);
+
+    format!(
+        r##"<section class="card">
+  <div class="card__head"><h2>Usage &amp; cost</h2></div>
+  <div class="card__body">
+    {tabs}
+    <div class="chart-wrap">
+      <h3 class="chart-title">Daily cost · last 14 days</h3>
+      {chart}
+    </div>
+  </div>
+  <div class="layout">
+    <div class="card__body--list">
+      <table class="data">
+        <thead><tr><th>Key</th><th>Requests</th><th>Tokens (p/c)</th><th>Cost</th></tr></thead>
+        <tbody>{key_rows}</tbody>
+      </table>
+    </div>
+    <div class="card__body--list">
+      <table class="data">
+        <thead><tr><th>Model</th><th>Requests</th><th>Tokens (p/c)</th><th>Cost</th></tr></thead>
+        <tbody>{model_rows}</tbody>
+      </table>
+    </div>
+  </div>
+</section>"##,
+        tabs = tabs,
+        chart = chart,
+        key_rows = key_rows,
+        model_rows = model_rows,
+    )
+}
+
+/// The pure-CSS daily-cost bar chart for the last 14 whole days. Sparse `daily` rows are aligned
+/// onto a fixed 14-bucket axis (missing days render as an empty bar); heights are scaled to the
+/// window's max via integer percentage math. No script, no external chart lib.
+fn render_daily_chart(daily: &[DailyCost], now: i64) -> String {
+    let today = now / DAY_SECS;
+    let cost_of: HashMap<i64, i64> = daily.iter().map(|d| (d.day_index, d.cost_micro)).collect();
+    let days: Vec<i64> = (0..14).map(|i| today - 13 + i).collect();
+    let max = days.iter().map(|d| *cost_of.get(d).unwrap_or(&0)).max().unwrap_or(0);
+    if max <= 0 {
+        return r#"<div class="empty"><p>No cost recorded in the last 14 days.</p></div>"#.to_string();
+    }
+    let cols = days
+        .iter()
+        .map(|d| {
+            let cost = *cost_of.get(d).unwrap_or(&0);
+            // Integer percentage of the tallest bar; a non-zero day gets at least a 2% sliver.
+            let pct = if cost > 0 {
+                (cost * 100 / max).clamp(2, 100)
+            } else {
+                0
+            };
+            format!(
+                r##"<div class="chart__col" title="{label}: {cost}"><div class="chart__bar"><span class="chart__fill" style="height:{pct}%"></span></div><div class="chart__x">{label}</div></div>"##,
+                label = esc(&day_label(*d)),
+                cost = esc(&usd(cost)),
+                pct = pct,
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    format!(r#"<div class="chart"><div class="chart__bars">{cols}</div></div>"#)
+}
+
+/// The per-model Pricing table (CRUD): each row is an inline upsert form (rates in micro-USD per 1k
+/// tokens + an enabled toggle) plus a delete form; below, an "add price" create form. Every mutation
+/// is CSRF-protected and audited. All model names are HTML-escaped.
+fn render_pricing(prices: &[ModelPrice], csrf: &str) -> String {
+    let rows = if prices.is_empty() {
+        r#"<tr><td colspan="4" class="muted">No model prices yet. Unpriced models fall back to the flat/env cost.</td></tr>"#.to_string()
+    } else {
+        prices
+            .iter()
+            .map(|p| {
+                let checked = if p.enabled { " checked" } else { "" };
+                let status = if p.enabled {
+                    r#"<span class="pill pill-ok">enabled</span>"#
+                } else {
+                    r#"<span class="pill">disabled</span>"#
+                };
+                format!(
+                    r##"<tr>
+  <td><span class="strong">{model}</span> {status}</td>
+  <td colspan="3">
+    <form class="budget-form" method="post" action="/admin/prices">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <input type="hidden" name="model" value="{model_attr}">
+      <input class="budget-input" type="number" min="0" step="1" name="prompt_per_1k" value="{p1k}" aria-label="Prompt micro-USD per 1k" autocomplete="off">
+      <input class="budget-input" type="number" min="0" step="1" name="completion_per_1k" value="{c1k}" aria-label="Completion micro-USD per 1k" autocomplete="off">
+      <label class="key-item__meta"><input type="checkbox" name="enabled"{checked}> enabled</label>
+      <button class="btn btn-ghost btn-sm" type="submit">Save</button>
+    </form>
+    <form class="inline-form" method="post" action="/admin/prices/delete" onsubmit="return confirm('Delete this price? The model falls back to the flat/env cost.');">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <input type="hidden" name="model" value="{model_attr}">
+      <button class="btn btn-danger btn-sm" type="submit">Delete</button>
+    </form>
+  </td>
+</tr>"##,
+                    model = esc(&p.model),
+                    model_attr = esc(&p.model),
+                    status = status,
+                    csrf = esc(csrf),
+                    p1k = p.prompt_per_1k,
+                    c1k = p.completion_per_1k,
+                    checked = checked,
+                )
+            })
+            .collect::<Vec<_>>()
+            .join("")
+    };
+    format!(
+        r##"<section class="card">
+  <div class="card__head"><h2>Pricing</h2></div>
+  <div class="card__body--list">
+    <table class="data">
+      <thead><tr><th>Model</th><th>Prompt (µ$/1k)</th><th>Completion (µ$/1k)</th><th></th></tr></thead>
+      <tbody>{rows}</tbody>
+    </table>
+  </div>
+  <div class="card__body">
+    <p class="muted">Rates are integer micro-USD per 1000 tokens ($2.50 / 1M tokens = 2500). Cost = prompt/1000·prompt_rate + completion/1000·completion_rate. Unpriced models use the flat/env cost.</p>
+    <form method="post" action="/admin/prices">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <div class="field">
+        <label for="pr_model">Model</label>
+        <input type="text" id="pr_model" name="model" maxlength="200" placeholder="e.g. gpt-4o" autocomplete="off" required>
+      </div>
+      <div class="field">
+        <label for="pr_prompt">Prompt rate (µ$/1k)</label>
+        <input type="number" id="pr_prompt" name="prompt_per_1k" min="0" step="1" value="0" autocomplete="off">
+      </div>
+      <div class="field">
+        <label for="pr_completion">Completion rate (µ$/1k)</label>
+        <input type="number" id="pr_completion" name="completion_per_1k" min="0" step="1" value="0" autocomplete="off">
+      </div>
+      <div class="field">
+        <label><input type="checkbox" name="enabled" checked> Enabled</label>
+      </div>
+      <div class="actions"><button class="btn btn-primary" type="submit">Add price</button></div>
+    </form>
+  </div>
+</section>"##,
+        rows = rows,
+        csrf = esc(csrf),
     )
 }
 

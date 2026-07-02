@@ -71,6 +71,9 @@ pub fn app(state: AppState) -> Router {
         .route("/admin", get(handlers::admin::index))
         .route("/admin/keys/{id}/budget", post(handlers::admin::set_budget))
         .route("/admin/cache/purge", post(handlers::admin::purge_cache))
+        // --- per-model pricing (admin CRUD; CSRF + audited) ---
+        .route("/admin/prices", post(handlers::admin::upsert_price))
+        .route("/admin/prices/delete", post(handlers::admin::delete_price))
         // --- upstream channels (admin CRUD + toggle + test; all CSRF + audited) ---
         .route("/admin/channels", post(handlers::admin::create_channel))
         .route(
@@ -84,6 +87,7 @@ pub fn app(state: AppState) -> Router {
         .route("/v1/chat/completions", post(handlers::v1::chat_completions))
         .route("/v1/embeddings", post(handlers::v1::embeddings))
         .route("/v1/models", get(handlers::v1::list_models))
+        .route("/v1/usage", get(handlers::v1::usage))
         // Reject a forged gateway identity (spoofed X-Auth-* from a rogue in-network peer):
         // when GATEWAY_HMAC_KEY is set, an injected identity MUST carry a valid X-Auth-Sig.
         // No-op when the key is unset or no identity is present (/v1 public / healthz / dev).

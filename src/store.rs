@@ -17,7 +17,10 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 use crate::config::LOG_LIMIT;
-use crate::model::{ApiKey, CacheEntry, Channel, KeyUsage, PeriodUsage, RequestLog, RequestStats};
+use crate::model::{
+    ApiKey, CacheEntry, Channel, DailyCost, KeyUsage, ModelPrice, ModelUsage, PeriodUsage,
+    RequestLog, RequestStats,
+};
 
 /// Storage failure surfaced to the handler layer (mapped to a 500 `server_error`).
 #[derive(Debug, Error)]
@@ -98,6 +101,39 @@ pub trait Store: Send + Sync {
     /// console cost estimate.
     async fn usage_since(&self, api_key_id: &str, since: i64) -> Result<PeriodUsage, StoreError>;
 
+    // --- windowed usage rollups (admin Usage panel + /v1/usage) --------------
+    /// Per-API-key usage rollup (requests, token sums, micro-USD cost) across ALL owners for rows at
+    /// or after `since` — the admin per-key usage table over a selectable window. One GROUP BY
+    /// aggregate, newest-cost first.
+    async fn usage_by_key_since(&self, since: i64) -> Result<Vec<KeyUsage>, StoreError>;
+
+    /// Per-MODEL usage rollup across ALL owners for rows at or after `since` — the admin per-model
+    /// usage table. One GROUP BY aggregate, highest-cost first.
+    async fn usage_by_model_since(&self, since: i64) -> Result<Vec<ModelUsage>, StoreError>;
+
+    /// Total micro-USD cost bucketed by whole UTC day for rows at or after `since` — the admin
+    /// daily-cost bar chart. One GROUP BY aggregate keyed on `created_at / 86400`, oldest day first.
+    async fn daily_cost_since(&self, since: i64) -> Result<Vec<DailyCost>, StoreError>;
+
+    /// ONE key's windowed usage rollup (requests, token sums, micro-USD cost) for rows at or after
+    /// `since` — the caller-facing `GET /v1/usage` totals.
+    async fn usage_for_key_since(&self, api_key_id: &str, since: i64) -> Result<KeyUsage, StoreError>;
+
+    // --- per-model pricing (model_prices) ------------------------------------
+    /// Every configured model price, model-ascending — the admin Pricing table.
+    async fn list_model_prices(&self) -> Result<Vec<ModelPrice>, StoreError>;
+
+    /// Find one model's price row (any enabled state) — the per-request cost lookup.
+    async fn find_model_price(&self, model: &str) -> Result<Option<ModelPrice>, StoreError>;
+
+    /// Insert-or-update a model price by its `model` key (idempotent upsert) — the admin Pricing
+    /// create/edit form.
+    async fn upsert_model_price(&self, price: &ModelPrice) -> Result<(), StoreError>;
+
+    /// Delete a model price by `model`. Returns whether a row was removed (the model then falls
+    /// back to the flat/env cost).
+    async fn delete_model_price(&self, model: &str) -> Result<bool, StoreError>;
+
     // --- response cache ------------------------------------------------------
     /// Fetch a cached completion by its `prompt_hash`.
     async fn get_cache(&self, prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError>;
@@ -171,6 +207,7 @@ pub struct InMemoryStore {
     request_log: Mutex<Vec<RequestLog>>,
     cache: Mutex<Vec<CacheEntry>>,
     channels: Mutex<Vec<Channel>>,
+    model_prices: Mutex<Vec<ModelPrice>>,
 }
 
 impl InMemoryStore {
@@ -349,6 +386,7 @@ impl Store for InMemoryStore {
             u.prompt_tokens += r.prompt_tokens;
             u.completion_tokens += r.completion_tokens;
             u.cost_usd += r.cost_usd;
+            u.cost_micro += r.cost_micro;
         }
         let mut v: Vec<KeyUsage> = by_key.into_values().collect();
         v.sort_by(|a, b| a.api_key_id.cmp(&b.api_key_id));
@@ -367,6 +405,7 @@ impl Store for InMemoryStore {
             u.prompt_tokens += r.prompt_tokens;
             u.completion_tokens += r.completion_tokens;
             u.cost_usd += r.cost_usd;
+            u.cost_micro += r.cost_micro;
         }
         let mut v: Vec<KeyUsage> = by_key.into_values().collect();
         v.sort_by(|a, b| a.api_key_id.cmp(&b.api_key_id));
@@ -398,6 +437,113 @@ impl Store for InMemoryStore {
             }
         }
         Ok(usage)
+    }
+
+    async fn usage_by_key_since(&self, since: i64) -> Result<Vec<KeyUsage>, StoreError> {
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut by_key: std::collections::HashMap<String, KeyUsage> = std::collections::HashMap::new();
+        for r in log.iter().filter(|r| r.created_at >= since) {
+            let u = by_key.entry(r.api_key_id.clone()).or_insert_with(|| KeyUsage {
+                api_key_id: r.api_key_id.clone(),
+                ..KeyUsage::default()
+            });
+            u.requests += 1;
+            u.prompt_tokens += r.prompt_tokens;
+            u.completion_tokens += r.completion_tokens;
+            u.cost_usd += r.cost_usd;
+            u.cost_micro += r.cost_micro;
+        }
+        let mut v: Vec<KeyUsage> = by_key.into_values().collect();
+        // Highest cost first (ties by id) — mirrors the Pg ORDER BY.
+        v.sort_by(|a, b| b.cost_micro.cmp(&a.cost_micro).then_with(|| a.api_key_id.cmp(&b.api_key_id)));
+        Ok(v)
+    }
+
+    async fn usage_by_model_since(&self, since: i64) -> Result<Vec<ModelUsage>, StoreError> {
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut by_model: std::collections::HashMap<String, ModelUsage> =
+            std::collections::HashMap::new();
+        for r in log.iter().filter(|r| r.created_at >= since) {
+            let u = by_model.entry(r.model.clone()).or_insert_with(|| ModelUsage {
+                model: r.model.clone(),
+                ..ModelUsage::default()
+            });
+            u.requests += 1;
+            u.prompt_tokens += r.prompt_tokens;
+            u.completion_tokens += r.completion_tokens;
+            u.cost_usd += r.cost_usd;
+            u.cost_micro += r.cost_micro;
+        }
+        let mut v: Vec<ModelUsage> = by_model.into_values().collect();
+        v.sort_by(|a, b| b.cost_micro.cmp(&a.cost_micro).then_with(|| a.model.cmp(&b.model)));
+        Ok(v)
+    }
+
+    async fn daily_cost_since(&self, since: i64) -> Result<Vec<DailyCost>, StoreError> {
+        use crate::config::DAY_SECS;
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut by_day: std::collections::BTreeMap<i64, i64> = std::collections::BTreeMap::new();
+        for r in log.iter().filter(|r| r.created_at >= since) {
+            *by_day.entry(r.created_at / DAY_SECS).or_insert(0) += r.cost_micro;
+        }
+        Ok(by_day
+            .into_iter()
+            .map(|(day_index, cost_micro)| DailyCost { day_index, cost_micro })
+            .collect())
+    }
+
+    async fn usage_for_key_since(&self, api_key_id: &str, since: i64) -> Result<KeyUsage, StoreError> {
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut u = KeyUsage {
+            api_key_id: api_key_id.to_string(),
+            ..KeyUsage::default()
+        };
+        for r in log.iter() {
+            if r.api_key_id == api_key_id && r.created_at >= since {
+                u.requests += 1;
+                u.prompt_tokens += r.prompt_tokens;
+                u.completion_tokens += r.completion_tokens;
+                u.cost_usd += r.cost_usd;
+                u.cost_micro += r.cost_micro;
+            }
+        }
+        Ok(u)
+    }
+
+    async fn list_model_prices(&self) -> Result<Vec<ModelPrice>, StoreError> {
+        let mut v: Vec<ModelPrice> = self
+            .model_prices
+            .lock()
+            .expect("model_prices lock poisoned")
+            .clone();
+        v.sort_by(|a, b| a.model.cmp(&b.model));
+        Ok(v)
+    }
+
+    async fn find_model_price(&self, model: &str) -> Result<Option<ModelPrice>, StoreError> {
+        Ok(self
+            .model_prices
+            .lock()
+            .expect("model_prices lock poisoned")
+            .iter()
+            .find(|p| p.model == model)
+            .cloned())
+    }
+
+    async fn upsert_model_price(&self, price: &ModelPrice) -> Result<(), StoreError> {
+        let mut prices = self.model_prices.lock().expect("model_prices lock poisoned");
+        match prices.iter_mut().find(|p| p.model == price.model) {
+            Some(existing) => *existing = price.clone(),
+            None => prices.push(price.clone()),
+        }
+        Ok(())
+    }
+
+    async fn delete_model_price(&self, model: &str) -> Result<bool, StoreError> {
+        let mut prices = self.model_prices.lock().expect("model_prices lock poisoned");
+        let before = prices.len();
+        prices.retain(|p| p.model != model);
+        Ok(prices.len() != before)
     }
 
     async fn get_cache(&self, prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError> {
@@ -644,6 +790,13 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+        // Additive: the integer micro-USD cost column (the float-free accounting figure). Existing
+        // rows default to `0` — the flat/env cost path stays unchanged for them.
+        sqlx::query(
+            "ALTER TABLE request_log ADD COLUMN IF NOT EXISTS cost_micro BIGINT NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS cache (\
@@ -678,6 +831,41 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+
+        // Per-model pricing (micro-USD per 1k tokens). An EMPTY table keeps every model on the
+        // flat/env cost path, so existing deployments migrate with zero behavior change; a model
+        // WITH a row is priced by integer per-1k math.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS model_prices (\
+                 model TEXT PRIMARY KEY, \
+                 prompt_per_1k BIGINT NOT NULL DEFAULT 0, \
+                 completion_per_1k BIGINT NOT NULL DEFAULT 0, \
+                 enabled BOOLEAN NOT NULL DEFAULT TRUE\
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
+        // Seed a few sensible defaults ONLY on first migrate (the table is empty). Idempotent: a
+        // deployment that already has price rows — or that deleted the seeds — is never re-seeded.
+        let count: i64 = sqlx::query("SELECT COUNT(*) AS n FROM model_prices")
+            .fetch_one(&self.pool)
+            .await?
+            .try_get("n")?;
+        if count == 0 {
+            for p in crate::model::default_model_prices() {
+                sqlx::query(
+                    "INSERT INTO model_prices (model, prompt_per_1k, completion_per_1k, enabled) \
+                     VALUES ($1, $2, $3, $4) ON CONFLICT (model) DO NOTHING",
+                )
+                .bind(&p.model)
+                .bind(p.prompt_per_1k)
+                .bind(p.completion_per_1k)
+                .bind(p.enabled)
+                .execute(&self.pool)
+                .await?;
+            }
+            tracing::info!("model_prices seeded with default rows (first migrate)");
+        }
         Ok(())
     }
 
@@ -722,8 +910,32 @@ impl PgStore {
             prompt_tokens: row.try_get("prompt_tokens")?,
             completion_tokens: row.try_get("completion_tokens")?,
             cost_usd: row.try_get("cost_usd")?,
+            cost_micro: row.try_get("cost_micro")?,
             cached: row.try_get("cached")?,
             created_at: row.try_get("created_at")?,
+        })
+    }
+
+    fn model_price_from_row(row: &PgRow) -> Result<ModelPrice, sqlx::Error> {
+        Ok(ModelPrice {
+            model: row.try_get("model")?,
+            prompt_per_1k: row.try_get("prompt_per_1k")?,
+            completion_per_1k: row.try_get("completion_per_1k")?,
+            enabled: row.try_get("enabled")?,
+        })
+    }
+
+    /// Map an aggregate row (the `api_key_id, requests, prompt_tokens, completion_tokens, cost_usd,
+    /// cost_micro` shape) into a [`KeyUsage`]. Shared by the owner-scoped, all-keys, windowed, and
+    /// single-key rollups so their column contract stays in one place.
+    fn key_usage_from_row(row: &PgRow) -> Result<KeyUsage, sqlx::Error> {
+        Ok(KeyUsage {
+            api_key_id: row.try_get("api_key_id")?,
+            requests: row.try_get("requests")?,
+            prompt_tokens: row.try_get("prompt_tokens")?,
+            completion_tokens: row.try_get("completion_tokens")?,
+            cost_usd: row.try_get("cost_usd")?,
+            cost_micro: row.try_get("cost_micro")?,
         })
     }
 }
@@ -880,8 +1092,8 @@ impl Store for PgStore {
         sqlx::query(
             "INSERT INTO request_log \
                  (id, api_key_id, model, prompt_hash, prompt_tokens, completion_tokens, cost_usd, \
-                  cached, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) ON CONFLICT (id) DO NOTHING",
+                  cost_micro, cached, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10) ON CONFLICT (id) DO NOTHING",
         )
         .bind(&entry.id)
         .bind(&entry.api_key_id)
@@ -890,6 +1102,7 @@ impl Store for PgStore {
         .bind(entry.prompt_tokens)
         .bind(entry.completion_tokens)
         .bind(entry.cost_usd)
+        .bind(entry.cost_micro)
         .bind(entry.cached)
         .bind(entry.created_at)
         .execute(&self.pool)
@@ -901,7 +1114,7 @@ impl Store for PgStore {
     async fn list_request_log(&self, owner_sub: &str) -> Result<Vec<RequestLog>, StoreError> {
         let rows = sqlx::query(
             "SELECT r.id, r.api_key_id, r.model, r.prompt_hash, r.prompt_tokens, \
-                    r.completion_tokens, r.cost_usd, r.cached, r.created_at \
+                    r.completion_tokens, r.cost_usd, r.cost_micro, r.cached, r.created_at \
              FROM request_log r JOIN api_keys k ON r.api_key_id = k.id \
              WHERE k.owner_sub = $1 \
              ORDER BY r.created_at DESC, r.id DESC LIMIT $2",
@@ -957,7 +1170,8 @@ impl Store for PgStore {
                     COUNT(*) AS requests, \
                     CAST(COALESCE(SUM(r.prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
                     CAST(COALESCE(SUM(r.completion_tokens), 0) AS BIGINT) AS completion_tokens, \
-                    COALESCE(SUM(r.cost_usd), 0) AS cost_usd \
+                    COALESCE(SUM(r.cost_usd), 0) AS cost_usd, \
+                    CAST(COALESCE(SUM(r.cost_micro), 0) AS BIGINT) AS cost_micro \
              FROM request_log r JOIN api_keys k ON r.api_key_id = k.id \
              WHERE k.owner_sub = $1 \
              GROUP BY r.api_key_id ORDER BY r.api_key_id",
@@ -967,15 +1181,7 @@ impl Store for PgStore {
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         rows.iter()
-            .map(|r| {
-                Ok(KeyUsage {
-                    api_key_id: r.try_get("api_key_id")?,
-                    requests: r.try_get("requests")?,
-                    prompt_tokens: r.try_get("prompt_tokens")?,
-                    completion_tokens: r.try_get("completion_tokens")?,
-                    cost_usd: r.try_get("cost_usd")?,
-                })
-            })
+            .map(Self::key_usage_from_row)
             .collect::<Result<Vec<_>, sqlx::Error>>()
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
@@ -986,7 +1192,8 @@ impl Store for PgStore {
                     COUNT(*) AS requests, \
                     CAST(COALESCE(SUM(prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
                     CAST(COALESCE(SUM(completion_tokens), 0) AS BIGINT) AS completion_tokens, \
-                    COALESCE(SUM(cost_usd), 0) AS cost_usd \
+                    COALESCE(SUM(cost_usd), 0) AS cost_usd, \
+                    CAST(COALESCE(SUM(cost_micro), 0) AS BIGINT) AS cost_micro \
              FROM request_log \
              GROUP BY api_key_id ORDER BY api_key_id",
         )
@@ -994,15 +1201,7 @@ impl Store for PgStore {
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         rows.iter()
-            .map(|r| {
-                Ok(KeyUsage {
-                    api_key_id: r.try_get("api_key_id")?,
-                    requests: r.try_get("requests")?,
-                    prompt_tokens: r.try_get("prompt_tokens")?,
-                    completion_tokens: r.try_get("completion_tokens")?,
-                    cost_usd: r.try_get("cost_usd")?,
-                })
-            })
+            .map(Self::key_usage_from_row)
             .collect::<Result<Vec<_>, sqlx::Error>>()
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
@@ -1051,6 +1250,159 @@ impl Store for PgStore {
                 .try_get("cost_usd")
                 .map_err(|e| StoreError::Backend(e.to_string()))?,
         })
+    }
+
+    async fn usage_by_key_since(&self, since: i64) -> Result<Vec<KeyUsage>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT api_key_id AS api_key_id, \
+                    COUNT(*) AS requests, \
+                    CAST(COALESCE(SUM(prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
+                    CAST(COALESCE(SUM(completion_tokens), 0) AS BIGINT) AS completion_tokens, \
+                    COALESCE(SUM(cost_usd), 0) AS cost_usd, \
+                    CAST(COALESCE(SUM(cost_micro), 0) AS BIGINT) AS cost_micro \
+             FROM request_log WHERE created_at >= $1 \
+             GROUP BY api_key_id ORDER BY cost_micro DESC, api_key_id",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(Self::key_usage_from_row)
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn usage_by_model_since(&self, since: i64) -> Result<Vec<ModelUsage>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT model AS model, \
+                    COUNT(*) AS requests, \
+                    CAST(COALESCE(SUM(prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
+                    CAST(COALESCE(SUM(completion_tokens), 0) AS BIGINT) AS completion_tokens, \
+                    COALESCE(SUM(cost_usd), 0) AS cost_usd, \
+                    CAST(COALESCE(SUM(cost_micro), 0) AS BIGINT) AS cost_micro \
+             FROM request_log WHERE created_at >= $1 \
+             GROUP BY model ORDER BY cost_micro DESC, model",
+        )
+        .bind(since)
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(ModelUsage {
+                    model: r.try_get("model")?,
+                    requests: r.try_get("requests")?,
+                    prompt_tokens: r.try_get("prompt_tokens")?,
+                    completion_tokens: r.try_get("completion_tokens")?,
+                    cost_usd: r.try_get("cost_usd")?,
+                    cost_micro: r.try_get("cost_micro")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn daily_cost_since(&self, since: i64) -> Result<Vec<DailyCost>, StoreError> {
+        use crate::config::DAY_SECS;
+        // Bucket by whole UTC day via integer division — portable standard SQL, no date functions.
+        // DAY_SECS is a trusted compile-time constant (never user input), inlined as a literal so
+        // the bucket expression stays identical in SELECT and GROUP BY on any pgwire target.
+        let sql = format!(
+            "SELECT (created_at / {DAY_SECS}) AS day_index, \
+                    CAST(COALESCE(SUM(cost_micro), 0) AS BIGINT) AS cost_micro \
+             FROM request_log WHERE created_at >= $1 \
+             GROUP BY (created_at / {DAY_SECS}) ORDER BY day_index"
+        );
+        let rows = sqlx::query(&sql)
+            .bind(since)
+            .fetch_all(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(DailyCost {
+                    day_index: r.try_get("day_index")?,
+                    cost_micro: r.try_get("cost_micro")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn usage_for_key_since(&self, api_key_id: &str, since: i64) -> Result<KeyUsage, StoreError> {
+        let row = sqlx::query(
+            "SELECT $1 AS api_key_id, \
+                    COUNT(*) AS requests, \
+                    CAST(COALESCE(SUM(prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
+                    CAST(COALESCE(SUM(completion_tokens), 0) AS BIGINT) AS completion_tokens, \
+                    COALESCE(SUM(cost_usd), 0) AS cost_usd, \
+                    CAST(COALESCE(SUM(cost_micro), 0) AS BIGINT) AS cost_micro \
+             FROM request_log WHERE api_key_id = $1 AND created_at >= $2",
+        )
+        .bind(api_key_id)
+        .bind(since)
+        .fetch_one(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Self::key_usage_from_row(&row).map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn list_model_prices(&self) -> Result<Vec<ModelPrice>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT model, prompt_per_1k, completion_per_1k, enabled FROM model_prices \
+             ORDER BY model ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(Self::model_price_from_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn find_model_price(&self, model: &str) -> Result<Option<ModelPrice>, StoreError> {
+        let row = sqlx::query(
+            "SELECT model, prompt_per_1k, completion_per_1k, enabled FROM model_prices \
+             WHERE model = $1",
+        )
+        .bind(model)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        match row {
+            Some(r) => Ok(Some(
+                Self::model_price_from_row(&r).map_err(|e| StoreError::Backend(e.to_string()))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    async fn upsert_model_price(&self, price: &ModelPrice) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO model_prices (model, prompt_per_1k, completion_per_1k, enabled) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (model) DO UPDATE SET prompt_per_1k = EXCLUDED.prompt_per_1k, \
+             completion_per_1k = EXCLUDED.completion_per_1k, enabled = EXCLUDED.enabled",
+        )
+        .bind(&price.model)
+        .bind(price.prompt_per_1k)
+        .bind(price.completion_per_1k)
+        .bind(price.enabled)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn delete_model_price(&self, model: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM model_prices WHERE model = $1")
+            .bind(model)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(result.rows_affected() > 0)
     }
 
     async fn get_cache(&self, prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError> {
@@ -1332,6 +1684,7 @@ mod tests {
                     prompt_tokens: 1,
                     completion_tokens: 1,
                     cost_usd: 0.5,
+                    cost_micro: 500_000,
                     cached,
                     created_at: i as i64,
                 })
@@ -1381,6 +1734,7 @@ mod tests {
                     prompt_tokens: 3,
                     completion_tokens: 2,
                     cost_usd: 0.5,
+                    cost_micro: 500_000,
                     cached: false,
                     created_at: ts,
                 })
@@ -1430,6 +1784,7 @@ mod tests {
                     prompt_tokens: 2,
                     completion_tokens: 3,
                     cost_usd: 0.25,
+                    cost_micro: 250_000,
                     cached,
                     created_at: i as i64,
                 })
@@ -1594,5 +1949,110 @@ mod tests {
         store.put_cache(&b).await.unwrap();
         let got = store.get_cache("ph").await.unwrap().unwrap();
         assert_eq!(got.response_body, "A");
+    }
+
+    fn price(model: &str, p: i64, c: i64) -> ModelPrice {
+        ModelPrice {
+            model: model.to_string(),
+            prompt_per_1k: p,
+            completion_per_1k: c,
+            enabled: true,
+        }
+    }
+
+    #[tokio::test]
+    async fn model_price_crud_roundtrip() {
+        let store = InMemoryStore::new();
+        assert!(store.list_model_prices().await.unwrap().is_empty());
+        assert!(store.find_model_price("gpt-4o").await.unwrap().is_none());
+
+        store.upsert_model_price(&price("gpt-4o", 2500, 10_000)).await.unwrap();
+        store.upsert_model_price(&price("gpt-4o-mini", 150, 600)).await.unwrap();
+        // Upsert on the SAME model key updates in place (no duplicate row).
+        store.upsert_model_price(&price("gpt-4o", 3000, 12_000)).await.unwrap();
+
+        let listed = store.list_model_prices().await.unwrap();
+        assert_eq!(listed.len(), 2, "upsert must not duplicate a model");
+        // Sorted model-ascending.
+        assert_eq!(listed[0].model, "gpt-4o");
+        assert_eq!(listed[0].prompt_per_1k, 3000);
+        assert_eq!(listed[1].model, "gpt-4o-mini");
+
+        let found = store.find_model_price("gpt-4o").await.unwrap().unwrap();
+        assert_eq!(found.completion_per_1k, 12_000);
+
+        assert!(store.delete_model_price("gpt-4o").await.unwrap());
+        assert!(!store.delete_model_price("gpt-4o").await.unwrap(), "second delete is a no-op");
+        assert_eq!(store.list_model_prices().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn windowed_rollups_group_and_bucket() {
+        use crate::config::DAY_SECS;
+        let store = InMemoryStore::new();
+        store.create_api_key(&key("ak_1", "alice", "h1")).await.unwrap();
+        store.create_api_key(&key("ak_2", "bob", "h2")).await.unwrap();
+        // Rows on day 0 and day 2 (created_at bucketed by DAY_SECS), two models, two keys.
+        let rows = [
+            ("ak_1", "gpt-4o", 10, 20, 300i64, 0i64),          // day 0
+            ("ak_1", "gpt-4o", 5, 5, 100, DAY_SECS * 2 + 5),   // day 2
+            ("ak_2", "mini", 1, 1, 50, DAY_SECS * 2 + 9),      // day 2
+        ];
+        for (i, (kid, model, pt, ct, micro, ts)) in rows.into_iter().enumerate() {
+            store
+                .insert_request_log(&RequestLog {
+                    id: format!("rq_{i}"),
+                    api_key_id: kid.to_string(),
+                    model: model.to_string(),
+                    prompt_hash: "p".to_string(),
+                    prompt_tokens: pt,
+                    completion_tokens: ct,
+                    cost_usd: micro as f64 / 1_000_000.0,
+                    cost_micro: micro,
+                    cached: false,
+                    created_at: ts,
+                })
+                .await
+                .unwrap();
+        }
+
+        // Per-key rollup from since=0 spans everything; sorted highest cost first (ak_1 = 400).
+        let by_key = store.usage_by_key_since(0).await.unwrap();
+        assert_eq!(by_key.len(), 2);
+        assert_eq!(by_key[0].api_key_id, "ak_1");
+        assert_eq!(by_key[0].requests, 2);
+        assert_eq!(by_key[0].prompt_tokens, 15);
+        assert_eq!(by_key[0].cost_micro, 400);
+
+        // A window that starts on day 2 drops the day-0 row: ak_1 now only its 100-micro row.
+        let recent = store.usage_by_key_since(DAY_SECS * 2).await.unwrap();
+        let ak1 = recent.iter().find(|u| u.api_key_id == "ak_1").unwrap();
+        assert_eq!(ak1.requests, 1);
+        assert_eq!(ak1.cost_micro, 100);
+
+        // Per-model rollup: gpt-4o (400) then mini (50).
+        let by_model = store.usage_by_model_since(0).await.unwrap();
+        assert_eq!(by_model[0].model, "gpt-4o");
+        assert_eq!(by_model[0].cost_micro, 400);
+        assert_eq!(by_model[1].model, "mini");
+        assert_eq!(by_model[1].cost_micro, 50);
+
+        // Daily buckets: day 0 = 300, day 2 = 150 (100 + 50).
+        let daily = store.daily_cost_since(0).await.unwrap();
+        assert_eq!(daily.len(), 2);
+        assert_eq!(daily[0].day_index, 0);
+        assert_eq!(daily[0].cost_micro, 300);
+        assert_eq!(daily[1].day_index, 2);
+        assert_eq!(daily[1].cost_micro, 150);
+
+        // Single-key windowed rollup (the /v1/usage totals).
+        let one = store.usage_for_key_since("ak_1", 0).await.unwrap();
+        assert_eq!(one.requests, 2);
+        assert_eq!(one.completion_tokens, 25);
+        assert_eq!(one.cost_micro, 400);
+        // A key with no rows in the window rolls up to zero.
+        let none = store.usage_for_key_since("ak_2", DAY_SECS * 3).await.unwrap();
+        assert_eq!(none.requests, 0);
+        assert_eq!(none.cost_micro, 0);
     }
 }

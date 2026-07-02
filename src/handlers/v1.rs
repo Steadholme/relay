@@ -17,7 +17,7 @@
 use std::collections::HashSet;
 
 use axum::body::{Body, Bytes};
-use axum::extract::State;
+use axum::extract::{Query, State};
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::Json;
@@ -320,6 +320,64 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
     Json(json!({ "object": "list", "data": data })).into_response()
 }
 
+/// `GET /v1/usage` — the CALLER key's own token + cost totals over a window (OpenAI-ish).
+///
+/// Requires the same bearer-key auth as the rest of `/v1`; the totals are scoped to the presenting
+/// key only (a key can never see another key's usage). The window is `?window=24h|7d|30d`
+/// (default `30d`); totals come from ONE GROUP BY aggregate over the request log.
+pub async fn usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<UsageQuery>,
+) -> Response {
+    let key = match authenticate(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    let (label, secs) = window_secs(&q.window);
+    let since = now_secs() - secs;
+    let rollup = match state.store.usage_for_key_since(&key.id, since).await {
+        Ok(u) => u,
+        Err(e) => {
+            tracing::warn!(error = %e, "usage rollup failed");
+            return error_response(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "internal_error",
+                "Usage rollup failed.",
+            );
+        }
+    };
+    Json(json!({
+        "object": "usage",
+        "window": label,
+        "start": since,
+        "requests": rollup.requests,
+        "prompt_tokens": rollup.prompt_tokens,
+        "completion_tokens": rollup.completion_tokens,
+        "total_tokens": rollup.prompt_tokens + rollup.completion_tokens,
+        "cost_micro_usd": rollup.cost_micro,
+        "cost_usd": rollup.cost_micro as f64 / 1_000_000.0,
+    }))
+    .into_response()
+}
+
+/// The `?window=` query for [`usage`]. Blank / unknown values fall back to the default window.
+#[derive(serde::Deserialize)]
+pub struct UsageQuery {
+    #[serde(default)]
+    pub window: String,
+}
+
+/// Map a window token (`24h` | `7d` | `30d`) to its `(canonical label, seconds)`. An unknown or
+/// blank token defaults to `30d`. Shared by the `/v1/usage` endpoint and the admin Usage panel.
+pub fn window_secs(window: &str) -> (&'static str, i64) {
+    match window.trim() {
+        "24h" | "1d" => ("24h", crate::config::DAY_SECS),
+        "7d" => ("7d", crate::config::DAY_SECS * 7),
+        _ => ("30d", crate::config::DAY_SECS * 30),
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Channel routing (new-api scheme: priority tiers + weighted random + retry)
 // ---------------------------------------------------------------------------
@@ -541,6 +599,42 @@ async fn enforce_budget(state: &AppState, key: &ApiKey) -> Option<Response> {
     None
 }
 
+/// Compute the `(cost_usd, cost_micro)` of one request.
+///
+/// When the model has an ENABLED [`model_prices`](crate::store::Store::find_model_price) row, the
+/// cost is integer micro-USD per-1k math (`ModelPrice::cost_micro`) and `cost_usd` is derived from
+/// it. Otherwise it falls back to the EXISTING flat/env [`PriceMap`](crate::config::PriceMap) cost —
+/// so a deployment with NO price rows is byte-identical to before (`cost_usd` unchanged, `cost_micro`
+/// the same value rounded to micro-USD). A store lookup error fails OPEN to the flat path (never
+/// blocks the served request), mirroring the cache/budget posture.
+async fn compute_cost(
+    state: &AppState,
+    model: &str,
+    prompt_tokens: i64,
+    completion_tokens: i64,
+) -> (f64, i64) {
+    match state.store.find_model_price(model).await {
+        Ok(Some(price)) if price.enabled => {
+            let micro = price.cost_micro(prompt_tokens, completion_tokens);
+            (micro as f64 / 1_000_000.0, micro)
+        }
+        Ok(_) => flat_cost(state, model, prompt_tokens, completion_tokens),
+        Err(e) => {
+            tracing::warn!(error = %e, "model price lookup failed — using flat/env cost");
+            flat_cost(state, model, prompt_tokens, completion_tokens)
+        }
+    }
+}
+
+/// The existing flat/env cost (USD) plus its micro-USD rounding — the backward-compatible fallback.
+fn flat_cost(state: &AppState, model: &str, prompt_tokens: i64, completion_tokens: i64) -> (f64, i64) {
+    let usd = state
+        .config
+        .price_map
+        .cost(model, prompt_tokens, completion_tokens);
+    (usd, (usd * 1_000_000.0).round() as i64)
+}
+
 /// Record the request-log row and emit the non-blocking audit event. Never carries prompt text.
 async fn log_and_audit(
     state: &AppState,
@@ -551,10 +645,7 @@ async fn log_and_audit(
     completion_tokens: i64,
     cached: bool,
 ) {
-    let cost_usd = state
-        .config
-        .price_map
-        .cost(model, prompt_tokens, completion_tokens);
+    let (cost_usd, cost_micro) = compute_cost(state, model, prompt_tokens, completion_tokens).await;
     let entry = RequestLog {
         id: format!("rq_{}", random_alnum(20)),
         api_key_id: key.id.clone(),
@@ -563,6 +654,7 @@ async fn log_and_audit(
         prompt_tokens,
         completion_tokens,
         cost_usd,
+        cost_micro,
         cached,
         created_at: now_secs(),
     };
@@ -814,10 +906,8 @@ async fn record_stream_usage(
     prompt_hash: &str,
     usage: gateway::StreamUsage,
 ) {
-    let cost_usd = state
-        .config
-        .price_map
-        .cost(model, usage.prompt_tokens, usage.completion_tokens);
+    let (cost_usd, cost_micro) =
+        compute_cost(state, model, usage.prompt_tokens, usage.completion_tokens).await;
     let entry = RequestLog {
         id: format!("rq_{}", random_alnum(20)),
         api_key_id: key.id.clone(),
@@ -826,6 +916,7 @@ async fn record_stream_usage(
         prompt_tokens: usage.prompt_tokens,
         completion_tokens: usage.completion_tokens,
         cost_usd,
+        cost_micro,
         cached: false,
         created_at: now_secs(),
     };

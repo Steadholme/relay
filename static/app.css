@@ -240,6 +240,15 @@ table.data td .strong { color:var(--ink); font-weight:600; }
 .tab.is-active { color:var(--accent-ink); border-bottom-color:var(--accent); }
 .tab svg { width:16px; height:16px; }
 
+/* ---- Daily-cost bar chart (pure CSS; admin Usage panel) ----------------- */
+.chart-wrap { margin:2px 0 20px; }
+.chart-title { font-size:11px; font-weight:650; color:var(--ink-3); letter-spacing:.05em; text-transform:uppercase; margin:0 0 12px; }
+.chart__bars { display:flex; align-items:flex-end; gap:6px; }
+.chart__col { flex:1 1 0; display:flex; flex-direction:column; align-items:center; gap:7px; min-width:0; }
+.chart__bar { width:100%; height:120px; display:flex; align-items:flex-end; background:var(--bg-2); border-radius:var(--r-xs); overflow:hidden; }
+.chart__fill { display:block; width:100%; min-height:2px; border-radius:var(--r-xs) var(--r-xs) 0 0; background:linear-gradient(180deg, var(--accent-2), var(--accent)); transition:height var(--dur) var(--ease); }
+.chart__x { font-size:10px; color:var(--ink-3); font-variant-numeric:tabular-nums; white-space:nowrap; }
+
 /* ---- Toast (minimal, no auto-motion beyond fade) ------------------------ */
 .toast { display:inline-flex; align-items:center; gap:10px; padding:11px 14px; background:var(--ink); color:#fff; border-radius:var(--r-sm); box-shadow:var(--sh-pop); font-size:13px; font-weight:500; }
 .toast svg { width:17px; height:17px; }

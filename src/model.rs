@@ -59,8 +59,13 @@ pub struct RequestLog {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     /// Estimated USD cost of this request (from the optional per-model price table). `0` when no
-    /// price is configured for the model — the default.
+    /// price is configured for the model — the default. Kept in lockstep with [`cost_micro`](Self::cost_micro):
+    /// `cost_usd == cost_micro / 1_000_000` for a priced model.
     pub cost_usd: f64,
+    /// Integer micro-USD cost of this request (the canonical, float-free accounting figure). For a
+    /// model with a [`ModelPrice`] row it is computed by integer per-1k math; otherwise it is the
+    /// existing flat/env cost rounded to micro-USD. `0` when no price applies.
+    pub cost_micro: i64,
     pub cached: bool,
     pub created_at: i64,
 }
@@ -106,6 +111,70 @@ pub struct KeyUsage {
     pub prompt_tokens: i64,
     pub completion_tokens: i64,
     pub cost_usd: f64,
+    /// Integer micro-USD cost summed over the rows — the float-free accounting figure.
+    pub cost_micro: i64,
+}
+
+/// Per-MODEL usage rollup over a time window — the admin "Usage" panel's per-model breakdown.
+/// Aggregated across every owner (estate-wide); carries NO prompt text.
+#[derive(Clone, Debug, Default)]
+pub struct ModelUsage {
+    pub model: String,
+    pub requests: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cost_usd: f64,
+    pub cost_micro: i64,
+}
+
+/// One day's total micro-USD cost — a single bar in the admin daily-cost chart. `day_index` is the
+/// integer number of whole UTC days since the epoch (`created_at / 86400`); multiply by
+/// [`crate::config::DAY_SECS`] for the day's midnight epoch-seconds.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DailyCost {
+    pub day_index: i64,
+    pub cost_micro: i64,
+}
+
+/// A per-model price row (the `model_prices` table). Rates are integer MICRO-USD per 1000 tokens —
+/// no floats in storage — so `$2.50 / 1M prompt tokens` is `2500` micro-USD per 1k. A `disabled`
+/// row is ignored by the cost pipeline (the request falls back to the flat/env cost), so an
+/// operator can pause a price without deleting it.
+#[derive(Clone, Debug)]
+pub struct ModelPrice {
+    pub model: String,
+    /// Micro-USD charged per 1000 PROMPT (input) tokens.
+    pub prompt_per_1k: i64,
+    /// Micro-USD charged per 1000 COMPLETION (output) tokens.
+    pub completion_per_1k: i64,
+    pub enabled: bool,
+}
+
+impl ModelPrice {
+    /// Integer micro-USD cost of one request under this price. Computed multiply-FIRST
+    /// (`tokens * per_1k / 1000`) so a sub-1000-token request is not truncated to zero; the final
+    /// integer division floors (rounds down) the fractional micro-USD, the only rounding step.
+    /// Negative token counts are clamped to `0` (a malformed usage block never yields a credit).
+    pub fn cost_micro(&self, prompt_tokens: i64, completion_tokens: i64) -> i64 {
+        let pt = prompt_tokens.max(0);
+        let ct = completion_tokens.max(0);
+        pt * self.prompt_per_1k / 1000 + ct * self.completion_per_1k / 1000
+    }
+}
+
+/// The sensible default price rows seeded into an EMPTY `model_prices` table on first migrate
+/// (Postgres only — the in-memory dev/test store keeps an empty table, so the flat/env cost path
+/// stays byte-identical). Rates are micro-USD per 1000 tokens. The offline stub is seeded at `0`
+/// so its cost stays exactly `$0` under the new pipeline.
+pub fn default_model_prices() -> Vec<ModelPrice> {
+    vec![
+        // gpt-4o: $2.50 / 1M prompt, $10.00 / 1M completion.
+        ModelPrice { model: "gpt-4o".to_string(), prompt_per_1k: 2500, completion_per_1k: 10_000, enabled: true },
+        // gpt-4o-mini: $0.15 / 1M prompt, $0.60 / 1M completion.
+        ModelPrice { model: "gpt-4o-mini".to_string(), prompt_per_1k: 150, completion_per_1k: 600, enabled: true },
+        // The deterministic offline stub is free.
+        ModelPrice { model: crate::config::STUB_MODEL.to_string(), prompt_per_1k: 0, completion_per_1k: 0, enabled: true },
+    ]
 }
 
 /// Consecutive upstream failures after which an `auto_ban` channel is auto-disabled (the new-api
@@ -214,6 +283,41 @@ impl Channel {
     /// opposed to an operator's manual disable). Drives the admin status pill.
     pub fn is_auto_banned(&self) -> bool {
         !self.enabled && self.auto_ban && self.consecutive_failures >= AUTO_BAN_THRESHOLD
+    }
+}
+
+#[cfg(test)]
+mod price_tests {
+    use super::*;
+
+    #[test]
+    fn cost_micro_multiplies_first_and_floors() {
+        // $2.50/1M prompt = 2500 micro/1k, $10/1M completion = 10000 micro/1k.
+        let p = ModelPrice {
+            model: "gpt-4o".to_string(),
+            prompt_per_1k: 2500,
+            completion_per_1k: 10_000,
+            enabled: true,
+        };
+        // 1000 prompt + 1000 completion => 2500 + 10000 = 12500 micro-USD ($0.0125).
+        assert_eq!(p.cost_micro(1000, 1000), 12_500);
+        // Sub-1000 tokens must NOT truncate to zero (multiply-first): 500 prompt => 500*2500/1000 = 1250.
+        assert_eq!(p.cost_micro(500, 0), 1250);
+        // The fractional micro-USD floors: 1 prompt token => 1*2500/1000 = 2 (2.5 floored).
+        assert_eq!(p.cost_micro(1, 0), 2);
+        // Negative counts clamp to zero (a malformed usage block never credits).
+        assert_eq!(p.cost_micro(-9, -9), 0);
+        // A zero-rate model is always free.
+        let free = ModelPrice { model: "stub".to_string(), prompt_per_1k: 0, completion_per_1k: 0, enabled: true };
+        assert_eq!(free.cost_micro(9_999, 9_999), 0);
+    }
+
+    #[test]
+    fn defaults_are_seeded_with_stub_free() {
+        let seeds = default_model_prices();
+        assert!(seeds.iter().any(|p| p.model == "gpt-4o" && p.completion_per_1k == 10_000));
+        let stub = seeds.iter().find(|p| p.model == crate::config::STUB_MODEL).unwrap();
+        assert_eq!(stub.cost_micro(1_000, 1_000), 0, "the offline stub is seeded free");
     }
 }
 

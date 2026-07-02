@@ -24,6 +24,9 @@ pub const EMBEDDING_STUB_MODEL: &str = "relay-embed-stub";
 /// Hard cap on how many request-log rows the console renders.
 pub const LOG_LIMIT: usize = 50;
 
+/// Seconds in one UTC day — the daily-cost chart bucket width and the window-math unit.
+pub const DAY_SECS: i64 = 86_400;
+
 /// Default per-key rate-limit bucket capacity (burst) and refill rate (tokens/second).
 pub const DEFAULT_RATE_CAPACITY: f64 = 60.0;
 pub const DEFAULT_RATE_REFILL_PER_SEC: f64 = 1.0;
