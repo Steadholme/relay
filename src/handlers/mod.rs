@@ -17,9 +17,27 @@ pub mod v1;
 
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
+use axum::Json;
 
 /// Embedded design system, inlined into each rendered page's `<style>`.
 pub const APP_CSS: &str = include_str!("../../static/app.css");
+
+/// Embedded progressive-enhancement script, inlined into each rendered page's `<script>`. It is
+/// PURELY additive: every surface works with it stripped (the original form routes still POST). It
+/// upgrades high-frequency actions (toggle / revoke / delete / test / redeem) to `fetch()` + an
+/// optimistic DOM update against the JSON sibling routes, and renders `.toast` feedback.
+pub const APP_JS: &str = include_str!("../../static/app.js");
+
+/// A small JSON success envelope for the additive `*.json` endpoints (fetch/optimistic path).
+pub fn json_ok(value: serde_json::Value) -> Response {
+    (StatusCode::OK, Json(value)).into_response()
+}
+
+/// A small JSON error envelope (`{ ok:false, error }`) for the additive `*.json` endpoints. The
+/// browser rolls its optimistic update back and toasts `error` (rendered via `textContent`).
+pub fn json_error(status: StatusCode, message: &str) -> Response {
+    (status, Json(serde_json::json!({ "ok": false, "error": message }))).into_response()
+}
 
 /// The Relay app-tile mark — a Lucide-style "zap" (the gateway energizes / routes calls).
 pub const APP_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>"##;
@@ -70,6 +88,7 @@ pub fn page(title: &str, email: Option<&str>, body: &str) -> String {
         .replace("{{NAV}}", &nav(title))
         .replace("{{USERBOX}}", &userbox(email))
         .replace("{{BODY}}", body)
+        .replace("{{SCRIPT}}", APP_JS)
 }
 
 /// Wrap a rendered page in an HTML response that also (re)sets the CSRF cookie.

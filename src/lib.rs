@@ -68,9 +68,13 @@ pub fn app(state: AppState) -> Router {
         .route("/", get(handlers::console::index))
         .route("/keys", post(handlers::console::create_key))
         .route("/keys/{id}/revoke", post(handlers::console::revoke_key))
+        // Additive JSON sibling for the optimistic (no-reload) revoke; the form route above stays.
+        .route("/keys/{id}/revoke.json", post(handlers::console::revoke_key_json))
         .route("/keys/{id}/budget", post(handlers::console::set_budget))
         // --- user credits: redeem a gift/recharge code into the caller's balance ---
         .route("/redeem", post(handlers::assets::redeem_submit))
+        // Additive JSON sibling for the in-place wallet update; the form route above stays.
+        .route("/redeem.json", post(handlers::assets::redeem_json))
         // --- admin panel (gated by require_admin on every handler) ---
         .route("/admin", get(handlers::admin::index))
         // --- admin: request-log query view (filters + keyset pagination) ---
@@ -100,6 +104,11 @@ pub fn app(state: AppState) -> Router {
         .route("/admin/channels/{id}/delete", post(handlers::admin::delete_channel))
         .route("/admin/channels/{id}/toggle", post(handlers::admin::toggle_channel))
         .route("/admin/channels/{id}/test", post(handlers::admin::test_channel))
+        // Additive JSON siblings for the optimistic channels table (no full-page reload). Each
+        // mirrors the form route's admin scope + CSRF + audit; the form routes above are unchanged.
+        .route("/admin/channels/{id}/delete.json", post(handlers::admin::delete_channel_json))
+        .route("/admin/channels/{id}/toggle.json", post(handlers::admin::toggle_channel_json))
+        .route("/admin/channels/{id}/test.json", post(handlers::admin::test_channel_json))
         // --- public OpenAI-compatible gateway (own bearer-key auth) ---
         .route("/v1/chat/completions", post(handlers::v1::chat_completions))
         .route("/v1/messages", post(handlers::v1::messages))

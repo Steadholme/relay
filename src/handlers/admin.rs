@@ -31,7 +31,7 @@ use crate::error::AppError;
 use crate::gateway::{self, ChatMessage, ChatRequest};
 use crate::handlers::assets;
 use crate::handlers::v1::window_secs;
-use crate::handlers::{esc, fmt_ts, html_with_csrf, page, redirect, short};
+use crate::handlers::{esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect, short};
 use crate::model::{ApiKey, Channel, DailyCost, KeyUsage, ModelPrice, ModelUsage, RequestStats};
 use crate::{now_secs, random_alnum, AppState};
 
@@ -600,6 +600,151 @@ pub struct CsrfOnlyForm {
 }
 
 // ===========================================================================
+// JSON siblings (progressive enhancement) — same authz + CSRF + audit as the
+// form routes above, but return a small JSON envelope so the browser can update
+// the channels table in place (optimistic, no full-page reload). The original
+// form routes are UNCHANGED, so a no-JS operator still works.
+// ===========================================================================
+
+/// `POST /admin/channels/{id}/toggle.json` — JSON sibling of [`toggle_channel`].
+pub async fn toggle_channel_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    if auth::require_admin(&headers).is_err() {
+        return json_error(StatusCode::FORBIDDEN, "The admin panel requires an admin group.");
+    }
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return json_error(StatusCode::BAD_REQUEST, "Your session token expired. Reload the page.");
+    }
+    let who = auth::identity(&headers);
+    let channel = match state.store.find_channel(&id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "No such channel."),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let enable = !channel.enabled;
+    match state.store.set_channel_enabled(&id, enable).await {
+        Ok(changed) => {
+            if changed {
+                let detail = if enable {
+                    "admin enabled upstream channel"
+                } else {
+                    "admin disabled upstream channel"
+                };
+                state
+                    .audit
+                    .emit(AuditEvent::notice("relay.channel_toggle", &who.email, &id, detail));
+            }
+            // Re-read for the authoritative failure counter (re-enable clears an auto-ban).
+            let failures = state
+                .store
+                .find_channel(&id)
+                .await
+                .ok()
+                .flatten()
+                .map(|c| c.consecutive_failures)
+                .unwrap_or(0);
+            json_ok(serde_json::json!({ "ok": true, "enabled": enable, "failures": failures }))
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// `POST /admin/channels/{id}/delete.json` — JSON sibling of [`delete_channel`].
+pub async fn delete_channel_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    if auth::require_admin(&headers).is_err() {
+        return json_error(StatusCode::FORBIDDEN, "The admin panel requires an admin group.");
+    }
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return json_error(StatusCode::BAD_REQUEST, "Your session token expired. Reload the page.");
+    }
+    let who = auth::identity(&headers);
+    match state.store.delete_channel(&id).await {
+        Ok(changed) => {
+            if changed {
+                state.audit.emit(AuditEvent::notice(
+                    "relay.channel_delete",
+                    &who.email,
+                    &id,
+                    "admin deleted upstream channel",
+                ));
+            }
+            json_ok(serde_json::json!({ "ok": true, "deleted": changed }))
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
+}
+
+/// `POST /admin/channels/{id}/test.json` — JSON sibling of [`test_channel`]: fires the same 1-token
+/// probe and records latency, but returns the outcome so the button can show a spinner then a
+/// pass/fail result WITHOUT a full-page reload.
+pub async fn test_channel_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Response {
+    if auth::require_admin(&headers).is_err() {
+        return json_error(StatusCode::FORBIDDEN, "The admin panel requires an admin group.");
+    }
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return json_error(StatusCode::BAD_REQUEST, "Your session token expired. Reload the page.");
+    }
+    let who = auth::identity(&headers);
+    let channel = match state.store.find_channel(&id).await {
+        Ok(Some(c)) => c,
+        Ok(None) => return json_error(StatusCode::NOT_FOUND, "No such channel."),
+        Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    };
+    let Some(model) = channel.model_list().into_iter().next() else {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "This channel serves no models — add one before testing.",
+        );
+    };
+    let probe = ChatRequest {
+        model,
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+        }],
+        temperature: None,
+        max_tokens: Some(1),
+        stream: None,
+        stream_options: None,
+        reasoning_effort: None,
+    };
+    let started = std::time::Instant::now();
+    let result = gateway::forward_channel(&state.http, &channel, &probe).await;
+    let ms = (started.elapsed().as_millis() as i64).max(1);
+    let (error, detail, passed) = match &result {
+        Ok(_) => (String::new(), format!("channel test ok in {ms}ms"), true),
+        Err(e) => (e.to_string(), format!("channel test failed in {ms}ms"), false),
+    };
+    if let Err(e) = state.store.record_channel_test(&id, ms, &error).await {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
+    }
+    state
+        .audit
+        .emit(AuditEvent::info("relay.channel_test", &who.email, &id, &detail));
+    json_ok(serde_json::json!({
+        "ok": true,
+        "passed": passed,
+        "ms": ms,
+        "error": error,
+        "checked_at": fmt_ts(now_secs()),
+    }))
+}
+
+// ===========================================================================
 // Rendering
 // ===========================================================================
 
@@ -696,8 +841,10 @@ async fn build_dashboard(state: &AppState, who: &Identity, csrf: &str, window: &
 fn render_channels(channels: &[Channel], csrf: &str) -> String {
     if channels.is_empty() {
         return r##"<div class="empty">
+  <div class="empty__ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h4l3 8 4-16 3 8h2"/></svg></div>
   <h3>No channels yet</h3>
   <p>Requests are served by the env-configured upstream (or the offline stub). Create a channel to route per model with priority tiers, weighted random balancing, retry, and auto-ban.</p>
+  <a class="btn btn-primary" href="#ch_name">Create your first channel</a>
 </div>"##
             .to_string();
     }
@@ -742,24 +889,24 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
             };
             let toggle_label = if c.enabled { "Disable" } else { "Enable" };
             format!(
-                r##"<tr>
+                r##"<tr data-channel-row="{id}">
   <td><span class="strong">{name}</span><br><span class="key-item__meta"><code>{id}</code></span></td>
   <td><code>{base_url}</code><br><span class="key-item__meta">key <code>{masked}</code></span></td>
   <td>{models}<br><span class="key-item__meta">{fmt} · group {group_label}</span></td>
   <td>{priority} / {weight}</td>
-  <td>{status}<br><span class="key-item__meta">{failures} fails</span></td>
-  <td>{last_test}</td>
+  <td data-channel-status>{status}<br><span class="key-item__meta"><span data-channel-failures>{failures}</span> fails</span></td>
+  <td data-channel-health>{last_test}</td>
   <td>
     <a class="btn btn-ghost btn-sm" href="/admin/channels/{id}">Edit</a>
-    <form class="inline-form" method="post" action="/admin/channels/{id}/test">
+    <form class="inline-form" method="post" action="/admin/channels/{id}/test" data-relay-test>
       <input type="hidden" name="csrf_token" value="{csrf}">
       <button class="btn btn-ghost btn-sm" type="submit">Test</button>
     </form>
-    <form class="inline-form" method="post" action="/admin/channels/{id}/toggle">
+    <form class="inline-form" method="post" action="/admin/channels/{id}/toggle" data-relay-toggle>
       <input type="hidden" name="csrf_token" value="{csrf}">
-      <button class="btn btn-ghost btn-sm" type="submit">{toggle_label}</button>
+      <button class="btn btn-ghost btn-sm" type="submit" data-toggle-btn>{toggle_label}</button>
     </form>
-    <form class="inline-form" method="post" action="/admin/channels/{id}/delete" onsubmit="return confirm('Delete this channel? Traffic will fail over to the remaining channels.');">
+    <form class="inline-form" method="post" action="/admin/channels/{id}/delete" data-relay-delete onsubmit="return confirm('Delete this channel? Traffic will fail over to the remaining channels.');">
       <input type="hidden" name="csrf_token" value="{csrf}">
       <button class="btn btn-danger btn-sm" type="submit">Delete</button>
     </form>

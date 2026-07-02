@@ -16,7 +16,7 @@ use crate::audit::AuditEvent;
 use crate::auth::{self, Identity};
 use crate::config::{DAY_SECS, STUB_MODEL};
 use crate::error::AppError;
-use crate::handlers::{esc, fmt_ts, html_with_csrf, page, redirect, short};
+use crate::handlers::{esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect, short};
 use crate::model::{ApiKey, KeyUsage, RequestLog, RequestStats};
 use crate::{now_secs, random_alnum, AppState};
 
@@ -142,6 +142,35 @@ pub async fn revoke_key(
         ));
     }
     Ok(redirect("/"))
+}
+
+/// `POST /keys/{id}/revoke.json` — JSON sibling of [`revoke_key`] (progressive enhancement). Same
+/// double-submit CSRF + owner scope + audit as the form route; returns a small JSON envelope so the
+/// key card can flip to "revoked" in place without a full-page reload. The form route is unchanged.
+pub async fn revoke_key_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<RevokeForm>,
+) -> Response {
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return json_error(StatusCode::BAD_REQUEST, "Your session token expired. Reload the page.");
+    }
+    let who = auth::identity(&headers);
+    match state.store.revoke_api_key(&id, &who.subject, now_secs()).await {
+        Ok(changed) => {
+            if changed {
+                state.audit.emit(AuditEvent::notice(
+                    "relay.key_revoke",
+                    &who.email,
+                    &id,
+                    "api key revoked",
+                ));
+            }
+            json_ok(serde_json::json!({ "ok": true, "revoked": changed }))
+        }
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
+    }
 }
 
 // ===========================================================================
@@ -326,7 +355,7 @@ async fn build_dashboard(
 fn render_wallet(credit: Option<&crate::model::UserCredit>, csrf: &str) -> String {
     let balance_line = match credit {
         Some(c) => format!(
-            r#"<p class="upstream-line"><span class="upstream-line__label">Balance</span> <code>${:.4}</code></p>"#,
+            r#"<p class="upstream-line"><span class="upstream-line__label">Balance</span> <code data-redeem-balance>${:.4}</code></p>"#,
             c.balance_micro as f64 / 1_000_000.0
         ),
         None => r#"<p class="muted">No credit balance yet. Redeem a code to start one.</p>"#.to_string(),
@@ -336,7 +365,7 @@ fn render_wallet(credit: Option<&crate::model::UserCredit>, csrf: &str) -> Strin
   <div class="card__head"><h2>Credits</h2></div>
   <div class="card__body">
     {balance_line}
-    <form method="post" action="/redeem">
+    <form method="post" action="/redeem" data-relay-redeem>
       <input type="hidden" name="csrf_token" value="{csrf}">
       <div class="field">
         <label for="code">Redeem a code</label>
@@ -458,7 +487,7 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
                 (
                     "<span class=\"state-badge state-badge--open\">active</span>".to_string(),
                     format!(
-                        r##"<form class="inline-form" method="post" action="/keys/{id}/revoke" onsubmit="return confirm('Revoke this key? Clients using it will immediately get 401.');">
+                        r##"<form class="inline-form" method="post" action="/keys/{id}/revoke" data-relay-revoke onsubmit="return confirm('Revoke this key? Clients using it will immediately get 401.');">
       <input type="hidden" name="csrf_token" value="{csrf}">
       <button class="btn btn-danger btn-sm" type="submit">Revoke</button>
     </form>"##,
@@ -475,13 +504,13 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
                 )
             };
             format!(
-                r##"<li class="key-item">
+                r##"<li class="key-item" data-key-row="{id}">
   <div class="key-item__head">
     <span class="key-item__name">{name}</span>
     {state_badge}
     {action}
   </div>
-  <span class="key-item__meta"><code>{id}</code> · created {created}</span>
+  <span class="key-item__meta"><code data-copy>{id}</code> · created {created}</span>
   {scope}
   {budget}
 </li>"##,

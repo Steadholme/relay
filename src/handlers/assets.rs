@@ -25,7 +25,7 @@ use crate::audit::AuditEvent;
 use crate::auth;
 use crate::error::AppError;
 use crate::handlers::v1::window_secs;
-use crate::handlers::{esc, fmt_ts, html_with_csrf, page, redirect};
+use crate::handlers::{esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect};
 use crate::model::{
     GroupRatio, LogEntry, LogFilter, ModelAlias, OwnerUsage, Redemption, UserCredit,
 };
@@ -87,6 +87,55 @@ pub async fn redeem_submit(
         None => Err(AppError::BadRequest(
             "That code is invalid, already used, or disabled.".to_string(),
         )),
+    }
+}
+
+/// `POST /redeem.json` — JSON sibling of [`redeem_submit`] (progressive enhancement). Same
+/// double-submit CSRF + single-use redemption + audit as the form route; returns the credited
+/// amount and the new balance so the wallet updates in place (with a restrained success cue) rather
+/// than reloading. The form route is unchanged (no-JS users still redeem via the POST/redirect).
+pub async fn redeem_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<RedeemForm>,
+) -> Response {
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return json_error(StatusCode::BAD_REQUEST, "Your session token expired. Reload the page.");
+    }
+    let who = auth::identity(&headers);
+    let code = form.code.trim();
+    if code.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "Enter a redemption code.");
+    }
+    match state.store.redeem_code(code, &who.subject, now_secs()).await {
+        Ok(Some(amount)) => {
+            state.audit.emit(AuditEvent::notice(
+                "relay.redeem",
+                &who.email,
+                code,
+                &format!("redeemed code for {} micro-USD", amount),
+            ));
+            let balance = state
+                .store
+                .find_user_credit(&who.subject)
+                .await
+                .ok()
+                .flatten()
+                .map(|c| c.balance_micro)
+                .unwrap_or(amount);
+            json_ok(serde_json::json!({
+                "ok": true,
+                "amount_micro": amount,
+                "balance_micro": balance,
+                "balance_usd": usd(balance),
+            }))
+        }
+        // Missing / already used / disabled — indistinguishable by design.
+        Ok(None) => json_error(
+            StatusCode::BAD_REQUEST,
+            "That code is invalid, already used, or disabled.",
+        ),
+        Err(e) => json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     }
 }
 

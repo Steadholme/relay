@@ -410,3 +410,44 @@ tbody tr:hover { background:var(--surface-2); }
 @media (max-width:720px){ .layout { grid-template-columns:1fr; } .stat-grid { grid-template-columns:repeat(2,1fr); } }
 @media (max-width:640px){ .log__hash { display:none; } }
 @media (max-width:560px){ .site-foot { flex-direction:column; gap:4px; } }
+
+/* ============================================================================
+   HOLDFAST · Relay — progressive-enhancement layer (ADDITIVE; pairs with
+   static/app.js). Toast region, copy affordances, in-flight button spinner,
+   redeem success cue. Restrained motion only (120–160ms); the shared
+   prefers-reduced-motion rule above already neutralizes all of it.
+   ============================================================================ */
+
+/* ---- Toast region (bottom-center stack, aria-live) ---------------------- */
+.toast-region { position:fixed; left:50%; bottom:22px; transform:translateX(-50%); z-index:60; display:flex; flex-direction:column; gap:8px; align-items:center; pointer-events:none; max-width:92vw; }
+.toast-region .toast { opacity:0; transform:translateY(8px); transition:opacity 150ms var(--ease), transform 150ms var(--ease); pointer-events:auto; max-width:min(460px,92vw); }
+.toast-region .toast.is-in { opacity:1; transform:translateY(0); }
+.toast__ico { width:18px; height:18px; flex:0 0 auto; display:grid; place-items:center; border-radius:50%; font-size:12px; font-weight:800; line-height:1; background:rgba(255,255,255,.16); }
+.toast--ok .toast__ico { color:#6ee7a8; }
+.toast--err { background:var(--down-ink); }
+.toast--err .toast__ico { color:#fff; background:rgba(255,255,255,.22); }
+
+/* ---- Copy affordances (injected next to code / token reveals) ----------- */
+.copy-btn { display:inline-flex; align-items:center; height:20px; margin-left:6px; padding:0 8px; font-family:var(--font); font-size:11px; font-weight:600; color:var(--ink-2); background:var(--surface); border:1px solid var(--border-2); border-radius:var(--r-pill); cursor:pointer; vertical-align:middle; transition:background var(--dur) var(--ease), color var(--dur) var(--ease), border-color var(--dur) var(--ease); }
+.copy-btn:hover { background:var(--surface-2); color:var(--ink); }
+.copy-btn.is-copied { color:var(--ok-ink); border-color:color-mix(in srgb, var(--ok) 40%, #fff); background:var(--ok-soft); }
+.copy-reveal { margin-top:12px; }
+.copy-reveal.is-copied { color:var(--ok-ink); }
+
+/* ---- In-flight button state (spinner; disabled + aria-busy set by JS) ---- */
+.btn.is-busy { position:relative; color:transparent !important; pointer-events:none; }
+.btn.is-busy::after { content:""; position:absolute; top:50%; left:50%; width:14px; height:14px; margin:-7px 0 0 -7px; border-radius:50%; border:2px solid #fff; border-top-color:transparent; animation:relay-spin 640ms linear infinite; }
+.btn-ghost.is-busy::after, .btn-secondary.is-busy::after { border-color:var(--ink-2); border-top-color:transparent; }
+[aria-busy="true"] { cursor:progress; }
+@keyframes relay-spin { to { transform:rotate(360deg); } }
+
+/* ---- Redeem balance success cue (restrained highlight fade) -------------- */
+[data-redeem-balance] { transition:background var(--dur) var(--ease), color var(--dur) var(--ease); }
+[data-redeem-balance].is-pulse { background:var(--ok-soft); color:var(--ok-ink); }
+
+/* ---- Small-screen tightening ------------------------------------------- */
+@media (max-width:720px){
+  .toast-region { bottom:14px; }
+  table.data td .inline-form { flex-wrap:wrap; }
+}
+
