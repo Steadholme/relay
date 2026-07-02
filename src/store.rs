@@ -74,6 +74,15 @@ pub trait Store: Send + Sync {
         budget_usd: f64,
     ) -> Result<bool, StoreError>;
 
+    /// Set (or clear, with `""`) a key's token GROUP, scoped to its owner. Returns whether a row
+    /// changed (an active, owned key existed). Empty = unrestricted (any channel).
+    async fn set_api_key_group(
+        &self,
+        id: &str,
+        owner_sub: &str,
+        group: &str,
+    ) -> Result<bool, StoreError>;
+
     // --- request log ---------------------------------------------------------
     /// Append one served-request row (audit/cost). Carries NO prompt text.
     async fn insert_request_log(&self, entry: &RequestLog) -> Result<(), StoreError>;
@@ -323,6 +332,25 @@ impl Store for InMemoryStore {
             Some(k) => {
                 k.budget_tokens = budget_tokens.max(0);
                 k.budget_usd = budget_usd.max(0.0);
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn set_api_key_group(
+        &self,
+        id: &str,
+        owner_sub: &str,
+        group: &str,
+    ) -> Result<bool, StoreError> {
+        let mut keys = self.api_keys.lock().expect("api_keys lock poisoned");
+        match keys
+            .iter_mut()
+            .find(|k| k.id == id && k.owner_sub == owner_sub && k.revoked_at == 0)
+        {
+            Some(k) => {
+                k.group = group.to_string();
                 Ok(true)
             }
             None => Ok(false),
@@ -645,6 +673,8 @@ impl Store for InMemoryStore {
                 existing.priority = channel.priority;
                 existing.enabled = channel.enabled;
                 existing.auto_ban = channel.auto_ban;
+                existing.format = channel.format.clone();
+                existing.group = channel.group.clone();
                 Ok(true)
             }
             None => Ok(false),
@@ -698,6 +728,7 @@ impl Store for InMemoryStore {
         if let Some(c) = channels.iter_mut().find(|c| c.id == id) {
             c.last_test_ms = ms;
             c.last_error = error.to_string();
+            c.last_test_at = crate::now_secs();
         }
         Ok(())
     }
@@ -764,6 +795,11 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+        // Additive: the optional token GROUP scoping model access (idempotent; standard SQL). `''`
+        // (the default) means unrestricted, so pre-existing keys reach every channel unchanged.
+        sqlx::query("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS group_name TEXT NOT NULL DEFAULT ''")
+            .execute(&self.pool)
+            .await?;
 
         sqlx::query(
             "CREATE TABLE IF NOT EXISTS request_log (\
@@ -831,6 +867,18 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+        // Additive channel columns (idempotent ALTERs; portable standard SQL). Each keeps the
+        // pre-existing behavior for a row that omits it: `format=''` => OpenAI, `group_name=''` =>
+        // the default pool, `last_test_at=0` => never probed.
+        sqlx::query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS format TEXT NOT NULL DEFAULT 'openai'")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS group_name TEXT NOT NULL DEFAULT ''")
+            .execute(&self.pool)
+            .await?;
+        sqlx::query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS last_test_at BIGINT NOT NULL DEFAULT 0")
+            .execute(&self.pool)
+            .await?;
 
         // Per-model pricing (micro-USD per 1k tokens). An EMPTY table keeps every model on the
         // flat/env cost path, so existing deployments migrate with zero behavior change; a model
@@ -879,6 +927,7 @@ impl PgStore {
             revoked_at: row.try_get("revoked_at")?,
             budget_tokens: row.try_get("budget_tokens")?,
             budget_usd: row.try_get("budget_usd")?,
+            group: row.try_get("group_name")?,
         })
     }
 
@@ -897,6 +946,9 @@ impl PgStore {
             consecutive_failures: row.try_get("consecutive_failures")?,
             last_error: row.try_get("last_error")?,
             last_test_ms: row.try_get("last_test_ms")?,
+            last_test_at: row.try_get("last_test_at")?,
+            format: row.try_get("format")?,
+            group: row.try_get("group_name")?,
             created_at: row.try_get("created_at")?,
         })
     }
@@ -945,8 +997,8 @@ impl Store for PgStore {
     async fn create_api_key(&self, key: &ApiKey) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO api_keys \
-                 (id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+                 (id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
         )
         .bind(&key.id)
         .bind(&key.name)
@@ -956,6 +1008,7 @@ impl Store for PgStore {
         .bind(key.revoked_at)
         .bind(key.budget_tokens)
         .bind(key.budget_usd)
+        .bind(&key.group)
         .execute(&self.pool)
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -965,11 +1018,12 @@ impl Store for PgStore {
     async fn upsert_api_key(&self, key: &ApiKey) -> Result<(), StoreError> {
         sqlx::query(
             "INSERT INTO api_keys \
-                 (id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+                 (id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9) \
              ON CONFLICT (id) DO UPDATE SET name = EXCLUDED.name, key_hash = EXCLUDED.key_hash, \
              owner_sub = EXCLUDED.owner_sub, revoked_at = EXCLUDED.revoked_at, \
-             budget_tokens = EXCLUDED.budget_tokens, budget_usd = EXCLUDED.budget_usd",
+             budget_tokens = EXCLUDED.budget_tokens, budget_usd = EXCLUDED.budget_usd, \
+             group_name = EXCLUDED.group_name",
         )
         .bind(&key.id)
         .bind(&key.name)
@@ -979,6 +1033,7 @@ impl Store for PgStore {
         .bind(key.revoked_at)
         .bind(key.budget_tokens)
         .bind(key.budget_usd)
+        .bind(&key.group)
         .execute(&self.pool)
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -987,7 +1042,7 @@ impl Store for PgStore {
 
     async fn list_api_keys(&self, owner_sub: &str) -> Result<Vec<ApiKey>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd \
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name \
              FROM api_keys WHERE owner_sub = $1 ORDER BY created_at DESC, id DESC",
         )
         .bind(owner_sub)
@@ -1002,7 +1057,7 @@ impl Store for PgStore {
 
     async fn list_all_api_keys(&self) -> Result<Vec<ApiKey>, StoreError> {
         let rows = sqlx::query(
-            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd \
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name \
              FROM api_keys ORDER BY created_at DESC, id DESC",
         )
         .fetch_all(&self.pool)
@@ -1016,7 +1071,7 @@ impl Store for PgStore {
 
     async fn find_api_key_by_id(&self, id: &str) -> Result<Option<ApiKey>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd \
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name \
              FROM api_keys WHERE id = $1",
         )
         .bind(id)
@@ -1033,7 +1088,7 @@ impl Store for PgStore {
 
     async fn find_api_key_by_hash(&self, key_hash: &str) -> Result<Option<ApiKey>, StoreError> {
         let row = sqlx::query(
-            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd \
+            "SELECT id, name, key_hash, owner_sub, created_at, revoked_at, budget_tokens, budget_usd, group_name \
              FROM api_keys WHERE key_hash = $1",
         )
         .bind(key_hash)
@@ -1488,7 +1543,8 @@ impl Store for PgStore {
     async fn list_channels(&self) -> Result<Vec<Channel>, StoreError> {
         let rows = sqlx::query(
             "SELECT id, name, base_url, api_key, models, model_mapping, weight, priority, \
-                    enabled, auto_ban, consecutive_failures, last_error, last_test_ms, created_at \
+                    enabled, auto_ban, consecutive_failures, last_error, last_test_ms, \
+                    last_test_at, format, group_name, created_at \
              FROM channels ORDER BY priority DESC, created_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
@@ -1503,7 +1559,8 @@ impl Store for PgStore {
     async fn find_channel(&self, id: &str) -> Result<Option<Channel>, StoreError> {
         let row = sqlx::query(
             "SELECT id, name, base_url, api_key, models, model_mapping, weight, priority, \
-                    enabled, auto_ban, consecutive_failures, last_error, last_test_ms, created_at \
+                    enabled, auto_ban, consecutive_failures, last_error, last_test_ms, \
+                    last_test_at, format, group_name, created_at \
              FROM channels WHERE id = $1",
         )
         .bind(id)
@@ -1522,8 +1579,9 @@ impl Store for PgStore {
         sqlx::query(
             "INSERT INTO channels \
                  (id, name, base_url, api_key, models, model_mapping, weight, priority, \
-                  enabled, auto_ban, consecutive_failures, last_error, last_test_ms, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+                  enabled, auto_ban, consecutive_failures, last_error, last_test_ms, \
+                  last_test_at, format, group_name, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
         )
         .bind(&channel.id)
         .bind(&channel.name)
@@ -1538,6 +1596,9 @@ impl Store for PgStore {
         .bind(channel.consecutive_failures)
         .bind(&channel.last_error)
         .bind(channel.last_test_ms)
+        .bind(channel.last_test_at)
+        .bind(&channel.format)
+        .bind(&channel.group)
         .bind(channel.created_at)
         .execute(&self.pool)
         .await
@@ -1548,8 +1609,9 @@ impl Store for PgStore {
     async fn update_channel(&self, channel: &Channel) -> Result<bool, StoreError> {
         let result = sqlx::query(
             "UPDATE channels SET name = $1, base_url = $2, api_key = $3, models = $4, \
-                 model_mapping = $5, weight = $6, priority = $7, enabled = $8, auto_ban = $9 \
-             WHERE id = $10",
+                 model_mapping = $5, weight = $6, priority = $7, enabled = $8, auto_ban = $9, \
+                 format = $10, group_name = $11 \
+             WHERE id = $12",
         )
         .bind(&channel.name)
         .bind(&channel.base_url)
@@ -1560,6 +1622,8 @@ impl Store for PgStore {
         .bind(channel.priority)
         .bind(channel.enabled)
         .bind(channel.auto_ban)
+        .bind(&channel.format)
+        .bind(&channel.group)
         .bind(&channel.id)
         .execute(&self.pool)
         .await
@@ -1620,14 +1684,35 @@ impl Store for PgStore {
     }
 
     async fn record_channel_test(&self, id: &str, ms: i64, error: &str) -> Result<(), StoreError> {
-        sqlx::query("UPDATE channels SET last_test_ms = $1, last_error = $2 WHERE id = $3")
-            .bind(ms)
-            .bind(error)
-            .bind(id)
-            .execute(&self.pool)
-            .await
-            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        sqlx::query(
+            "UPDATE channels SET last_test_ms = $1, last_error = $2, last_test_at = $3 WHERE id = $4",
+        )
+        .bind(ms)
+        .bind(error)
+        .bind(crate::now_secs())
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(())
+    }
+
+    async fn set_api_key_group(
+        &self,
+        id: &str,
+        owner_sub: &str,
+        group: &str,
+    ) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE api_keys SET group_name = $1 WHERE id = $2 AND owner_sub = $3 AND revoked_at = 0",
+        )
+        .bind(group)
+        .bind(id)
+        .bind(owner_sub)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(result.rows_affected() > 0)
     }
 }
 
@@ -1645,6 +1730,7 @@ mod tests {
             revoked_at: 0,
             budget_tokens: 0,
             budget_usd: 0.0,
+            group: String::new(),
         }
     }
 
@@ -1848,6 +1934,9 @@ mod tests {
             consecutive_failures: 0,
             last_error: String::new(),
             last_test_ms: 0,
+            last_test_at: 0,
+            format: String::new(),
+            group: String::new(),
             created_at: 1,
         }
     }
@@ -1870,12 +1959,16 @@ mod tests {
         edited.name = "renamed".to_string();
         edited.models = "m9".to_string();
         edited.priority = 99;
+        edited.format = "claude".to_string();
+        edited.group = "team-a".to_string();
         edited.consecutive_failures = 42; // must NOT land — runtime-owned
         assert!(store.update_channel(&edited).await.unwrap());
         let after = store.find_channel("ch_a").await.unwrap().unwrap();
         assert_eq!(after.name, "renamed");
         assert_eq!(after.models, "m9");
         assert_eq!(after.priority, 99);
+        assert_eq!(after.format, "claude", "the outbound format persists");
+        assert_eq!(after.group, "team-a", "the token group persists");
         assert_eq!(after.consecutive_failures, 0, "update must not touch the failure counter");
 
         // Updating / deleting a missing id reports no change.

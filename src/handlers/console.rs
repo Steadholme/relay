@@ -42,6 +42,10 @@ pub struct CreateForm {
     pub csrf_token: String,
     #[serde(default)]
     pub name: String,
+    /// Optional token GROUP scoping which channels this key may route through. Blank (the default)
+    /// = unrestricted, so an omitted field is fully backward compatible.
+    #[serde(default)]
+    pub group: String,
 }
 
 pub async fn create_key(
@@ -72,6 +76,7 @@ pub async fn create_key(
         revoked_at: 0,
         budget_tokens: 0,
         budget_usd: 0.0,
+        group: form.group.trim().chars().take(64).collect(),
     };
     state.store.create_api_key(&key).await?;
     tracing::info!(owner = who.subject, key = key.id, "api key minted");
@@ -251,6 +256,11 @@ async fn build_dashboard(
           <div class="field">
             <label for="name">Key name</label>
             <input type="text" id="name" name="name" maxlength="100" placeholder="e.g. grimoire" autocomplete="off" required>
+          </div>
+          <div class="field">
+            <label for="group">Token group <span class="key-item__meta">(optional)</span></label>
+            <input type="text" id="group" name="group" maxlength="64" placeholder="blank = any channel" autocomplete="off">
+            <p class="hint">Restrict this key to channels in the same group. Blank = unrestricted.</p>
           </div>
           <div class="actions"><button class="btn btn-primary" type="submit">Create key</button></div>
         </form>

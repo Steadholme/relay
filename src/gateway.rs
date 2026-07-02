@@ -47,6 +47,11 @@ pub struct ChatRequest {
     /// non-streaming path (which stays byte-identical).
     #[serde(default)]
     pub stream_options: Option<serde_json::Value>,
+    /// OpenAI reasoning-effort (`low` | `medium` | `high`), resolved from a `-high`/`-medium`/`-low`
+    /// (or `-thinking`) model-name suffix — or supplied verbatim by the client. `None` (the default)
+    /// injects nothing, so every unsuffixed request forwards a byte-identical payload.
+    #[serde(default)]
+    pub reasoning_effort: Option<String>,
 }
 
 /// The result of serving one request: the full `chat.completion` JSON to return (and cache), plus
@@ -196,6 +201,9 @@ pub async fn forward_upstream(
     if let Some(m) = req.max_tokens {
         payload["max_tokens"] = json!(m);
     }
+    if let Some(effort) = &req.reasoning_effort {
+        payload["reasoning_effort"] = json!(effort);
+    }
 
     let mut request = client.post(&upstream.url).json(&payload);
     if !upstream.key.is_empty() {
@@ -238,6 +246,108 @@ pub async fn forward_upstream(
         prompt_tokens,
         completion_tokens,
     })
+}
+
+/// Forward a NON-STREAMING chat completion through one CHANNEL, translating to/from the channel's
+/// outbound wire [`ChannelFormat`]. `openai` forwards verbatim (byte-identical to the pre-format
+/// path); `claude` / `gemini` translate the request to that upstream's native protocol and the
+/// response back to OpenAI-chat (see [`crate::convert`]). Always returns an OpenAI-shaped
+/// [`Completion`], so the caller/client only ever speaks OpenAI.
+pub async fn forward_channel(
+    client: &reqwest::Client,
+    channel: &crate::model::Channel,
+    req: &ChatRequest,
+) -> Result<Completion, GatewayError> {
+    match channel.channel_format() {
+        crate::model::ChannelFormat::OpenAI => {
+            forward_upstream(client, &channel.to_upstream(), req).await
+        }
+        crate::model::ChannelFormat::Claude => forward_claude(client, channel, req).await,
+        crate::model::ChannelFormat::Gemini => forward_gemini(client, channel, req).await,
+    }
+}
+
+/// The channel-mapped upstream model name for `req` (the channel's `model_mapping`, verbatim
+/// fallback) — shared by the Claude/Gemini forwarders.
+fn mapped_model(channel: &crate::model::Channel, req: &ChatRequest) -> String {
+    channel
+        .mapping()
+        .get(&req.model)
+        .cloned()
+        .unwrap_or_else(|| req.model.clone())
+}
+
+/// Forward to a `format = claude` upstream: OpenAI-chat -> Anthropic Messages request, POST with
+/// the `x-api-key` + `anthropic-version` headers, then Anthropic response -> OpenAI-chat.
+async fn forward_claude(
+    client: &reqwest::Client,
+    channel: &crate::model::Channel,
+    req: &ChatRequest,
+) -> Result<Completion, GatewayError> {
+    let model = mapped_model(channel, req);
+    let reasoning = crate::convert::reasoning_from_effort(req.reasoning_effort.as_deref());
+    let payload = crate::convert::chat_to_claude_request(&model, req, &reasoning);
+    let mut request = client
+        .post(channel.claude_url())
+        .header("anthropic-version", "2023-06-01")
+        .json(&payload);
+    if !channel.api_key.is_empty() {
+        request = request.header("x-api-key", channel.api_key.as_str());
+    }
+    let text = send_and_read(request).await?;
+    let body = crate::convert::claude_response_to_openai(&text, &req.model);
+    let (_, prompt_tokens, completion_tokens) = extract_content_and_usage(&body);
+    Ok(Completion {
+        body,
+        prompt_tokens,
+        completion_tokens,
+    })
+}
+
+/// Forward to a `format = gemini` upstream: OpenAI-chat -> Gemini `generateContent` request, POST
+/// with the `x-goog-api-key` header, then Gemini response -> OpenAI-chat. Text-first; FUNCTION
+/// CALLING is unsupported (new-api's own note).
+async fn forward_gemini(
+    client: &reqwest::Client,
+    channel: &crate::model::Channel,
+    req: &ChatRequest,
+) -> Result<Completion, GatewayError> {
+    let model = mapped_model(channel, req);
+    let reasoning = crate::convert::reasoning_from_effort(req.reasoning_effort.as_deref());
+    let payload = crate::convert::chat_to_gemini_request(req, &reasoning);
+    let mut request = client.post(channel.gemini_url(&model, false)).json(&payload);
+    if !channel.api_key.is_empty() {
+        request = request.header("x-goog-api-key", channel.api_key.as_str());
+    }
+    let text = send_and_read(request).await?;
+    let body = crate::convert::gemini_response_to_openai(&text, &req.model);
+    let (_, prompt_tokens, completion_tokens) = extract_content_and_usage(&body);
+    Ok(Completion {
+        body,
+        prompt_tokens,
+        completion_tokens,
+    })
+}
+
+/// Send a prepared request and read its body, mapping transport errors + non-2xx status onto
+/// [`GatewayError`] exactly like [`forward_upstream`].
+async fn send_and_read(request: reqwest::RequestBuilder) -> Result<String, GatewayError> {
+    let resp = request
+        .send()
+        .await
+        .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+    let status = resp.status();
+    let text = resp
+        .text()
+        .await
+        .map_err(|e| GatewayError::Upstream(e.to_string()))?;
+    if !status.is_success() {
+        return Err(GatewayError::Status {
+            status: status.as_u16(),
+            detail: text.chars().take(200).collect(),
+        });
+    }
+    Ok(text)
 }
 
 /// The model name to record / advertise for stub mode.
@@ -577,6 +687,9 @@ fn stream_payload(upstream: &Upstream, req: &ChatRequest) -> serde_json::Value {
     if let Some(m) = req.max_tokens {
         payload["max_tokens"] = json!(m);
     }
+    if let Some(effort) = &req.reasoning_effort {
+        payload["reasoning_effort"] = json!(effort);
+    }
     let mut opts = match &req.stream_options {
         Some(serde_json::Value::Object(m)) => m.clone(),
         _ => serde_json::Map::new(),
@@ -897,6 +1010,7 @@ mod tests {
             max_tokens: None,
             stream: Some(true),
             stream_options: None,
+            reasoning_effort: None,
         };
         // Absent stream_options: include_usage is injected.
         let p = stream_payload(&upstream, &req);

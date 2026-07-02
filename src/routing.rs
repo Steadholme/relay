@@ -26,27 +26,38 @@ pub const MAX_ATTEMPTS: usize = 3;
 /// low-weight channels remain selectable within their tier.
 const WEIGHT_SMOOTHING: i64 = 10;
 
-/// The candidates for `model`: enabled, serving the model, and not yet failed this request.
+/// The candidates for `model`: enabled, serving the model, in the caller key's token group, and
+/// not yet failed this request. `key_group` is the presenting key's group (empty = unrestricted),
+/// gated by [`Channel::serves_group`] — an empty key group or empty channel group is the default
+/// pool, so the pre-group behavior is preserved exactly.
 pub fn eligible<'a>(
     channels: &'a [Channel],
     model: &str,
+    key_group: &str,
     exclude: &HashSet<String>,
 ) -> Vec<&'a Channel> {
     channels
         .iter()
-        .filter(|c| c.enabled && c.serves_model(model) && !exclude.contains(&c.id))
+        .filter(|c| {
+            c.enabled
+                && c.serves_model(model)
+                && c.serves_group(key_group)
+                && !exclude.contains(&c.id)
+        })
         .collect()
 }
 
-/// Pick the channel to serve `model`: weighted random within the highest-priority eligible tier.
-/// `None` when no enabled channel serves the model (or every candidate is excluded).
+/// Pick the channel to serve `model` for a key in `key_group`: weighted random within the
+/// highest-priority eligible tier. `None` when no enabled channel serves the model in the key's
+/// group (or every candidate is excluded).
 pub fn select_channel<'a, R: Rng>(
     channels: &'a [Channel],
     model: &str,
+    key_group: &str,
     exclude: &HashSet<String>,
     rng: &mut R,
 ) -> Option<&'a Channel> {
-    let candidates = eligible(channels, model, exclude);
+    let candidates = eligible(channels, model, key_group, exclude);
     let top = candidates.iter().map(|c| c.priority).max()?;
     let tier: Vec<&Channel> = candidates.into_iter().filter(|c| c.priority == top).collect();
     pick_weighted(&tier, rng)
@@ -95,17 +106,20 @@ mod tests {
             consecutive_failures: 0,
             last_error: String::new(),
             last_test_ms: 0,
+            last_test_at: 0,
+            format: String::new(),
+            group: String::new(),
             created_at: 1,
         }
     }
 
-    /// Count how often each channel id wins over `draws` seeded selections.
+    /// Count how often each channel id wins over `draws` seeded selections (default/empty group).
     fn tally(channels: &[Channel], model: &str, exclude: &HashSet<String>, draws: usize, seed: u64)
         -> std::collections::HashMap<String, usize> {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut counts = std::collections::HashMap::new();
         for _ in 0..draws {
-            let picked = select_channel(channels, model, exclude, &mut rng).expect("a channel");
+            let picked = select_channel(channels, model, "", exclude, &mut rng).expect("a channel");
             *counts.entry(picked.id.clone()).or_insert(0) += 1;
         }
         counts
@@ -149,11 +163,11 @@ mod tests {
         let channels = vec![ch("high", "m", 10, 0, true), ch("low", "m", 0, 0, true)];
         let mut rng = StdRng::seed_from_u64(1);
         let mut exclude = HashSet::new();
-        assert_eq!(select_channel(&channels, "m", &exclude, &mut rng).unwrap().id, "high");
+        assert_eq!(select_channel(&channels, "m", "", &exclude, &mut rng).unwrap().id, "high");
         exclude.insert("high".to_string());
-        assert_eq!(select_channel(&channels, "m", &exclude, &mut rng).unwrap().id, "low");
+        assert_eq!(select_channel(&channels, "m", "", &exclude, &mut rng).unwrap().id, "low");
         exclude.insert("low".to_string());
-        assert!(select_channel(&channels, "m", &exclude, &mut rng).is_none());
+        assert!(select_channel(&channels, "m", "", &exclude, &mut rng).is_none());
     }
 
     #[test]
@@ -164,9 +178,46 @@ mod tests {
             ch("ok", "m,y", 0, 0, true),
         ];
         let mut rng = StdRng::seed_from_u64(9);
-        let picked = select_channel(&channels, "m", &HashSet::new(), &mut rng).unwrap();
+        let picked = select_channel(&channels, "m", "", &HashSet::new(), &mut rng).unwrap();
         assert_eq!(picked.id, "ok");
-        assert!(select_channel(&channels, "zzz", &HashSet::new(), &mut rng).is_none());
+        assert!(select_channel(&channels, "zzz", "", &HashSet::new(), &mut rng).is_none());
+    }
+
+    #[test]
+    fn group_scoped_selection_gates_by_key_group() {
+        let mut default_ch = ch("default", "m", 10, 0, true); // empty group => default pool
+        let mut team_a = ch("team-a-ch", "m", 10, 0, true);
+        team_a.group = "team-a".to_string();
+        let mut team_b = ch("team-b-ch", "m", 10, 0, true);
+        team_b.group = "team-b".to_string();
+        let channels = vec![default_ch.clone(), team_a.clone(), team_b.clone()];
+        let mut rng = StdRng::seed_from_u64(5);
+
+        // An empty-group key (backward compat) can reach every channel.
+        let mut seen = std::collections::HashSet::new();
+        for _ in 0..200 {
+            seen.insert(select_channel(&channels, "m", "", &HashSet::new(), &mut rng).unwrap().id.clone());
+        }
+        assert_eq!(seen.len(), 3, "empty-group key reaches all channels");
+
+        // A team-a key only ever lands on team-a's channel or the default pool — never team-b's.
+        let mut seen_a = std::collections::HashSet::new();
+        for _ in 0..200 {
+            seen_a.insert(select_channel(&channels, "m", "team-a", &HashSet::new(), &mut rng).unwrap().id.clone());
+        }
+        assert!(seen_a.contains("team-a-ch"));
+        assert!(seen_a.contains("default"));
+        assert!(!seen_a.contains("team-b-ch"), "a grouped key must never cross into another group");
+
+        // A key whose group has NO channel (only the default pool exists for it) still routes to default.
+        default_ch.group = String::new();
+        team_a.group = "x".to_string();
+        team_b.group = "y".to_string();
+        let only_grouped = vec![team_a, team_b];
+        assert!(
+            select_channel(&only_grouped, "m", "team-a", &HashSet::new(), &mut rng).is_none(),
+            "no channel in the key's group and no default pool => no candidate"
+        );
     }
 
     #[test]

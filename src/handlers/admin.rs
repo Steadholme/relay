@@ -107,6 +107,45 @@ pub async fn set_budget(
     Ok(redirect("/admin"))
 }
 
+/// The set-group form body (CSRF + the new token group; blank clears it).
+#[derive(Debug, Deserialize)]
+pub struct GroupForm {
+    #[serde(default)]
+    pub csrf_token: String,
+    #[serde(default)]
+    pub group: String,
+}
+
+/// `POST /admin/keys/{id}/group` — set/clear the token GROUP on ANY owner's key (empty = any
+/// channel). Resolves the key's owner then reuses the owner-scoped setter.
+pub async fn set_group(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<GroupForm>,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and try again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    let group: String = form.group.trim().chars().take(64).collect();
+    if let Some(key) = state.store.find_api_key_by_id(&id).await? {
+        let changed = state.store.set_api_key_group(&id, &key.owner_sub, &group).await?;
+        if changed {
+            state.audit.emit(AuditEvent::notice(
+                "relay.admin_key_group",
+                &who.email,
+                &id,
+                "admin updated api key token group",
+            ));
+        }
+    }
+    Ok(redirect("/admin"))
+}
+
 // ===========================================================================
 // POST /admin/cache/purge — purge the whole cache, or one owner's rows
 // ===========================================================================
@@ -277,6 +316,12 @@ pub struct ChannelForm {
     pub enabled: String,
     #[serde(default)]
     pub auto_ban: String,
+    /// Outbound wire format (`openai` | `claude` | `gemini`); blank/unknown => `openai`.
+    #[serde(default)]
+    pub format: String,
+    /// Optional token group (empty = default pool).
+    #[serde(default)]
+    pub group: String,
 }
 
 /// The validated, normalized operator-edited channel fields (shared by create + update).
@@ -289,6 +334,8 @@ struct ChannelEdits {
     weight: i64,
     enabled: bool,
     auto_ban: bool,
+    format: String,
+    group: String,
 }
 
 impl ChannelForm {
@@ -310,6 +357,9 @@ impl ChannelForm {
             weight: self.weight.trim().parse::<i64>().unwrap_or(0).max(0),
             enabled: !self.enabled.is_empty(),
             auto_ban: !self.auto_ban.is_empty(),
+            // Normalize the format to the canonical label (blank/unknown => openai).
+            format: crate::model::ChannelFormat::parse(&self.format).as_str().to_string(),
+            group: self.group.trim().chars().take(64).collect(),
         })
     }
 }
@@ -342,6 +392,9 @@ pub async fn create_channel(
         consecutive_failures: 0,
         last_error: String::new(),
         last_test_ms: 0,
+        last_test_at: 0,
+        format: edits.format,
+        group: edits.group,
         created_at: now_secs(),
     };
     state.store.create_channel(&channel).await?;
@@ -406,6 +459,8 @@ pub async fn update_channel(
     channel.weight = edits.weight;
     channel.enabled = edits.enabled;
     channel.auto_ban = edits.auto_ban;
+    channel.format = edits.format;
+    channel.group = edits.group;
     let submitted_key = form.api_key.trim();
     if !submitted_key.is_empty() {
         channel.api_key = submitted_key.to_string();
@@ -519,9 +574,10 @@ pub async fn test_channel(
         max_tokens: Some(1),
         stream: None,
         stream_options: None,
+        reasoning_effort: None,
     };
     let started = std::time::Instant::now();
-    let result = gateway::forward_upstream(&state.http, &channel.to_upstream(), &probe).await;
+    let result = gateway::forward_channel(&state.http, &channel, &probe).await;
     // Clamp to >= 1ms so `last_test_ms > 0` reliably means "has been tested".
     let ms = (started.elapsed().as_millis() as i64).max(1);
     let (error, detail) = match &result {
@@ -633,8 +689,9 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
             } else {
                 r#"<span class="pill">disabled</span>"#.to_string()
             };
-            let last_test = if c.last_test_ms > 0 && c.last_error.is_empty() {
-                format!(r#"<span class="pill pill-ok">{} ms</span>"#, c.last_test_ms)
+            // Live health pill (last probe outcome) + when it was last checked.
+            let health = if c.last_test_ms > 0 && c.last_error.is_empty() {
+                format!(r#"<span class="pill pill-ok">healthy · {} ms</span>"#, c.last_test_ms)
             } else if c.last_test_ms > 0 {
                 format!(
                     r#"<span class="pill pill-down" title="{err}">fail · {ms} ms</span>"#,
@@ -644,14 +701,29 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
             } else if !c.last_error.is_empty() {
                 format!(r#"<span class="pill pill-warn" title="{}">error</span>"#, esc(&c.last_error))
             } else {
-                r#"<span class="muted">—</span>"#.to_string()
+                r#"<span class="pill">unchecked</span>"#.to_string()
+            };
+            let checked_at = if c.last_test_at > 0 {
+                esc(&fmt_ts(c.last_test_at))
+            } else {
+                "never".to_string()
+            };
+            let last_test = format!(
+                r#"{health}<br><span class="key-item__meta">checked {checked_at}</span>"#
+            );
+            // The outbound format + token-group badges under the models cell.
+            let fmt = c.channel_format().as_str();
+            let group_label = if c.group.is_empty() {
+                "any".to_string()
+            } else {
+                esc(&c.group)
             };
             let toggle_label = if c.enabled { "Disable" } else { "Enable" };
             format!(
                 r##"<tr>
   <td><span class="strong">{name}</span><br><span class="key-item__meta"><code>{id}</code></span></td>
   <td><code>{base_url}</code><br><span class="key-item__meta">key <code>{masked}</code></span></td>
-  <td>{models}</td>
+  <td>{models}<br><span class="key-item__meta">{fmt} · group {group_label}</span></td>
   <td>{priority} / {weight}</td>
   <td>{status}<br><span class="key-item__meta">{failures} fails</span></td>
   <td>{last_test}</td>
@@ -676,6 +748,8 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
                 base_url = esc(&c.base_url),
                 masked = esc(&mask_key(&c.api_key)),
                 models = esc(&c.models),
+                fmt = fmt,
+                group_label = group_label,
                 priority = c.priority,
                 weight = c.weight,
                 status = status,
@@ -742,7 +816,7 @@ fn render_channel_edit(channel: &Channel, csrf: &str) -> String {
 /// The shared create/edit field set. `Some(channel)` prefills for edit (the api_key stays blank —
 /// the secret never renders); `None` renders the create defaults (enabled + auto-ban checked).
 fn channel_form_fields(channel: Option<&Channel>) -> String {
-    let (name, base_url, models, mapping, priority, weight, enabled, auto_ban, key_hint) =
+    let (name, base_url, models, mapping, priority, weight, enabled, auto_ban, key_hint, format, group) =
         match channel {
             Some(c) => (
                 esc(&c.name),
@@ -754,6 +828,8 @@ fn channel_form_fields(channel: Option<&Channel>) -> String {
                 c.enabled,
                 c.auto_ban,
                 "leave blank to keep the stored key",
+                c.channel_format(),
+                esc(&c.group),
             ),
             None => (
                 String::new(),
@@ -765,9 +841,32 @@ fn channel_form_fields(channel: Option<&Channel>) -> String {
                 true,
                 true,
                 "sent as Authorization: Bearer …",
+                crate::model::ChannelFormat::OpenAI,
+                String::new(),
             ),
         };
     let checked = |b: bool| if b { " checked" } else { "" };
+    let sel = |f: crate::model::ChannelFormat| if f == format { " selected" } else { "" };
+    let format_field = format!(
+        r##"<div class="field">
+        <label for="ch_format">Upstream format</label>
+        <select id="ch_format" name="format">
+          <option value="openai"{o}>OpenAI-compatible (default)</option>
+          <option value="claude"{c}>Anthropic Claude (Messages)</option>
+          <option value="gemini"{g}>Google Gemini (generateContent)</option>
+        </select>
+        <p class="hint">Translate the outbound request to this upstream's native wire format. Claude/Gemini are text-first (no function-calling for Gemini).</p>
+      </div>
+      <div class="field">
+        <label for="ch_group">Token group <span class="key-item__meta">(optional)</span></label>
+        <input type="text" id="ch_group" name="group" maxlength="64" value="{group}" placeholder="blank = default pool" autocomplete="off">
+        <p class="hint">Only keys in this group route here. Blank = any key.</p>
+      </div>"##,
+        o = sel(crate::model::ChannelFormat::OpenAI),
+        c = sel(crate::model::ChannelFormat::Claude),
+        g = sel(crate::model::ChannelFormat::Gemini),
+        group = group,
+    );
     format!(
         r##"<div class="field">
         <label for="ch_name">Name</label>
@@ -805,6 +904,7 @@ fn channel_form_fields(channel: Option<&Channel>) -> String {
       <div class="field">
         <label><input type="checkbox" name="enabled"{enabled_checked}> Enabled</label>
       </div>
+      {format_field}
       <div class="field">
         <label><input type="checkbox" name="auto_ban"{auto_ban_checked}> Auto-ban after 3 consecutive failures</label>
       </div>"##,
@@ -815,6 +915,7 @@ fn channel_form_fields(channel: Option<&Channel>) -> String {
         priority = priority,
         weight = weight,
         key_hint = key_hint,
+        format_field = format_field,
         enabled_checked = checked(enabled),
         auto_ban_checked = checked(auto_ban),
     )
@@ -1097,7 +1198,7 @@ fn render_all_keys(keys: &[ApiKey], usage: &HashMap<&str, &KeyUsage>, csrf: &str
                 "<span class=\"state-badge state-badge--closed\">revoked</span>"
             };
             let budget = if k.is_active() {
-                render_budget_form(k, csrf)
+                format!("{}{}", render_budget_form(k, csrf), render_group_form(k, csrf))
             } else {
                 String::new()
             };
@@ -1168,6 +1269,28 @@ fn render_budget_form(k: &ApiKey, csrf: &str) -> String {
         summary = esc(&summary),
         tokens = esc(&tokens_val),
         usd = esc(&usd_val),
+    )
+}
+
+/// Inline "token group" form for one active key (admin). Blank clears the group (any channel).
+/// CSRF-protected.
+fn render_group_form(k: &ApiKey, csrf: &str) -> String {
+    let summary = if k.group.is_empty() {
+        "any channel".to_string()
+    } else {
+        k.group.clone()
+    };
+    format!(
+        r##"<form class="budget-form" method="post" action="/admin/keys/{id}/group">
+    <input type="hidden" name="csrf_token" value="{csrf}">
+    <span class="key-item__meta">Group: {summary}</span>
+    <input class="budget-input" type="text" name="group" maxlength="64" value="{group}" placeholder="blank = any" aria-label="Token group" autocomplete="off">
+    <button class="btn btn-ghost btn-sm" type="submit">Save group</button>
+  </form>"##,
+        id = esc(&k.id),
+        csrf = esc(csrf),
+        summary = esc(&summary),
+        group = esc(&k.group),
     )
 }
 

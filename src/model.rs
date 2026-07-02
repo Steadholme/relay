@@ -23,6 +23,10 @@ pub struct ApiKey {
     pub budget_tokens: i64,
     /// Optional monthly USD budget (estimated, from the price table). `0` means unlimited.
     pub budget_usd: f64,
+    /// Optional token GROUP scoping model access: a key in group `X` may only route through
+    /// channels in group `X` (or the default/empty pool). Empty (`""`, the default) = any channel,
+    /// so every pre-existing key stays unrestricted.
+    pub group: String,
 }
 
 impl ApiKey {
@@ -181,6 +185,38 @@ pub fn default_model_prices() -> Vec<ModelPrice> {
 /// auto-ban trip point). Re-enabling a channel resets the counter.
 pub const AUTO_BAN_THRESHOLD: i64 = 3;
 
+/// The outbound WIRE FORMAT a channel's upstream speaks. `OpenAI` (the default) forwards the
+/// OpenAI-chat request verbatim; `Claude` / `Gemini` translate to/from that upstream's native
+/// protocol (see [`crate::convert`]) so a client always speaks OpenAI. Unknown/blank => `OpenAI`,
+/// so every pre-existing channel is unchanged.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum ChannelFormat {
+    #[default]
+    OpenAI,
+    Claude,
+    Gemini,
+}
+
+impl ChannelFormat {
+    /// Parse the stored `channels.format` text (case-insensitive; blank/unknown => `OpenAI`).
+    pub fn parse(s: &str) -> Self {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "claude" | "anthropic" => ChannelFormat::Claude,
+            "gemini" | "google" => ChannelFormat::Gemini,
+            _ => ChannelFormat::OpenAI,
+        }
+    }
+
+    /// The canonical stored/rendered label.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            ChannelFormat::OpenAI => "openai",
+            ChannelFormat::Claude => "claude",
+            ChannelFormat::Gemini => "gemini",
+        }
+    }
+}
+
 /// One upstream CHANNEL: an OpenAI-compatible endpoint serving a set of model names, selected per
 /// request by priority tier + weighted random (the new-api channel scheme, implemented natively).
 /// When the channels table is EMPTY the gateway falls back to the single env-configured upstream
@@ -209,8 +245,17 @@ pub struct Channel {
     pub consecutive_failures: i64,
     /// Most recent upstream/test failure message (empty when healthy).
     pub last_error: String,
-    /// Latency of the last admin "Test" in milliseconds; `0` = never tested.
+    /// Latency of the last admin "Test" / health probe in milliseconds; `0` = never tested.
     pub last_test_ms: i64,
+    /// Epoch-seconds of the last "Test" / health probe; `0` = never tested. Drives the admin
+    /// "last checked" column.
+    pub last_test_at: i64,
+    /// Outbound wire format (`openai` | `claude` | `gemini`); blank/unknown => `openai`. Stored as
+    /// TEXT so the migration is a plain idempotent ALTER with a portable default.
+    pub format: String,
+    /// Optional token GROUP this channel belongs to (see [`ApiKey::group`]). Empty = the default
+    /// pool usable by any key.
+    pub group: String,
     pub created_at: i64,
 }
 
@@ -284,6 +329,50 @@ impl Channel {
     pub fn is_auto_banned(&self) -> bool {
         !self.enabled && self.auto_ban && self.consecutive_failures >= AUTO_BAN_THRESHOLD
     }
+
+    /// The parsed outbound [`ChannelFormat`] (blank/unknown => `OpenAI`).
+    pub fn channel_format(&self) -> ChannelFormat {
+        ChannelFormat::parse(&self.format)
+    }
+
+    /// Whether a key in `key_group` may route through this channel. Empty on EITHER side is the
+    /// default/any pool, so pre-existing (empty-group) keys and channels always match; two
+    /// NON-empty groups must be equal. This is the token-group access gate.
+    pub fn serves_group(&self, key_group: &str) -> bool {
+        key_group.is_empty() || self.group.is_empty() || key_group == self.group
+    }
+
+    /// This channel's Anthropic Messages endpoint, derived from `base_url` (`.../v1/messages`).
+    /// A base already naming `/messages` or the `/v1` root is respected.
+    pub fn claude_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/messages") {
+            base.to_string()
+        } else if base.ends_with("/v1") {
+            format!("{base}/messages")
+        } else {
+            format!("{base}/v1/messages")
+        }
+    }
+
+    /// This channel's Google Gemini `generateContent` endpoint for `model`. `stream` selects
+    /// `streamGenerateContent?alt=sse`. A base already carrying `:generateContent` is respected.
+    pub fn gemini_url(&self, model: &str, stream: bool) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.contains(":generateContent") || base.contains(":streamGenerateContent") {
+            return base.to_string();
+        }
+        let root = if base.ends_with("/v1beta") || base.ends_with("/v1") {
+            base.to_string()
+        } else {
+            format!("{base}/v1beta")
+        };
+        if stream {
+            format!("{root}/models/{model}:streamGenerateContent?alt=sse")
+        } else {
+            format!("{root}/models/{model}:generateContent")
+        }
+    }
 }
 
 #[cfg(test)]
@@ -340,6 +429,9 @@ mod channel_tests {
             consecutive_failures: 0,
             last_error: String::new(),
             last_test_ms: 0,
+            last_test_at: 0,
+            format: String::new(),
+            group: String::new(),
             created_at: 1,
         }
     }
@@ -386,6 +478,32 @@ mod channel_tests {
             channel("m", "", "https://api.openai.com").to_upstream().embeddings_url(),
             "https://api.openai.com/v1/embeddings"
         );
+    }
+
+    #[test]
+    fn format_and_group_and_derived_urls() {
+        let mut c = channel("m", "", "https://api.anthropic.com");
+        // Blank format => OpenAI (backward compatible); parsed variants.
+        assert_eq!(c.channel_format(), ChannelFormat::OpenAI);
+        c.format = "Claude".to_string();
+        assert_eq!(c.channel_format(), ChannelFormat::Claude);
+        assert_eq!(c.claude_url(), "https://api.anthropic.com/v1/messages");
+        assert_eq!(
+            channel("m", "", "https://gw/v1beta").gemini_url("gemini-2", false),
+            "https://gw/v1beta/models/gemini-2:generateContent"
+        );
+        assert_eq!(
+            channel("m", "", "https://gw").gemini_url("gemini-2", true),
+            "https://gw/v1beta/models/gemini-2:streamGenerateContent?alt=sse"
+        );
+        // Group gate: empty on either side is the default pool; two non-empty must match.
+        let mut g = channel("m", "", "http://x");
+        assert!(g.serves_group("")); // empty key => any
+        assert!(g.serves_group("team-a")); // empty channel group => default pool
+        g.group = "team-a".to_string();
+        assert!(g.serves_group("")); // empty key still allowed
+        assert!(g.serves_group("team-a"));
+        assert!(!g.serves_group("team-b")); // two distinct non-empty groups => blocked
     }
 
     #[test]

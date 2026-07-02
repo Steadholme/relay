@@ -25,6 +25,7 @@ async fn seed_key_with_budget(state: &AppState, budget_tokens: i64, budget_usd: 
             revoked_at: 0,
             budget_tokens,
             budget_usd,
+            group: String::new(),
         })
         .await
         .unwrap();

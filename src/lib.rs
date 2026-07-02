@@ -22,9 +22,11 @@
 pub mod audit;
 pub mod auth;
 pub mod config;
+pub mod convert;
 pub mod error;
 pub mod gateway;
 pub mod handlers;
+pub mod health;
 pub mod model;
 pub mod ratelimit;
 pub mod routing;
@@ -70,6 +72,7 @@ pub fn app(state: AppState) -> Router {
         // --- admin panel (gated by require_admin on every handler) ---
         .route("/admin", get(handlers::admin::index))
         .route("/admin/keys/{id}/budget", post(handlers::admin::set_budget))
+        .route("/admin/keys/{id}/group", post(handlers::admin::set_group))
         .route("/admin/cache/purge", post(handlers::admin::purge_cache))
         // --- per-model pricing (admin CRUD; CSRF + audited) ---
         .route("/admin/prices", post(handlers::admin::upsert_price))
@@ -85,6 +88,7 @@ pub fn app(state: AppState) -> Router {
         .route("/admin/channels/{id}/test", post(handlers::admin::test_channel))
         // --- public OpenAI-compatible gateway (own bearer-key auth) ---
         .route("/v1/chat/completions", post(handlers::v1::chat_completions))
+        .route("/v1/messages", post(handlers::v1::messages))
         .route("/v1/embeddings", post(handlers::v1::embeddings))
         .route("/v1/models", get(handlers::v1::list_models))
         .route("/v1/usage", get(handlers::v1::usage))
@@ -199,6 +203,7 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
                         revoked_at: 0,
                         budget_tokens: 0,
                         budget_usd: 0.0,
+                        group: String::new(),
                     };
                     match store.upsert_api_key(&key).await {
                         Ok(()) => seeded += 1,
@@ -229,13 +234,23 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
         None => tracing::info!("no upstream configured — serving deterministic stub completions"),
     }
 
-    Ok(AppState {
+    let state = AppState {
         config: Arc::new(config),
         store,
         rate,
         http: build_http_client(),
         audit,
-    })
+    };
+
+    // Optional background channel health monitor — default OFF, so an unconfigured deployment is
+    // unchanged. Spawned once here (never in dev/test state); the JoinHandle is intentionally
+    // detached (a process-lifetime daemon).
+    if let Some(cfg) = crate::health::from_env() {
+        // Detach the daemon: dropping the returned JoinHandle does not cancel the task.
+        crate::health::spawn(state.clone(), cfg);
+    }
+
+    Ok(state)
 }
 
 /// The shared reqwest client used for upstream forwarding (rustls; bounded timeout so a slow

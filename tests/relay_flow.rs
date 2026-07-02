@@ -29,6 +29,7 @@ async fn seed_key_with_budget(state: &AppState, budget_tokens: i64, budget_usd: 
             revoked_at: 0,
             budget_tokens,
             budget_usd,
+            group: String::new(),
         })
         .await
         .unwrap();
@@ -515,6 +516,7 @@ async fn admin_dashboard_visible_for_admin() {
             revoked_at: 0,
             budget_tokens: 0,
             budget_usd: 0.0,
+            group: String::new(),
         })
         .await
         .unwrap();
@@ -550,6 +552,7 @@ async fn admin_set_budget_on_any_key() {
             revoked_at: 0,
             budget_tokens: 0,
             budget_usd: 0.0,
+            group: String::new(),
         })
         .await
         .unwrap();

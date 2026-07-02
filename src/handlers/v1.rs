@@ -25,6 +25,7 @@ use futures_util::StreamExt;
 use serde_json::json;
 
 use crate::audit::AuditEvent;
+use crate::convert::{self, ClaudeMessagesRequest};
 use crate::gateway::{self, ChatRequest, Completion, EmbeddingRequest, GatewayError};
 use crate::model::{ApiKey, CacheEntry, Channel, RequestLog, AUTO_BAN_THRESHOLD};
 use crate::routing;
@@ -67,7 +68,7 @@ pub async fn chat_completions(
     }
 
     // --- 3. parse the OpenAI request body ----------------------------------
-    let req: ChatRequest = match serde_json::from_slice(&body) {
+    let mut req: ChatRequest = match serde_json::from_slice(&body) {
         Ok(r) => r,
         Err(e) => {
             return error_response(
@@ -92,7 +93,12 @@ pub async fn chat_completions(
         );
     }
 
+    // Cache key is computed from the REQUESTED model (suffix included) so distinct reasoning
+    // efforts (`gpt-5-high` vs `gpt-5-low`) never share a cached answer; reasoning resolution then
+    // rewrites `req.model` to the real model for routing / pricing / forwarding. A plain model is a
+    // no-op (base == requested), so the whole path stays byte-identical.
     let prompt_hash = gateway::prompt_hash(&req.model, &req.messages, req.temperature, req.max_tokens);
+    apply_reasoning(&mut req);
 
     // --- 3b. streaming branch (additive) -----------------------------------
     // Only when the client asked for `stream:true`. Auth, rate limit, and the BUDGET PRECHECK all
@@ -103,25 +109,119 @@ pub async fn chat_completions(
         return stream_completion(&state, &key, &req, &prompt_hash).await;
     }
 
-    // --- 4. cache lookup (TTL-aware; a stale row is evicted so the miss below refreshes it) ---
-    if let Some(hit) = fresh_cache(&state, &prompt_hash).await {
-        let prompt_tokens = gateway::prompt_token_estimate(&req.messages);
-        log_and_audit(&state, &key, &req.model, &prompt_hash, prompt_tokens, 0, true).await;
-        return json_body(hit.response_body);
+    // --- 4/5. cache lookup + miss (forward via channel / env upstream / stub), logged + cached ---
+    match serve_completion(&state, &key, &req, &prompt_hash).await {
+        Ok((body, _, _, _)) => json_body(body),
+        Err(resp) => resp,
+    }
+}
+
+/// `POST /v1/messages` — the INBOUND Anthropic Messages API surface.
+///
+/// Accepts the Anthropic request shape (`{model, system, messages, max_tokens, temperature,
+/// stream}`), converts it to the internal OpenAI-chat representation, runs it through the SAME
+/// pipeline as `chat_completions` (auth, rate limit, budget, routing/channels, pricing, cache,
+/// logging — via [`serve_completion`]), then converts the OpenAI-shaped answer BACK to the
+/// Anthropic Messages response (content blocks + `stop_reason` + `usage {input_tokens,
+/// output_tokens}`). `stream:true` re-frames the answer as the Anthropic SSE event stream
+/// (`message_start` / `content_block_*` / `message_delta` / `message_stop`). Text-first: `tool_use`
+/// / image blocks degrade to their text (a documented partial).
+pub async fn messages(State(state): State<AppState>, headers: HeaderMap, body: Bytes) -> Response {
+    // Auth + rate limit + budget: identical, ordered gates to the OpenAI chat path.
+    let key = match authenticate(&state, &headers).await {
+        Ok(k) => k,
+        Err(resp) => return resp,
+    };
+    if !state.rate.allow(&key.id) {
+        state.audit.emit(AuditEvent::warning(
+            "relay.rate_limited",
+            &key.id,
+            "messages",
+            "per-key token bucket empty",
+        ));
+        return error_response(
+            StatusCode::TOO_MANY_REQUESTS,
+            "rate_limit_exceeded",
+            "Rate limit exceeded for this API key. Slow down and retry.",
+        );
+    }
+    if let Some(resp) = enforce_budget(&state, &key).await {
+        return resp;
     }
 
-    // --- 5. miss: forward via a channel, the env upstream, or the offline stub ---
+    let creq: ClaudeMessagesRequest = match serde_json::from_slice(&body) {
+        Ok(r) => r,
+        Err(e) => {
+            return error_response(
+                StatusCode::BAD_REQUEST,
+                "invalid_request_error",
+                &format!("Malformed request body: {e}"),
+            )
+        }
+    };
+    if creq.model.trim().is_empty() {
+        return error_response(StatusCode::BAD_REQUEST, "invalid_request_error", "`model` is required.");
+    }
+    // The client-facing model (suffix included) is echoed back on the Anthropic response.
+    let client_model = creq.model.clone();
+    let stream = creq.stream == Some(true);
+    let mut req = convert::claude_request_to_chat(&creq);
+    if req.messages.is_empty() {
+        return error_response(
+            StatusCode::BAD_REQUEST,
+            "invalid_request_error",
+            "`messages` must contain at least one message.",
+        );
+    }
+
+    let prompt_hash = gateway::prompt_hash(&req.model, &req.messages, req.temperature, req.max_tokens);
+    apply_reasoning(&mut req);
+
+    let (openai_body, _, _, _) = match serve_completion(&state, &key, &req, &prompt_hash).await {
+        Ok(t) => t,
+        Err(resp) => return resp,
+    };
+
+    if stream {
+        // Re-frame the buffered answer as the Anthropic SSE event stream (already logged/billed by
+        // serve_completion). Text-first — a single text content block.
+        let v: serde_json::Value = serde_json::from_str(&openai_body).unwrap_or(serde_json::Value::Null);
+        let content = v["choices"][0]["message"]["content"].as_str().unwrap_or_default();
+        let finish = v["choices"][0]["finish_reason"].as_str().unwrap_or("stop");
+        let input_tokens = v["usage"]["prompt_tokens"].as_i64().unwrap_or(0);
+        let output_tokens = v["usage"]["completion_tokens"].as_i64().unwrap_or(0);
+        let sse = convert::claude_sse_from_completion(&client_model, content, input_tokens, output_tokens, finish);
+        return (StatusCode::OK, sse_headers(), sse).into_response();
+    }
+
+    json_body(convert::chat_completion_to_claude(&openai_body, &client_model))
+}
+
+/// Serve one NON-STREAMING completion through the full pipeline: TTL-aware cache lookup (a hit is
+/// logged + returned), else a miss forwarded via the channel table, the env upstream, or the
+/// offline stub — cached (first-writer-wins) and logged. Returns `(openai_body, prompt_tokens,
+/// completion_tokens, cached)`. Shared verbatim by `POST /v1/chat/completions` and the inbound
+/// Anthropic `POST /v1/messages` path, so both surfaces bill/cache/audit identically.
+async fn serve_completion(
+    state: &AppState,
+    key: &ApiKey,
+    req: &ChatRequest,
+    prompt_hash: &str,
+) -> Result<(String, i64, i64, bool), Response> {
+    if let Some(hit) = fresh_cache(state, prompt_hash).await {
+        let prompt_tokens = gateway::prompt_token_estimate(&req.messages);
+        log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, 0, true).await;
+        return Ok((hit.response_body, prompt_tokens, 0, true));
+    }
+
     // Channel mode is active as soon as ANY channels row exists; an empty table keeps the
     // original env-upstream/stub path byte-identical.
-    let channels = load_channels(&state).await;
+    let channels = load_channels(state).await;
     let completion = if !channels.is_empty() {
-        match channel_completion(&state, &key, &req, &channels).await {
-            Ok(c) => c,
-            Err(resp) => return resp,
-        }
+        channel_completion(state, key, req, &channels).await?
     } else {
         match &state.config.upstream {
-            Some(upstream) => match gateway::forward_upstream(&state.http, upstream, &req).await {
+            Some(upstream) => match gateway::forward_upstream(&state.http, upstream, req).await {
                 Ok(c) => c,
                 Err(e) => {
                     tracing::warn!(error = %e, "upstream forward failed");
@@ -131,11 +231,11 @@ pub async fn chat_completions(
                         &req.model,
                         "upstream forward failed",
                     ));
-                    return error_response(
+                    return Err(error_response(
                         StatusCode::BAD_GATEWAY,
                         "upstream_error",
                         "The configured upstream model gateway is unavailable.",
-                    );
+                    ));
                 }
             },
             None => gateway::stub_completion(&req.model, &req.messages),
@@ -151,7 +251,7 @@ pub async fn chat_completions(
     if let Err(e) = state
         .store
         .put_cache(&CacheEntry {
-            prompt_hash: prompt_hash.clone(),
+            prompt_hash: prompt_hash.to_string(),
             model: req.model.clone(),
             response_body: response_body.clone(),
             created_at: now_secs(),
@@ -161,17 +261,24 @@ pub async fn chat_completions(
         tracing::warn!(error = %e, "cache write failed (response still served)");
     }
 
-    log_and_audit(
-        &state,
-        &key,
-        &req.model,
-        &prompt_hash,
-        prompt_tokens,
-        completion_tokens,
-        false,
-    )
-    .await;
-    json_body(response_body)
+    log_and_audit(state, key, &req.model, prompt_hash, prompt_tokens, completion_tokens, false).await;
+    Ok((response_body, prompt_tokens, completion_tokens, false))
+}
+
+/// Resolve the new-api reasoning-effort suffix on `req.model` in place. When a `-high`/`-medium`/
+/// `-low` (or `-thinking`) suffix is present the model is rewritten to the real model and
+/// `reasoning_effort` is stamped for the outbound payload; a plain model is left untouched, so the
+/// whole path is byte-identical for every existing model.
+fn apply_reasoning(req: &mut ChatRequest) {
+    let r = convert::parse_reasoning(&req.model);
+    if r.is_active() {
+        req.model = r.base_model.clone();
+        // A bare `-thinking` (no explicit level) maps to `medium`.
+        req.reasoning_effort = Some(match r.effort {
+            Some(e) => e.as_str().to_string(),
+            None => "medium".to_string(),
+        });
+    }
 }
 
 /// `POST /v1/embeddings` (OpenAI-compatible) — the audited, rate-limited embeddings endpoint.
@@ -408,12 +515,16 @@ async fn channel_completion(
 ) -> Result<Completion, Response> {
     let mut excluded: HashSet<String> = HashSet::new();
     for _ in 0..routing::MAX_ATTEMPTS {
-        let Some(channel) =
-            routing::select_channel(channels, &req.model, &excluded, &mut rand::thread_rng())
-        else {
+        let Some(channel) = routing::select_channel(
+            channels,
+            &req.model,
+            &key.group,
+            &excluded,
+            &mut rand::thread_rng(),
+        ) else {
             break;
         };
-        match gateway::forward_upstream(&state.http, &channel.to_upstream(), req).await {
+        match gateway::forward_channel(&state.http, channel, req).await {
             Ok(c) => {
                 channel_success(state, channel).await;
                 return Ok(c);
@@ -441,11 +552,17 @@ async fn channel_embeddings(
 ) -> Result<gateway::Embeddings, Response> {
     let mut excluded: HashSet<String> = HashSet::new();
     for _ in 0..routing::MAX_ATTEMPTS {
-        let Some(channel) =
-            routing::select_channel(channels, model, &excluded, &mut rand::thread_rng())
-        else {
+        let Some(channel) = routing::select_channel(
+            channels,
+            model,
+            &key.group,
+            &excluded,
+            &mut rand::thread_rng(),
+        ) else {
             break;
         };
+        // Embeddings always use the OpenAI wire shape (Claude/Gemini embeddings differ); the
+        // channel `format` governs only the chat path.
         let upstream = channel.to_upstream();
         match gateway::forward_upstream_embeddings(&state.http, &upstream, model, inputs).await {
             Ok(e) => {
@@ -758,11 +875,35 @@ async fn stream_completion(
     if !channels.is_empty() {
         let mut excluded: HashSet<String> = HashSet::new();
         for _ in 0..routing::MAX_ATTEMPTS {
-            let Some(channel) =
-                routing::select_channel(&channels, &req.model, &excluded, &mut rand::thread_rng())
-            else {
+            let Some(channel) = routing::select_channel(
+                &channels,
+                &req.model,
+                &key.group,
+                &excluded,
+                &mut rand::thread_rng(),
+            ) else {
                 break;
             };
+            // A non-OpenAI channel has no native OpenAI SSE to pass through: fetch it buffered via
+            // the format translator, then synthesize an OpenAI SSE stream from the answer (fed
+            // through the SAME accounting tee). An OpenAI channel keeps the true unbuffered
+            // pass-through, byte-identical to before.
+            if channel.channel_format() != crate::model::ChannelFormat::OpenAI {
+                match gateway::forward_channel(&state.http, channel, req).await {
+                    Ok(completion) => {
+                        channel_success(state, channel).await;
+                        return synthesized_stream(state, key, &req.model, prompt_hash, prompt_estimate, completion);
+                    }
+                    Err(e) => {
+                        channel_failure(state, key, channel, &e).await;
+                        if !e.is_retryable() {
+                            return upstream_unavailable(state, key, &req.model);
+                        }
+                        excluded.insert(channel.id.clone());
+                        continue;
+                    }
+                }
+            }
             match gateway::forward_upstream_stream(&state.http, &channel.to_upstream(), req).await {
                 Ok(resp) => {
                     channel_success(state, channel).await;
@@ -838,6 +979,39 @@ async fn stream_completion(
             )
         }
     }
+}
+
+/// Turn an already-buffered OpenAI [`Completion`] (e.g. a Claude/Gemini channel answer fetched
+/// non-streaming, since those upstreams have no OpenAI SSE to pass through) into a synthesized
+/// OpenAI SSE stream, fed through the SAME accounting tee as a real pass-through. Deterministic and
+/// text-first — the streaming analogue of the buffered format-translation path.
+fn synthesized_stream(
+    state: &AppState,
+    key: &ApiKey,
+    model: &str,
+    prompt_hash: &str,
+    prompt_estimate: i64,
+    completion: Completion,
+) -> Response {
+    let (content, _, _) = gateway::extract_content_and_usage(&completion.body);
+    let sse = gateway::content_to_sse(
+        model,
+        &content,
+        completion.prompt_tokens,
+        completion.completion_tokens,
+    );
+    let events: Vec<Result<Bytes, std::io::Error>> = sse
+        .split_inclusive("\n\n")
+        .map(|event| Ok(Bytes::copy_from_slice(event.as_bytes())))
+        .collect();
+    stream_with_accounting(
+        state,
+        key,
+        model,
+        prompt_hash,
+        prompt_estimate,
+        futures_util::stream::iter(events),
+    )
 }
 
 /// Tee `stream` to the client UNBUFFERED while accumulating a copy for usage accounting.

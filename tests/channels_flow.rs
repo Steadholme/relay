@@ -33,6 +33,7 @@ async fn seed_key(state: &AppState) -> String {
             revoked_at: 0,
             budget_tokens: 0,
             budget_usd: 0.0,
+            group: String::new(),
         })
         .await
         .unwrap();
@@ -64,6 +65,9 @@ fn channel(
         consecutive_failures: 0,
         last_error: String::new(),
         last_test_ms: 0,
+        last_test_at: 0,
+        format: String::new(),
+        group: String::new(),
         created_at: 1,
     }
 }
