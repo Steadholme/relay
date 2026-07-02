@@ -4,12 +4,14 @@
 //! gateway-injected `X-Auth-Groups` places the caller in `admins` or `infra-admins`. Ordinary
 //! signed-in users never see it.
 //!
-//! It surfaces THREE operator capabilities across ALL owners:
+//! It surfaces FOUR operator capabilities across ALL owners:
 //! - an all-keys view (every owner's keys with per-key usage + estimated cost),
 //! - set/clear a monthly budget on ANY key (reuses the owner-scoped
 //!   [`Store::set_api_key_budget`](crate::store::Store::set_api_key_budget) after resolving the
-//!   key's owner), and
-//! - a cache admin: purge the whole response cache or just one owner's rows, plus size + hit-rate.
+//!   key's owner),
+//! - a cache admin: purge the whole response cache or just one owner's rows, plus size + hit-rate,
+//! - the upstream CHANNELS table (the new-api channel scheme): create/edit/delete, enable/disable,
+//!   and a per-channel "Test" that fires a 1-token completion and records the latency.
 //!
 //! Every state-changing POST is double-submit CSRF protected and emits an [`AuditEvent`] (a
 //! `notice` for the destructive purge). All owner-supplied text is HTML-escaped on render.
@@ -25,9 +27,10 @@ use serde::Deserialize;
 use crate::audit::AuditEvent;
 use crate::auth::{self, Identity};
 use crate::error::AppError;
-use crate::handlers::{esc, fmt_ts, html_with_csrf, page, redirect};
-use crate::model::{ApiKey, KeyUsage, RequestStats};
-use crate::AppState;
+use crate::gateway::{self, ChatMessage, ChatRequest};
+use crate::handlers::{esc, fmt_ts, html_with_csrf, page, redirect, short};
+use crate::model::{ApiKey, Channel, KeyUsage, RequestStats};
+use crate::{now_secs, random_alnum, AppState};
 
 // ===========================================================================
 // GET /admin — estate-wide dashboard
@@ -138,6 +141,303 @@ pub async fn purge_cache(
 }
 
 // ===========================================================================
+// Channels: create / edit / delete / toggle / test (the new-api channel scheme)
+// ===========================================================================
+
+const CHANNEL_ID_LEN: usize = 16;
+
+/// The shared create/edit form body. Checkboxes arrive as `on` when ticked and are absent when
+/// not (standard HTML forms), so presence = true.
+#[derive(Debug, Deserialize)]
+pub struct ChannelForm {
+    #[serde(default)]
+    pub csrf_token: String,
+    #[serde(default)]
+    pub name: String,
+    #[serde(default)]
+    pub base_url: String,
+    /// On EDIT a blank key keeps the stored one (the form never redisplays the secret).
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub models: String,
+    #[serde(default)]
+    pub model_mapping: String,
+    /// Blank / unparseable degrade to `0` (the forgiving-form convention).
+    #[serde(default)]
+    pub priority: String,
+    #[serde(default)]
+    pub weight: String,
+    #[serde(default)]
+    pub enabled: String,
+    #[serde(default)]
+    pub auto_ban: String,
+}
+
+/// The validated, normalized operator-edited channel fields (shared by create + update).
+struct ChannelEdits {
+    name: String,
+    base_url: String,
+    models: String,
+    model_mapping: String,
+    priority: i64,
+    weight: i64,
+    enabled: bool,
+    auto_ban: bool,
+}
+
+impl ChannelForm {
+    /// Validate + normalize the operator-edited fields. `BadRequest` on a missing name/base_url.
+    fn validated(&self) -> Result<ChannelEdits, AppError> {
+        let name = self.name.trim();
+        let base_url = self.base_url.trim().trim_end_matches('/');
+        if name.is_empty() || base_url.is_empty() {
+            return Err(AppError::BadRequest(
+                "Channel name and base URL are required.".to_string(),
+            ));
+        }
+        Ok(ChannelEdits {
+            name: name.chars().take(100).collect(),
+            base_url: base_url.to_string(),
+            models: self.models.trim().to_string(),
+            model_mapping: self.model_mapping.trim().to_string(),
+            priority: self.priority.trim().parse::<i64>().unwrap_or(0),
+            weight: self.weight.trim().parse::<i64>().unwrap_or(0).max(0),
+            enabled: !self.enabled.is_empty(),
+            auto_ban: !self.auto_ban.is_empty(),
+        })
+    }
+}
+
+/// `POST /admin/channels` — create a channel.
+pub async fn create_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ChannelForm>,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and try again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    let edits = form.validated()?;
+    let channel = Channel {
+        id: format!("ch_{}", random_alnum(CHANNEL_ID_LEN)),
+        name: edits.name,
+        base_url: edits.base_url,
+        api_key: form.api_key.trim().to_string(),
+        models: edits.models,
+        model_mapping: edits.model_mapping,
+        weight: edits.weight,
+        priority: edits.priority,
+        enabled: edits.enabled,
+        auto_ban: edits.auto_ban,
+        consecutive_failures: 0,
+        last_error: String::new(),
+        last_test_ms: 0,
+        created_at: now_secs(),
+    };
+    state.store.create_channel(&channel).await?;
+    tracing::info!(admin = who.email, channel = channel.id, "channel created");
+    state.audit.emit(AuditEvent::notice(
+        "relay.channel_create",
+        &who.email,
+        &channel.id,
+        "admin created upstream channel",
+    ));
+    Ok(redirect("/admin"))
+}
+
+/// `GET /admin/channels/{id}` — the edit form for one channel.
+pub async fn edit_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    let who = auth::identity(&headers);
+    let channel = state
+        .store
+        .find_channel(&id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("no such channel".to_string()))?;
+    let csrf = auth::new_csrf_token();
+    let body = render_channel_edit(&channel, &csrf);
+    Ok(html_with_csrf(
+        StatusCode::OK,
+        page("Relay Admin", Some(&who.email), &body),
+        &csrf,
+    ))
+}
+
+/// `POST /admin/channels/{id}` — update a channel's operator fields. A blank api_key keeps the
+/// stored secret; the runtime health counters are never touched by an edit.
+pub async fn update_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<ChannelForm>,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and try again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    let mut channel = state
+        .store
+        .find_channel(&id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("no such channel".to_string()))?;
+    let edits = form.validated()?;
+    channel.name = edits.name;
+    channel.base_url = edits.base_url;
+    channel.models = edits.models;
+    channel.model_mapping = edits.model_mapping;
+    channel.priority = edits.priority;
+    channel.weight = edits.weight;
+    channel.enabled = edits.enabled;
+    channel.auto_ban = edits.auto_ban;
+    let submitted_key = form.api_key.trim();
+    if !submitted_key.is_empty() {
+        channel.api_key = submitted_key.to_string();
+    }
+    let changed = state.store.update_channel(&channel).await?;
+    if changed {
+        state.audit.emit(AuditEvent::notice(
+            "relay.channel_update",
+            &who.email,
+            &id,
+            "admin updated upstream channel",
+        ));
+    }
+    Ok(redirect("/admin"))
+}
+
+/// `POST /admin/channels/{id}/delete` — remove a channel.
+pub async fn delete_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and try again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    let changed = state.store.delete_channel(&id).await?;
+    if changed {
+        state.audit.emit(AuditEvent::notice(
+            "relay.channel_delete",
+            &who.email,
+            &id,
+            "admin deleted upstream channel",
+        ));
+    }
+    Ok(redirect("/admin"))
+}
+
+/// `POST /admin/channels/{id}/toggle` — flip enabled/disabled. Re-enabling resets the
+/// consecutive-failure counter (clears an auto-ban).
+pub async fn toggle_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and try again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    let channel = state
+        .store
+        .find_channel(&id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("no such channel".to_string()))?;
+    let enable = !channel.enabled;
+    let changed = state.store.set_channel_enabled(&id, enable).await?;
+    if changed {
+        let detail = if enable {
+            "admin enabled upstream channel"
+        } else {
+            "admin disabled upstream channel"
+        };
+        state
+            .audit
+            .emit(AuditEvent::notice("relay.channel_toggle", &who.email, &id, detail));
+    }
+    Ok(redirect("/admin"))
+}
+
+/// `POST /admin/channels/{id}/test` — fire a 1-token chat completion at the channel's FIRST model
+/// (its cheapest probe), record the round-trip latency + result, and return to the dashboard. The
+/// probe rides the channel's own model_mapping, exactly like live traffic.
+pub async fn test_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    Form(form): Form<CsrfOnlyForm>,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and try again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    let channel = state
+        .store
+        .find_channel(&id)
+        .await?
+        .ok_or_else(|| AppError::NotFound("no such channel".to_string()))?;
+    let Some(model) = channel.model_list().into_iter().next() else {
+        return Err(AppError::BadRequest(
+            "This channel serves no models — add one before testing.".to_string(),
+        ));
+    };
+    let probe = ChatRequest {
+        model,
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: "hi".to_string(),
+        }],
+        temperature: None,
+        max_tokens: Some(1),
+        stream: None,
+        stream_options: None,
+    };
+    let started = std::time::Instant::now();
+    let result = gateway::forward_upstream(&state.http, &channel.to_upstream(), &probe).await;
+    // Clamp to >= 1ms so `last_test_ms > 0` reliably means "has been tested".
+    let ms = (started.elapsed().as_millis() as i64).max(1);
+    let (error, detail) = match &result {
+        Ok(_) => (String::new(), format!("channel test ok in {ms}ms")),
+        Err(e) => (e.to_string(), format!("channel test failed in {ms}ms")),
+    };
+    state.store.record_channel_test(&id, ms, &error).await?;
+    state
+        .audit
+        .emit(AuditEvent::info("relay.channel_test", &who.email, &id, &detail));
+    Ok(redirect("/admin"))
+}
+
+/// A bare CSRF-token form body (delete / toggle / test buttons).
+#[derive(Debug, Deserialize)]
+pub struct CsrfOnlyForm {
+    #[serde(default)]
+    pub csrf_token: String,
+}
+
+// ===========================================================================
 // Rendering
 // ===========================================================================
 
@@ -151,34 +451,266 @@ async fn build_dashboard(state: &AppState, who: &Identity, csrf: &str) -> String
     let usage = state.store.usage_all_keys().await.unwrap_or_default();
     let stats = state.store.request_stats_all().await.unwrap_or_default();
     let cache_size = state.store.cache_size().await.unwrap_or(0);
+    let channels = state.store.list_channels().await.unwrap_or_default();
 
     let usage_by_id: HashMap<&str, &KeyUsage> =
         usage.iter().map(|u| (u.api_key_id.as_str(), u)).collect();
 
     let stat_grid = render_stats(&stats, cache_size);
+    let channel_table = render_channels(&channels, csrf);
+    let channel_create = render_channel_create(csrf);
     let key_rows = render_all_keys(&keys, &usage_by_id, csrf);
     let cache_admin = render_cache_admin(csrf);
 
     format!(
         r##"<div class="console__head">
   <h1>Relay Admin</h1>
-  <p class="sub">Estate-wide operator view for {email}. Every owner's keys, usage &amp; cost, and the shared response cache. <a href="/">Back to your console</a>.</p>
+  <p class="sub">Estate-wide operator view for {email}. Upstream channels, every owner's keys, usage &amp; cost, and the shared response cache. <a href="/">Back to your console</a>.</p>
 </div>
 {stat_grid}
+<section class="card">
+  <div class="card__head"><h2>Channels</h2></div>
+  <div class="card__body--list">{channel_table}</div>
+</section>
 <div class="layout">
   <section class="card">
     <div class="card__head"><h2>All API keys</h2></div>
     <div class="card__body--list">{key_rows}</div>
   </section>
   <div>
+    {channel_create}
     {cache_admin}
   </div>
 </div>"##,
         email = esc(&who.email),
         stat_grid = stat_grid,
+        channel_table = channel_table,
+        channel_create = channel_create,
         key_rows = key_rows,
         cache_admin = cache_admin,
     )
+}
+
+/// The channels table: routing facts (models, priority/weight), health (status pill, failure
+/// count, last test latency), and the per-row actions (edit / test / toggle / delete). The
+/// upstream api_key is MASKED — the plaintext never renders. All text is escaped.
+fn render_channels(channels: &[Channel], csrf: &str) -> String {
+    if channels.is_empty() {
+        return r##"<div class="empty">
+  <h3>No channels yet</h3>
+  <p>Requests are served by the env-configured upstream (or the offline stub). Create a channel to route per model with priority tiers, weighted random balancing, retry, and auto-ban.</p>
+</div>"##
+            .to_string();
+    }
+    let rows = channels
+        .iter()
+        .map(|c| {
+            let status = if c.enabled {
+                r#"<span class="pill pill-ok">enabled</span>"#.to_string()
+            } else if c.is_auto_banned() {
+                r#"<span class="pill pill-down">auto-banned</span>"#.to_string()
+            } else {
+                r#"<span class="pill">disabled</span>"#.to_string()
+            };
+            let last_test = if c.last_test_ms > 0 && c.last_error.is_empty() {
+                format!(r#"<span class="pill pill-ok">{} ms</span>"#, c.last_test_ms)
+            } else if c.last_test_ms > 0 {
+                format!(
+                    r#"<span class="pill pill-down" title="{err}">fail · {ms} ms</span>"#,
+                    err = esc(&c.last_error),
+                    ms = c.last_test_ms,
+                )
+            } else if !c.last_error.is_empty() {
+                format!(r#"<span class="pill pill-warn" title="{}">error</span>"#, esc(&c.last_error))
+            } else {
+                r#"<span class="muted">—</span>"#.to_string()
+            };
+            let toggle_label = if c.enabled { "Disable" } else { "Enable" };
+            format!(
+                r##"<tr>
+  <td><span class="strong">{name}</span><br><span class="key-item__meta"><code>{id}</code></span></td>
+  <td><code>{base_url}</code><br><span class="key-item__meta">key <code>{masked}</code></span></td>
+  <td>{models}</td>
+  <td>{priority} / {weight}</td>
+  <td>{status}<br><span class="key-item__meta">{failures} fails</span></td>
+  <td>{last_test}</td>
+  <td>
+    <a class="btn btn-ghost btn-sm" href="/admin/channels/{id}">Edit</a>
+    <form class="inline-form" method="post" action="/admin/channels/{id}/test">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <button class="btn btn-ghost btn-sm" type="submit">Test</button>
+    </form>
+    <form class="inline-form" method="post" action="/admin/channels/{id}/toggle">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <button class="btn btn-ghost btn-sm" type="submit">{toggle_label}</button>
+    </form>
+    <form class="inline-form" method="post" action="/admin/channels/{id}/delete" onsubmit="return confirm('Delete this channel? Traffic will fail over to the remaining channels.');">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <button class="btn btn-danger btn-sm" type="submit">Delete</button>
+    </form>
+  </td>
+</tr>"##,
+                name = esc(&c.name),
+                id = esc(&c.id),
+                base_url = esc(&c.base_url),
+                masked = esc(&mask_key(&c.api_key)),
+                models = esc(&c.models),
+                priority = c.priority,
+                weight = c.weight,
+                status = status,
+                failures = c.consecutive_failures,
+                last_test = last_test,
+                toggle_label = toggle_label,
+                csrf = esc(csrf),
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("");
+    format!(
+        r##"<table class="data">
+  <thead><tr><th>Channel</th><th>Upstream</th><th>Models</th><th>Prio / weight</th><th>Status</th><th>Last test</th><th></th></tr></thead>
+  <tbody>{rows}</tbody>
+</table>"##,
+        rows = rows,
+    )
+}
+
+/// The "create channel" card (CSRF-protected).
+fn render_channel_create(csrf: &str) -> String {
+    format!(
+        r##"<section class="card">
+  <div class="card__head"><h2>Create channel</h2></div>
+  <div class="card__body">
+    <form method="post" action="/admin/channels">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      {fields}
+      <div class="actions"><button class="btn btn-primary" type="submit">Create channel</button></div>
+    </form>
+  </div>
+</section>"##,
+        csrf = esc(csrf),
+        fields = channel_form_fields(None),
+    )
+}
+
+/// The edit page body for one channel (same field set as create; blank key keeps the stored one).
+fn render_channel_edit(channel: &Channel, csrf: &str) -> String {
+    format!(
+        r##"<div class="console__head">
+  <h1>Edit channel</h1>
+  <p class="sub">{name} · <code>{id}</code> · created {created}. <a href="/admin">Back to admin</a>.</p>
+</div>
+<section class="card">
+  <div class="card__head"><h2>Channel settings</h2></div>
+  <div class="card__body">
+    <form method="post" action="/admin/channels/{id}">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      {fields}
+      <div class="actions"><button class="btn btn-primary" type="submit">Save channel</button> <a class="btn btn-ghost" href="/admin">Cancel</a></div>
+    </form>
+  </div>
+</section>"##,
+        name = esc(&channel.name),
+        id = esc(&channel.id),
+        created = esc(&fmt_ts(channel.created_at)),
+        csrf = esc(csrf),
+        fields = channel_form_fields(Some(channel)),
+    )
+}
+
+/// The shared create/edit field set. `Some(channel)` prefills for edit (the api_key stays blank —
+/// the secret never renders); `None` renders the create defaults (enabled + auto-ban checked).
+fn channel_form_fields(channel: Option<&Channel>) -> String {
+    let (name, base_url, models, mapping, priority, weight, enabled, auto_ban, key_hint) =
+        match channel {
+            Some(c) => (
+                esc(&c.name),
+                esc(&c.base_url),
+                esc(&c.models),
+                esc(&c.model_mapping),
+                c.priority.to_string(),
+                c.weight.to_string(),
+                c.enabled,
+                c.auto_ban,
+                "leave blank to keep the stored key",
+            ),
+            None => (
+                String::new(),
+                String::new(),
+                String::new(),
+                String::new(),
+                "0".to_string(),
+                "0".to_string(),
+                true,
+                true,
+                "sent as Authorization: Bearer …",
+            ),
+        };
+    let checked = |b: bool| if b { " checked" } else { "" };
+    format!(
+        r##"<div class="field">
+        <label for="ch_name">Name</label>
+        <input type="text" id="ch_name" name="name" maxlength="100" value="{name}" placeholder="e.g. openai-primary" autocomplete="off" required>
+      </div>
+      <div class="field">
+        <label for="ch_base_url">Base URL</label>
+        <input type="url" id="ch_base_url" name="base_url" value="{base_url}" placeholder="https://api.openai.com" autocomplete="off" required>
+      </div>
+      <div class="field">
+        <label for="ch_api_key">API key</label>
+        <input type="password" id="ch_api_key" name="api_key" value="" placeholder="sk-…" autocomplete="off">
+        <p class="hint">{key_hint}</p>
+      </div>
+      <div class="field">
+        <label for="ch_models">Models</label>
+        <input type="text" id="ch_models" name="models" value="{models}" placeholder="gpt-4o,gpt-4o-mini" autocomplete="off">
+        <p class="hint">Comma-separated model names this channel serves.</p>
+      </div>
+      <div class="field">
+        <label for="ch_model_mapping">Model mapping</label>
+        <textarea id="ch_model_mapping" name="model_mapping" placeholder="gpt-4o=qwen-max">{mapping}</textarea>
+        <p class="hint">Optional <code>from=to</code> pairs (one per line or comma-separated) rewriting the requested model for this upstream.</p>
+      </div>
+      <div class="field">
+        <label for="ch_priority">Priority</label>
+        <input type="number" id="ch_priority" name="priority" step="1" value="{priority}" autocomplete="off">
+        <p class="hint">Higher tiers serve first; lower tiers are failover.</p>
+      </div>
+      <div class="field">
+        <label for="ch_weight">Weight</label>
+        <input type="number" id="ch_weight" name="weight" min="0" step="1" value="{weight}" autocomplete="off">
+        <p class="hint">Weighted-random share within a tier.</p>
+      </div>
+      <div class="field">
+        <label><input type="checkbox" name="enabled"{enabled_checked}> Enabled</label>
+      </div>
+      <div class="field">
+        <label><input type="checkbox" name="auto_ban"{auto_ban_checked}> Auto-ban after 3 consecutive failures</label>
+      </div>"##,
+        name = name,
+        base_url = base_url,
+        models = models,
+        mapping = mapping,
+        priority = priority,
+        weight = weight,
+        key_hint = key_hint,
+        enabled_checked = checked(enabled),
+        auto_ban_checked = checked(auto_ban),
+    )
+}
+
+/// Mask an upstream api_key for display: first/last 4 chars for long keys, dots for short ones,
+/// `(none)` when unset. The plaintext never renders in full.
+fn mask_key(key: &str) -> String {
+    let n = key.chars().count();
+    if key.is_empty() {
+        "(none)".to_string()
+    } else if n <= 8 {
+        "••••".to_string()
+    } else {
+        let tail: String = key.chars().skip(n - 4).collect();
+        format!("{}…{}", short(key, 4), tail)
+    }
 }
 
 fn render_stats(stats: &RequestStats, cache_size: i64) -> String {

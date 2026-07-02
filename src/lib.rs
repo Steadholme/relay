@@ -27,6 +27,7 @@ pub mod gateway;
 pub mod handlers;
 pub mod model;
 pub mod ratelimit;
+pub mod routing;
 pub mod store;
 
 use std::sync::Arc;
@@ -70,6 +71,15 @@ pub fn app(state: AppState) -> Router {
         .route("/admin", get(handlers::admin::index))
         .route("/admin/keys/{id}/budget", post(handlers::admin::set_budget))
         .route("/admin/cache/purge", post(handlers::admin::purge_cache))
+        // --- upstream channels (admin CRUD + toggle + test; all CSRF + audited) ---
+        .route("/admin/channels", post(handlers::admin::create_channel))
+        .route(
+            "/admin/channels/{id}",
+            get(handlers::admin::edit_channel).post(handlers::admin::update_channel),
+        )
+        .route("/admin/channels/{id}/delete", post(handlers::admin::delete_channel))
+        .route("/admin/channels/{id}/toggle", post(handlers::admin::toggle_channel))
+        .route("/admin/channels/{id}/test", post(handlers::admin::test_channel))
         // --- public OpenAI-compatible gateway (own bearer-key auth) ---
         .route("/v1/chat/completions", post(handlers::v1::chat_completions))
         .route("/v1/embeddings", post(handlers::v1::embeddings))

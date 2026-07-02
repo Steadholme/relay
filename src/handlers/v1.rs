@@ -14,6 +14,8 @@
 //! Every served request is logged (no prompt text) and emits a non-blocking `relay.request`
 //! audit event.
 
+use std::collections::HashSet;
+
 use axum::body::{Body, Bytes};
 use axum::extract::State;
 use axum::http::{header, HeaderMap, HeaderValue, StatusCode};
@@ -23,8 +25,9 @@ use futures_util::StreamExt;
 use serde_json::json;
 
 use crate::audit::AuditEvent;
-use crate::gateway::{self, ChatRequest, Completion, EmbeddingRequest};
-use crate::model::{ApiKey, CacheEntry, RequestLog};
+use crate::gateway::{self, ChatRequest, Completion, EmbeddingRequest, GatewayError};
+use crate::model::{ApiKey, CacheEntry, Channel, RequestLog, AUTO_BAN_THRESHOLD};
+use crate::routing;
 use crate::{now_secs, random_alnum, AppState};
 
 /// `POST /v1/chat/completions` — the audited, cached, rate-limited completion endpoint.
@@ -107,26 +110,36 @@ pub async fn chat_completions(
         return json_body(hit.response_body);
     }
 
-    // --- 5. miss: forward upstream, or serve the offline stub --------------
-    let completion = match &state.config.upstream {
-        Some(upstream) => match gateway::forward_upstream(&state.http, upstream, &req).await {
+    // --- 5. miss: forward via a channel, the env upstream, or the offline stub ---
+    // Channel mode is active as soon as ANY channels row exists; an empty table keeps the
+    // original env-upstream/stub path byte-identical.
+    let channels = load_channels(&state).await;
+    let completion = if !channels.is_empty() {
+        match channel_completion(&state, &key, &req, &channels).await {
             Ok(c) => c,
-            Err(e) => {
-                tracing::warn!(error = %e, "upstream forward failed");
-                state.audit.emit(AuditEvent::warning(
-                    "relay.upstream_error",
-                    &key.id,
-                    &req.model,
-                    "upstream forward failed",
-                ));
-                return error_response(
-                    StatusCode::BAD_GATEWAY,
-                    "upstream_error",
-                    "The configured upstream model gateway is unavailable.",
-                );
-            }
-        },
-        None => gateway::stub_completion(&req.model, &req.messages),
+            Err(resp) => return resp,
+        }
+    } else {
+        match &state.config.upstream {
+            Some(upstream) => match gateway::forward_upstream(&state.http, upstream, &req).await {
+                Ok(c) => c,
+                Err(e) => {
+                    tracing::warn!(error = %e, "upstream forward failed");
+                    state.audit.emit(AuditEvent::warning(
+                        "relay.upstream_error",
+                        &key.id,
+                        &req.model,
+                        "upstream forward failed",
+                    ));
+                    return error_response(
+                        StatusCode::BAD_GATEWAY,
+                        "upstream_error",
+                        "The configured upstream model gateway is unavailable.",
+                    );
+                }
+            },
+            None => gateway::stub_completion(&req.model, &req.messages),
+        }
     };
 
     // Cache the completion (first writer wins) so identical future prompts are served from cache.
@@ -226,30 +239,38 @@ pub async fn embeddings(
         );
     }
 
-    // --- 4. serve: forward upstream, or synthesize the offline stub --------
-    let embeddings = match &state.config.upstream {
-        Some(upstream) => {
-            match gateway::forward_upstream_embeddings(&state.http, upstream, &req.model, &inputs)
-                .await
-            {
-                Ok(e) => e,
-                Err(e) => {
-                    tracing::warn!(error = %e, "upstream embeddings forward failed");
-                    state.audit.emit(AuditEvent::warning(
-                        "relay.upstream_error",
-                        &key.id,
-                        &req.model,
-                        "upstream embeddings forward failed",
-                    ));
-                    return error_response(
-                        StatusCode::BAD_GATEWAY,
-                        "upstream_error",
-                        "The configured upstream model gateway is unavailable.",
-                    );
+    // --- 4. serve: forward via a channel, the env upstream, or the offline stub ---
+    let channels = load_channels(&state).await;
+    let embeddings = if !channels.is_empty() {
+        match channel_embeddings(&state, &key, &req.model, &inputs, &channels).await {
+            Ok(e) => e,
+            Err(resp) => return resp,
+        }
+    } else {
+        match &state.config.upstream {
+            Some(upstream) => {
+                match gateway::forward_upstream_embeddings(&state.http, upstream, &req.model, &inputs)
+                    .await
+                {
+                    Ok(e) => e,
+                    Err(e) => {
+                        tracing::warn!(error = %e, "upstream embeddings forward failed");
+                        state.audit.emit(AuditEvent::warning(
+                            "relay.upstream_error",
+                            &key.id,
+                            &req.model,
+                            "upstream embeddings forward failed",
+                        ));
+                        return error_response(
+                            StatusCode::BAD_GATEWAY,
+                            "upstream_error",
+                            "The configured upstream model gateway is unavailable.",
+                        );
+                    }
                 }
             }
+            None => gateway::stub_embeddings(&req.model, &inputs),
         }
-        None => gateway::stub_embeddings(&req.model, &inputs),
     };
 
     let prompt_hash = gateway::embedding_hash(&req.model, &inputs);
@@ -258,19 +279,32 @@ pub async fn embeddings(
 }
 
 /// `GET /v1/models` — list the models this gateway serves (public path; requires a valid key).
+/// With channel rows present, the list is the SORTED UNION of every enabled channel's models;
+/// with none, the original env-upstream / stub advertisement is unchanged.
 pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> Response {
     if let Err(resp) = authenticate(&state, &headers).await {
         return resp;
     }
     let created = now_secs();
-    let names: Vec<String> = match &state.config.upstream {
-        Some(u) if !u.advertised_models().is_empty() => u.advertised_models(),
-        // Stub mode (or an upstream with no rewrite map): advertise the synthetic chat + embeddings
-        // stub models.
-        _ => vec![
-            gateway::stub_model().to_string(),
-            gateway::embedding_stub_model().to_string(),
-        ],
+    let channels = load_channels(&state).await;
+    let names: Vec<String> = if !channels.is_empty() {
+        let mut set = std::collections::BTreeSet::new();
+        for channel in channels.iter().filter(|c| c.enabled) {
+            for model in channel.model_list() {
+                set.insert(model);
+            }
+        }
+        set.into_iter().collect()
+    } else {
+        match &state.config.upstream {
+            Some(u) if !u.advertised_models().is_empty() => u.advertised_models(),
+            // Stub mode (or an upstream with no rewrite map): advertise the synthetic chat +
+            // embeddings stub models.
+            _ => vec![
+                gateway::stub_model().to_string(),
+                gateway::embedding_stub_model().to_string(),
+            ],
+        }
     };
     let data: Vec<serde_json::Value> = names
         .iter()
@@ -284,6 +318,167 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
         })
         .collect();
     Json(json!({ "object": "list", "data": data })).into_response()
+}
+
+// ---------------------------------------------------------------------------
+// Channel routing (new-api scheme: priority tiers + weighted random + retry)
+// ---------------------------------------------------------------------------
+
+/// The full channel table. Channel mode is active when ANY row comes back; a store failure
+/// degrades (logged) to the empty list — i.e. the original env-upstream path — so a database
+/// hiccup never takes the gateway down (the same fail-open posture as the cache).
+async fn load_channels(state: &AppState) -> Vec<Channel> {
+    match state.store.list_channels().await {
+        Ok(v) => v,
+        Err(e) => {
+            tracing::warn!(error = %e, "channel list failed — falling back to env upstream path");
+            Vec::new()
+        }
+    }
+}
+
+/// Serve a NON-STREAMING chat completion through the channel table: select (priority tier +
+/// weighted random), apply the channel's model_mapping, forward, and on a retryable failure
+/// (5xx / timeout / connect error) exclude the channel and reselect, up to
+/// [`routing::MAX_ATTEMPTS`] attempts. Failures increment the channel's consecutive-failure
+/// counter (tripping the auto-ban); a success resets it.
+async fn channel_completion(
+    state: &AppState,
+    key: &ApiKey,
+    req: &ChatRequest,
+    channels: &[Channel],
+) -> Result<Completion, Response> {
+    let mut excluded: HashSet<String> = HashSet::new();
+    for _ in 0..routing::MAX_ATTEMPTS {
+        let Some(channel) =
+            routing::select_channel(channels, &req.model, &excluded, &mut rand::thread_rng())
+        else {
+            break;
+        };
+        match gateway::forward_upstream(&state.http, &channel.to_upstream(), req).await {
+            Ok(c) => {
+                channel_success(state, channel).await;
+                return Ok(c);
+            }
+            Err(e) => {
+                channel_failure(state, key, channel, &e).await;
+                if !e.is_retryable() {
+                    return Err(upstream_unavailable(state, key, &req.model));
+                }
+                excluded.insert(channel.id.clone());
+            }
+        }
+    }
+    Err(channels_exhausted(state, key, &req.model, &excluded))
+}
+
+/// Serve an embeddings request through the channel table — the same selection/retry pipeline as
+/// [`channel_completion`], forwarding to the channel's derived `/v1/embeddings` endpoint.
+async fn channel_embeddings(
+    state: &AppState,
+    key: &ApiKey,
+    model: &str,
+    inputs: &[String],
+    channels: &[Channel],
+) -> Result<gateway::Embeddings, Response> {
+    let mut excluded: HashSet<String> = HashSet::new();
+    for _ in 0..routing::MAX_ATTEMPTS {
+        let Some(channel) =
+            routing::select_channel(channels, model, &excluded, &mut rand::thread_rng())
+        else {
+            break;
+        };
+        let upstream = channel.to_upstream();
+        match gateway::forward_upstream_embeddings(&state.http, &upstream, model, inputs).await {
+            Ok(e) => {
+                channel_success(state, channel).await;
+                return Ok(e);
+            }
+            Err(e) => {
+                channel_failure(state, key, channel, &e).await;
+                if !e.is_retryable() {
+                    return Err(upstream_unavailable(state, key, model));
+                }
+                excluded.insert(channel.id.clone());
+            }
+        }
+    }
+    Err(channels_exhausted(state, key, model, &excluded))
+}
+
+/// Reset a channel's failure counter after a served request (best-effort; a store error only logs).
+async fn channel_success(state: &AppState, channel: &Channel) {
+    if let Err(e) = state.store.record_channel_success(&channel.id).await {
+        tracing::warn!(error = %e, channel = %channel.id, "channel success record failed");
+    }
+}
+
+/// Record one channel failure: bump `consecutive_failures` + stamp `last_error`, and when the
+/// channel opted into `auto_ban` and the counter reaches [`AUTO_BAN_THRESHOLD`], DISABLE it and
+/// emit the audit event — the new-api auto-ban, natively.
+async fn channel_failure(state: &AppState, key: &ApiKey, channel: &Channel, err: &GatewayError) {
+    tracing::warn!(error = %err, channel = %channel.id, "channel upstream failure");
+    let count = match state.store.record_channel_failure(&channel.id, &err.to_string()).await {
+        Ok(n) => n,
+        Err(e) => {
+            tracing::warn!(error = %e, channel = %channel.id, "channel failure record failed");
+            return;
+        }
+    };
+    if channel.auto_ban && count >= AUTO_BAN_THRESHOLD {
+        match state.store.set_channel_enabled(&channel.id, false).await {
+            Ok(_) => {
+                tracing::warn!(channel = %channel.id, failures = count, "channel auto-banned");
+                state.audit.emit(AuditEvent::warning(
+                    "relay.channel_autoban",
+                    &key.id,
+                    &channel.id,
+                    &format!("channel auto-disabled after {count} consecutive upstream failures"),
+                ));
+            }
+            Err(e) => tracing::warn!(error = %e, channel = %channel.id, "channel auto-ban failed"),
+        }
+    }
+}
+
+/// The terminal channel-mode failure: no candidate ever existed => `503 no_available_channel`
+/// (no enabled channel serves the model); otherwise every attempted channel failed => the same
+/// `502 upstream_error` envelope the env path returns.
+fn channels_exhausted(
+    state: &AppState,
+    key: &ApiKey,
+    model: &str,
+    excluded: &HashSet<String>,
+) -> Response {
+    if excluded.is_empty() {
+        state.audit.emit(AuditEvent::warning(
+            "relay.no_channel",
+            &key.id,
+            model,
+            "no enabled channel serves the requested model",
+        ));
+        return error_response(
+            StatusCode::SERVICE_UNAVAILABLE,
+            "no_available_channel",
+            &format!("No enabled channel serves model `{model}`."),
+        );
+    }
+    upstream_unavailable(state, key, model)
+}
+
+/// The shared `502 upstream_error` envelope + audit event (identical to the env-upstream path).
+fn upstream_unavailable(state: &AppState, key: &ApiKey, model: &str) -> Response {
+    state.audit.emit(AuditEvent::warning(
+        "relay.upstream_error",
+        &key.id,
+        model,
+        "upstream forward failed",
+    ));
+    error_response(
+        StatusCode::BAD_GATEWAY,
+        "upstream_error",
+        "The configured upstream model gateway is unavailable.",
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -462,6 +657,46 @@ async fn stream_completion(
     prompt_hash: &str,
 ) -> Response {
     let prompt_estimate = gateway::prompt_token_estimate(&req.messages);
+
+    // Channel mode: the stream picks a channel EXACTLY like the buffered path (priority tier +
+    // weighted random + retry on a pre-stream failure), then passes the SSE bytes through the
+    // same accounting tee. Once streaming begins the chosen channel is committed — a mid-stream
+    // failure can only end the body (the 200 is already on the wire), exactly as before.
+    let channels = load_channels(state).await;
+    if !channels.is_empty() {
+        let mut excluded: HashSet<String> = HashSet::new();
+        for _ in 0..routing::MAX_ATTEMPTS {
+            let Some(channel) =
+                routing::select_channel(&channels, &req.model, &excluded, &mut rand::thread_rng())
+            else {
+                break;
+            };
+            match gateway::forward_upstream_stream(&state.http, &channel.to_upstream(), req).await {
+                Ok(resp) => {
+                    channel_success(state, channel).await;
+                    let upstream_bytes =
+                        resp.bytes_stream().map(|r| r.map_err(std::io::Error::other));
+                    return stream_with_accounting(
+                        state,
+                        key,
+                        &req.model,
+                        prompt_hash,
+                        prompt_estimate,
+                        upstream_bytes,
+                    );
+                }
+                Err(e) => {
+                    channel_failure(state, key, channel, &e).await;
+                    if !e.is_retryable() {
+                        return upstream_unavailable(state, key, &req.model);
+                    }
+                    excluded.insert(channel.id.clone());
+                }
+            }
+        }
+        return channels_exhausted(state, key, &req.model, &excluded);
+    }
+
     match &state.config.upstream {
         Some(upstream) => match gateway::forward_upstream_stream(&state.http, upstream, req).await {
             Ok(resp) => {

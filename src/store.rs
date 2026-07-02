@@ -17,7 +17,7 @@ use async_trait::async_trait;
 use thiserror::Error;
 
 use crate::config::LOG_LIMIT;
-use crate::model::{ApiKey, CacheEntry, KeyUsage, PeriodUsage, RequestLog, RequestStats};
+use crate::model::{ApiKey, CacheEntry, Channel, KeyUsage, PeriodUsage, RequestLog, RequestStats};
 
 /// Storage failure surfaced to the handler layer (mapped to a 500 `server_error`).
 #[derive(Debug, Error)]
@@ -119,6 +119,44 @@ pub trait Store: Send + Sync {
     /// Purge only the cache rows produced by `owner_sub`'s keys — a cache row's `prompt_hash`
     /// appears in that owner's request log. Returns how many rows were removed.
     async fn clear_cache_by_owner(&self, owner_sub: &str) -> Result<u64, StoreError>;
+
+    // --- channels --------------------------------------------------------------
+    /// Every channel row (enabled AND disabled), highest priority first. An EMPTY result keeps the
+    /// gateway on the original env-upstream path — channels are purely additive.
+    async fn list_channels(&self) -> Result<Vec<Channel>, StoreError>;
+
+    /// Find one channel by id.
+    async fn find_channel(&self, id: &str) -> Result<Option<Channel>, StoreError>;
+
+    /// Insert a new channel row.
+    async fn create_channel(&self, channel: &Channel) -> Result<(), StoreError>;
+
+    /// Update a channel's OPERATOR-EDITED fields (name, base_url, api_key, models, model_mapping,
+    /// weight, priority, enabled, auto_ban) by id — the health counters (`consecutive_failures`,
+    /// `last_error`, `last_test_ms`) and `created_at` are owned by the runtime and untouched.
+    /// Returns whether a row changed.
+    async fn update_channel(&self, channel: &Channel) -> Result<bool, StoreError>;
+
+    /// Delete a channel by id. Returns whether a row was removed.
+    async fn delete_channel(&self, id: &str) -> Result<bool, StoreError>;
+
+    /// Enable/disable a channel. ENABLING also resets `consecutive_failures` (a fresh start after
+    /// an auto-ban or manual pause); disabling leaves the counter so the admin panel can tell an
+    /// auto-ban from a manual disable. Returns whether a row changed.
+    async fn set_channel_enabled(&self, id: &str, enabled: bool) -> Result<bool, StoreError>;
+
+    /// Record a successful upstream call through a channel: reset `consecutive_failures` and clear
+    /// `last_error`.
+    async fn record_channel_success(&self, id: &str) -> Result<(), StoreError>;
+
+    /// Record a failed upstream call through a channel: increment `consecutive_failures` and stamp
+    /// `last_error`. Returns the NEW consecutive-failure count (the auto-ban trip input); `0` when
+    /// the channel no longer exists.
+    async fn record_channel_failure(&self, id: &str, error: &str) -> Result<i64, StoreError>;
+
+    /// Record an admin "Test" outcome: the measured latency (ms) and the failure message (empty on
+    /// success).
+    async fn record_channel_test(&self, id: &str, ms: i64, error: &str) -> Result<(), StoreError>;
 }
 
 // --------------------------------------------------------------------------------------
@@ -132,6 +170,7 @@ pub struct InMemoryStore {
     api_keys: Mutex<Vec<ApiKey>>,
     request_log: Mutex<Vec<RequestLog>>,
     cache: Mutex<Vec<CacheEntry>>,
+    channels: Mutex<Vec<Channel>>,
 }
 
 impl InMemoryStore {
@@ -413,6 +452,109 @@ impl Store for InMemoryStore {
         cache.retain(|c| !hashes.contains(&c.prompt_hash));
         Ok((before - cache.len()) as u64)
     }
+
+    async fn list_channels(&self) -> Result<Vec<Channel>, StoreError> {
+        let mut v: Vec<Channel> = self
+            .channels
+            .lock()
+            .expect("channels lock poisoned")
+            .clone();
+        v.sort_by(|a, b| {
+            b.priority
+                .cmp(&a.priority)
+                .then_with(|| a.created_at.cmp(&b.created_at))
+                .then_with(|| a.id.cmp(&b.id))
+        });
+        Ok(v)
+    }
+
+    async fn find_channel(&self, id: &str) -> Result<Option<Channel>, StoreError> {
+        Ok(self
+            .channels
+            .lock()
+            .expect("channels lock poisoned")
+            .iter()
+            .find(|c| c.id == id)
+            .cloned())
+    }
+
+    async fn create_channel(&self, channel: &Channel) -> Result<(), StoreError> {
+        self.channels
+            .lock()
+            .expect("channels lock poisoned")
+            .push(channel.clone());
+        Ok(())
+    }
+
+    async fn update_channel(&self, channel: &Channel) -> Result<bool, StoreError> {
+        let mut channels = self.channels.lock().expect("channels lock poisoned");
+        match channels.iter_mut().find(|c| c.id == channel.id) {
+            Some(existing) => {
+                existing.name = channel.name.clone();
+                existing.base_url = channel.base_url.clone();
+                existing.api_key = channel.api_key.clone();
+                existing.models = channel.models.clone();
+                existing.model_mapping = channel.model_mapping.clone();
+                existing.weight = channel.weight;
+                existing.priority = channel.priority;
+                existing.enabled = channel.enabled;
+                existing.auto_ban = channel.auto_ban;
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn delete_channel(&self, id: &str) -> Result<bool, StoreError> {
+        let mut channels = self.channels.lock().expect("channels lock poisoned");
+        let before = channels.len();
+        channels.retain(|c| c.id != id);
+        Ok(channels.len() != before)
+    }
+
+    async fn set_channel_enabled(&self, id: &str, enabled: bool) -> Result<bool, StoreError> {
+        let mut channels = self.channels.lock().expect("channels lock poisoned");
+        match channels.iter_mut().find(|c| c.id == id) {
+            Some(c) => {
+                c.enabled = enabled;
+                if enabled {
+                    c.consecutive_failures = 0;
+                }
+                Ok(true)
+            }
+            None => Ok(false),
+        }
+    }
+
+    async fn record_channel_success(&self, id: &str) -> Result<(), StoreError> {
+        let mut channels = self.channels.lock().expect("channels lock poisoned");
+        if let Some(c) = channels.iter_mut().find(|c| c.id == id) {
+            c.consecutive_failures = 0;
+            c.last_error.clear();
+        }
+        Ok(())
+    }
+
+    async fn record_channel_failure(&self, id: &str, error: &str) -> Result<i64, StoreError> {
+        let mut channels = self.channels.lock().expect("channels lock poisoned");
+        match channels.iter_mut().find(|c| c.id == id) {
+            Some(c) => {
+                c.consecutive_failures += 1;
+                c.last_error = error.to_string();
+                Ok(c.consecutive_failures)
+            }
+            None => Ok(0),
+        }
+    }
+
+    async fn record_channel_test(&self, id: &str, ms: i64, error: &str) -> Result<(), StoreError> {
+        let mut channels = self.channels.lock().expect("channels lock poisoned");
+        if let Some(c) = channels.iter_mut().find(|c| c.id == id) {
+            c.last_test_ms = ms;
+            c.last_error = error.to_string();
+        }
+        Ok(())
+    }
 }
 
 // --------------------------------------------------------------------------------------
@@ -513,6 +655,29 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+
+        // Upstream channels (the new-api channel scheme). An EMPTY table keeps the gateway on the
+        // original env-upstream path, so existing deployments migrate with zero behavior change.
+        sqlx::query(
+            "CREATE TABLE IF NOT EXISTS channels (\
+                 id TEXT PRIMARY KEY, \
+                 name TEXT NOT NULL, \
+                 base_url TEXT NOT NULL, \
+                 api_key TEXT NOT NULL DEFAULT '', \
+                 models TEXT NOT NULL DEFAULT '', \
+                 model_mapping TEXT NOT NULL DEFAULT '', \
+                 weight BIGINT NOT NULL DEFAULT 0, \
+                 priority BIGINT NOT NULL DEFAULT 0, \
+                 enabled BOOLEAN NOT NULL DEFAULT TRUE, \
+                 auto_ban BOOLEAN NOT NULL DEFAULT TRUE, \
+                 consecutive_failures BIGINT NOT NULL DEFAULT 0, \
+                 last_error TEXT NOT NULL DEFAULT '', \
+                 last_test_ms BIGINT NOT NULL DEFAULT 0, \
+                 created_at BIGINT NOT NULL\
+             )",
+        )
+        .execute(&self.pool)
+        .await?;
         Ok(())
     }
 
@@ -526,6 +691,25 @@ impl PgStore {
             revoked_at: row.try_get("revoked_at")?,
             budget_tokens: row.try_get("budget_tokens")?,
             budget_usd: row.try_get("budget_usd")?,
+        })
+    }
+
+    fn channel_from_row(row: &PgRow) -> Result<Channel, sqlx::Error> {
+        Ok(Channel {
+            id: row.try_get("id")?,
+            name: row.try_get("name")?,
+            base_url: row.try_get("base_url")?,
+            api_key: row.try_get("api_key")?,
+            models: row.try_get("models")?,
+            model_mapping: row.try_get("model_mapping")?,
+            weight: row.try_get("weight")?,
+            priority: row.try_get("priority")?,
+            enabled: row.try_get("enabled")?,
+            auto_ban: row.try_get("auto_ban")?,
+            consecutive_failures: row.try_get("consecutive_failures")?,
+            last_error: row.try_get("last_error")?,
+            last_test_ms: row.try_get("last_test_ms")?,
+            created_at: row.try_get("created_at")?,
         })
     }
 
@@ -948,6 +1132,151 @@ impl Store for PgStore {
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(result.rows_affected())
     }
+
+    async fn list_channels(&self) -> Result<Vec<Channel>, StoreError> {
+        let rows = sqlx::query(
+            "SELECT id, name, base_url, api_key, models, model_mapping, weight, priority, \
+                    enabled, auto_ban, consecutive_failures, last_error, last_test_ms, created_at \
+             FROM channels ORDER BY priority DESC, created_at ASC, id ASC",
+        )
+        .fetch_all(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(Self::channel_from_row)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn find_channel(&self, id: &str) -> Result<Option<Channel>, StoreError> {
+        let row = sqlx::query(
+            "SELECT id, name, base_url, api_key, models, model_mapping, weight, priority, \
+                    enabled, auto_ban, consecutive_failures, last_error, last_test_ms, created_at \
+             FROM channels WHERE id = $1",
+        )
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        match row {
+            Some(r) => Ok(Some(
+                Self::channel_from_row(&r).map_err(|e| StoreError::Backend(e.to_string()))?,
+            )),
+            None => Ok(None),
+        }
+    }
+
+    async fn create_channel(&self, channel: &Channel) -> Result<(), StoreError> {
+        sqlx::query(
+            "INSERT INTO channels \
+                 (id, name, base_url, api_key, models, model_mapping, weight, priority, \
+                  enabled, auto_ban, consecutive_failures, last_error, last_test_ms, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14)",
+        )
+        .bind(&channel.id)
+        .bind(&channel.name)
+        .bind(&channel.base_url)
+        .bind(&channel.api_key)
+        .bind(&channel.models)
+        .bind(&channel.model_mapping)
+        .bind(channel.weight)
+        .bind(channel.priority)
+        .bind(channel.enabled)
+        .bind(channel.auto_ban)
+        .bind(channel.consecutive_failures)
+        .bind(&channel.last_error)
+        .bind(channel.last_test_ms)
+        .bind(channel.created_at)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn update_channel(&self, channel: &Channel) -> Result<bool, StoreError> {
+        let result = sqlx::query(
+            "UPDATE channels SET name = $1, base_url = $2, api_key = $3, models = $4, \
+                 model_mapping = $5, weight = $6, priority = $7, enabled = $8, auto_ban = $9 \
+             WHERE id = $10",
+        )
+        .bind(&channel.name)
+        .bind(&channel.base_url)
+        .bind(&channel.api_key)
+        .bind(&channel.models)
+        .bind(&channel.model_mapping)
+        .bind(channel.weight)
+        .bind(channel.priority)
+        .bind(channel.enabled)
+        .bind(channel.auto_ban)
+        .bind(&channel.id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn delete_channel(&self, id: &str) -> Result<bool, StoreError> {
+        let result = sqlx::query("DELETE FROM channels WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn set_channel_enabled(&self, id: &str, enabled: bool) -> Result<bool, StoreError> {
+        // Enabling resets the failure counter (a fresh start); disabling preserves it so the
+        // admin panel can distinguish an auto-ban from a manual pause.
+        let result = sqlx::query(
+            "UPDATE channels SET enabled = $1, \
+                 consecutive_failures = CASE WHEN $1 THEN 0 ELSE consecutive_failures END \
+             WHERE id = $2",
+        )
+        .bind(enabled)
+        .bind(id)
+        .execute(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(result.rows_affected() > 0)
+    }
+
+    async fn record_channel_success(&self, id: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE channels SET consecutive_failures = 0, last_error = '' WHERE id = $1")
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
+
+    async fn record_channel_failure(&self, id: &str, error: &str) -> Result<i64, StoreError> {
+        let row = sqlx::query(
+            "UPDATE channels SET consecutive_failures = consecutive_failures + 1, last_error = $1 \
+             WHERE id = $2 RETURNING consecutive_failures",
+        )
+        .bind(error)
+        .bind(id)
+        .fetch_optional(&self.pool)
+        .await
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        match row {
+            Some(r) => r
+                .try_get("consecutive_failures")
+                .map_err(|e| StoreError::Backend(e.to_string())),
+            None => Ok(0),
+        }
+    }
+
+    async fn record_channel_test(&self, id: &str, ms: i64, error: &str) -> Result<(), StoreError> {
+        sqlx::query("UPDATE channels SET last_test_ms = $1, last_error = $2 WHERE id = $3")
+            .bind(ms)
+            .bind(error)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
+    }
 }
 
 #[cfg(test)]
@@ -1147,6 +1476,105 @@ mod tests {
         // Purge-all removes the remainder and reports the count.
         assert_eq!(store.clear_cache_all().await.unwrap(), 1);
         assert_eq!(store.cache_size().await.unwrap(), 0);
+    }
+
+    fn channel(id: &str, priority: i64) -> Channel {
+        Channel {
+            id: id.to_string(),
+            name: format!("name-{id}"),
+            base_url: "http://upstream".to_string(),
+            api_key: "sk-secret".to_string(),
+            models: "m1,m2".to_string(),
+            model_mapping: String::new(),
+            weight: 5,
+            priority,
+            enabled: true,
+            auto_ban: true,
+            consecutive_failures: 0,
+            last_error: String::new(),
+            last_test_ms: 0,
+            created_at: 1,
+        }
+    }
+
+    #[tokio::test]
+    async fn channel_crud_roundtrip() {
+        let store = InMemoryStore::new();
+        assert!(store.list_channels().await.unwrap().is_empty());
+        store.create_channel(&channel("ch_a", 0)).await.unwrap();
+        store.create_channel(&channel("ch_b", 10)).await.unwrap();
+
+        // Listed highest priority first.
+        let listed = store.list_channels().await.unwrap();
+        assert_eq!(listed.len(), 2);
+        assert_eq!(listed[0].id, "ch_b");
+        assert_eq!(listed[1].id, "ch_a");
+
+        // Find + update the operator fields (health counters untouched).
+        let mut edited = store.find_channel("ch_a").await.unwrap().unwrap();
+        edited.name = "renamed".to_string();
+        edited.models = "m9".to_string();
+        edited.priority = 99;
+        edited.consecutive_failures = 42; // must NOT land — runtime-owned
+        assert!(store.update_channel(&edited).await.unwrap());
+        let after = store.find_channel("ch_a").await.unwrap().unwrap();
+        assert_eq!(after.name, "renamed");
+        assert_eq!(after.models, "m9");
+        assert_eq!(after.priority, 99);
+        assert_eq!(after.consecutive_failures, 0, "update must not touch the failure counter");
+
+        // Updating / deleting a missing id reports no change.
+        assert!(!store.update_channel(&channel("ch_missing", 0)).await.unwrap());
+        assert!(!store.delete_channel("ch_missing").await.unwrap());
+        assert!(store.delete_channel("ch_b").await.unwrap());
+        assert_eq!(store.list_channels().await.unwrap().len(), 1);
+    }
+
+    #[tokio::test]
+    async fn channel_failure_success_and_toggle_counters() {
+        let store = InMemoryStore::new();
+        store.create_channel(&channel("ch_a", 0)).await.unwrap();
+
+        // Failures increment and stamp last_error; the new count is returned.
+        assert_eq!(store.record_channel_failure("ch_a", "boom 1").await.unwrap(), 1);
+        assert_eq!(store.record_channel_failure("ch_a", "boom 2").await.unwrap(), 2);
+        let c = store.find_channel("ch_a").await.unwrap().unwrap();
+        assert_eq!(c.consecutive_failures, 2);
+        assert_eq!(c.last_error, "boom 2");
+        // A missing channel reports 0 (never trips a ban).
+        assert_eq!(store.record_channel_failure("ch_nope", "x").await.unwrap(), 0);
+
+        // Success resets the counter and clears the error.
+        store.record_channel_success("ch_a").await.unwrap();
+        let c = store.find_channel("ch_a").await.unwrap().unwrap();
+        assert_eq!(c.consecutive_failures, 0);
+        assert!(c.last_error.is_empty());
+
+        // Disable preserves the counter; re-enable resets it.
+        store.record_channel_failure("ch_a", "boom").await.unwrap();
+        assert!(store.set_channel_enabled("ch_a", false).await.unwrap());
+        let c = store.find_channel("ch_a").await.unwrap().unwrap();
+        assert!(!c.enabled);
+        assert_eq!(c.consecutive_failures, 1);
+        assert!(store.set_channel_enabled("ch_a", true).await.unwrap());
+        let c = store.find_channel("ch_a").await.unwrap().unwrap();
+        assert!(c.enabled);
+        assert_eq!(c.consecutive_failures, 0, "re-enabling is a fresh start");
+        assert!(!store.set_channel_enabled("ch_nope", true).await.unwrap());
+    }
+
+    #[tokio::test]
+    async fn channel_test_result_recorded() {
+        let store = InMemoryStore::new();
+        store.create_channel(&channel("ch_a", 0)).await.unwrap();
+        store.record_channel_test("ch_a", 123, "").await.unwrap();
+        let c = store.find_channel("ch_a").await.unwrap().unwrap();
+        assert_eq!(c.last_test_ms, 123);
+        assert!(c.last_error.is_empty());
+        store.record_channel_test("ch_a", 45, "connect refused").await.unwrap();
+        let c = store.find_channel("ch_a").await.unwrap().unwrap();
+        assert_eq!(c.last_test_ms, 45);
+        assert_eq!(c.last_error, "connect refused");
     }
 
     #[tokio::test]

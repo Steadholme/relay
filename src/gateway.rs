@@ -61,8 +61,24 @@ pub struct Completion {
 /// Upstream forwarding failure (surfaced by the handler as a `502`).
 #[derive(Debug, thiserror::Error)]
 pub enum GatewayError {
+    /// Transport-level failure: connect error, timeout, or an unreadable/invalid response body.
     #[error("upstream request failed: {0}")]
     Upstream(String),
+    /// The upstream answered with a non-2xx HTTP status (`detail` is a capped body excerpt).
+    #[error("upstream returned {status}: {detail}")]
+    Status { status: u16, detail: String },
+}
+
+impl GatewayError {
+    /// Whether a DIFFERENT channel may succeed where this one failed — the channel-retry gate:
+    /// 5xx, timeout, and connect/transport errors are retryable; a 4xx is the request's own fault
+    /// (or a misconfigured key) and retrying another channel with the same request won't help.
+    pub fn is_retryable(&self) -> bool {
+        match self {
+            GatewayError::Upstream(_) => true,
+            GatewayError::Status { status, .. } => *status >= 500,
+        }
+    }
 }
 
 /// Deterministic cache key: lowercase-hex SHA-256 of the model, the sampling parameters
@@ -196,10 +212,10 @@ pub async fn forward_upstream(
         .await
         .map_err(|e| GatewayError::Upstream(e.to_string()))?;
     if !status.is_success() {
-        return Err(GatewayError::Upstream(format!(
-            "upstream returned {status}: {}",
-            text.chars().take(200).collect::<String>()
-        )));
+        return Err(GatewayError::Status {
+            status: status.as_u16(),
+            detail: text.chars().take(200).collect(),
+        });
     }
 
     // Pull token counts out of the upstream usage block when present; otherwise estimate.
@@ -366,10 +382,10 @@ pub async fn forward_upstream_embeddings(
         .await
         .map_err(|e| GatewayError::Upstream(e.to_string()))?;
     if !status.is_success() {
-        return Err(GatewayError::Upstream(format!(
-            "upstream returned {status}: {}",
-            text.chars().take(200).collect::<String>()
-        )));
+        return Err(GatewayError::Status {
+            status: status.as_u16(),
+            detail: text.chars().take(200).collect(),
+        });
     }
 
     let prompt_tokens = match serde_json::from_str::<serde_json::Value>(&text) {
@@ -594,10 +610,10 @@ pub async fn forward_upstream_stream(
     let status = resp.status();
     if !status.is_success() {
         let text = resp.text().await.unwrap_or_default();
-        return Err(GatewayError::Upstream(format!(
-            "upstream returned {status}: {}",
-            text.chars().take(200).collect::<String>()
-        )));
+        return Err(GatewayError::Status {
+            status: status.as_u16(),
+            detail: text.chars().take(200).collect(),
+        });
     }
     Ok(resp)
 }
