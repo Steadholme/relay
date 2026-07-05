@@ -165,14 +165,16 @@ fn render_model_row(row: &CatalogRow, ratios: &[GroupRatio]) -> String {
         r#"<span class="pill pill-warn">0 channels</span>"#.to_string()
     };
     let details = render_cost_details(row, ratios);
+    let copy_icon = odyssey::icons::icon("copy");
     format!(
         r##"<tr>
-  <td><code class="mono">{model}</code><button class="copy-btn" type="button" data-copy="{model_attr}" aria-label="Copy model id">⧉</button> {alias_pills}</td>
+  <td><code class="mono">{model}</code><button class="copy-btn" type="button" data-copy="{model_attr}" aria-label="Copy model id">{copy_icon}</button> {alias_pills}</td>
   <td>{formats}</td><td class="num">{prompt}</td><td class="num">{completion}</td><td>{availability}</td>
 </tr>
 <tr class="catalog__detail"><td colspan="5">{details}</td></tr>"##,
         model = esc(&row.model),
         model_attr = esc(&row.model),
+        copy_icon = copy_icon,
         alias_pills = alias_pills,
         formats = formats,
         prompt = prompt,

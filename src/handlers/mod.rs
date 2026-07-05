@@ -5,9 +5,9 @@
 //!   hit-rate, upstream status.
 //! - [`v1`] — the OpenAI-compatible gateway (`/v1/...`) with Relay's OWN bearer-key auth.
 //!
-//! The shared design tokens / CSS are embedded (via `include_str!`) and inlined into every console
-//! page, matching the HOLDFAST enterprise brand. All producer-supplied text (key names) is
-//! HTML-escaped on render — the console injects NO raw HTML.
+//! Odyssey canonical CSS plus Relay service CSS are embedded and inlined into every console page,
+//! matching the HOLDFAST enterprise brand. All producer-supplied text (key names) is HTML-escaped
+//! on render — the console injects NO raw HTML.
 
 pub mod admin;
 pub mod assets;
@@ -18,12 +18,28 @@ pub mod models;
 pub mod playground;
 pub mod v1;
 
+use std::sync::OnceLock;
+
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 
+/// Relay-only CSS layered after Odyssey's canonical font, tokens, and components.
+pub const SERVICE_CSS: &str = include_str!("../../static/service.css");
+
+static APP_CSS: OnceLock<String> = OnceLock::new();
+
 /// Embedded design system, inlined into each rendered page's `<style>`.
-pub const APP_CSS: &str = include_str!("../../static/app.css");
+pub fn app_css() -> &'static str {
+    APP_CSS
+        .get_or_init(|| {
+            let mut css = String::with_capacity(odyssey::APP_CSS.len() + SERVICE_CSS.len());
+            css.push_str(odyssey::APP_CSS);
+            css.push_str(SERVICE_CSS);
+            css
+        })
+        .as_str()
+}
 
 /// Embedded progressive-enhancement script, inlined into each rendered page's `<script>`. It is
 /// PURELY additive: every surface works with it stripped (the original form routes still POST). It
@@ -97,7 +113,7 @@ pub fn short(s: &str, n: usize) -> String {
 /// the signed-in identity (shown when known), `body` the already-escaped main content HTML.
 pub fn page(section: Section, title: &str, email: Option<&str>, body: &str) -> String {
     PAGE_HTML
-        .replace("{{CSS}}", APP_CSS)
+        .replace("{{CSS}}", app_css())
         .replace("{{ICON}}", APP_ICON_SVG)
         .replace("{{TITLE}}", &esc(title))
         .replace("{{NAV}}", &nav(section))
@@ -241,7 +257,7 @@ pub fn render_error(
     email: Option<&str>,
 ) -> (StatusCode, Html<String>) {
     let body = ERROR_HTML
-        .replace("{{CSS}}", APP_CSS)
+        .replace("{{CSS}}", app_css())
         .replace("{{ICON}}", APP_ICON_SVG)
         .replace("{{NAV}}", &nav(Section::Console))
         .replace("{{USERBOX}}", &userbox(email))

@@ -481,13 +481,20 @@ fn render_playground(
     view: &PlaygroundView,
     result: Option<&RunResult>,
 ) -> String {
-    let key_options = render_key_options(keys, selected_key);
-    let model_options = render_model_options(models, &view.model);
+    let key_options = key_select_options(keys);
+    let key_option_refs = key_options
+        .iter()
+        .map(|(value, label)| (value.as_str(), label.as_str()))
+        .collect::<Vec<_>>();
+    let model_options = model_select_options(models);
+    let model_option_refs = model_options
+        .iter()
+        .map(|(value, label)| (value.as_str(), label.as_str()))
+        .collect::<Vec<_>>();
     let transcript_json = result
         .map(|r| r.transcript_json.as_str())
         .unwrap_or(view.transcript_json.as_str());
     let messages = render_messages(view, result);
-    let stream_checked = if view.stream { " checked" } else { "" };
     let temperature = if view.temperature.trim().is_empty() {
         "0.7"
     } else {
@@ -498,6 +505,42 @@ fn render_playground(
     } else {
         view.max_tokens.trim()
     };
+    let selected_key = selected_key.trim();
+    let selected_model = view.model.trim();
+    let key_field = odyssey::field(
+        "API key",
+        odyssey::select(
+            "key_id",
+            &key_option_refs,
+            (!selected_key.is_empty()).then_some(selected_key),
+        ),
+    );
+    let model_field = odyssey::field(
+        "Model",
+        odyssey::select(
+            "model",
+            &model_option_refs,
+            (!selected_model.is_empty()).then_some(selected_model),
+        ),
+    );
+    let temperature_field = odyssey::range_field(
+        "Temperature",
+        "temperature",
+        "0",
+        "2",
+        "0.1",
+        temperature,
+        true,
+    );
+    let max_tokens_field = odyssey::field(
+        "Max tokens",
+        odyssey::number_input("max_tokens", "1", "32768", max_tokens),
+    );
+    let stream_field = odyssey::checkbox_field("stream", "Stream", view.stream);
+    let system_field = odyssey::field(
+        "System prompt",
+        odyssey::textarea("system", 3, &view.system),
+    );
     format!(
         r##"<div class="console__head">
   <h1>Playground</h1>
@@ -507,12 +550,12 @@ fn render_playground(
   <input type="hidden" name="csrf_token" value="{csrf}">
   <input type="hidden" name="transcript" id="pg-transcript" value="{transcript}">
   <aside class="pg__params card">
-    <label class="field">API key<select name="key_id">{key_options}</select></label>
-    <label class="field">Model<select name="model">{model_options}</select></label>
-    <label class="field">Temperature<input type="range" name="temperature" min="0" max="2" step="0.1" value="{temperature}"><output class="pg__out">{temperature}</output></label>
-    <label class="field">Max tokens<input type="number" name="max_tokens" min="1" max="32768" value="{max_tokens}"></label>
-    <label class="field field--check"><input type="checkbox" name="stream" value="1"{stream_checked}>Stream</label>
-    <label class="field">System prompt<textarea name="system" rows="3">{system}</textarea></label>
+    {key_field}
+    {model_field}
+    {temperature_field}
+    {max_tokens_field}
+    {stream_field}
+    {system_field}
   </aside>
   <section class="pg__main card">
     <div class="pg__msgs" id="pg-msgs">{messages}</div>
@@ -522,24 +565,23 @@ fn render_playground(
 </form></div>"##,
         csrf = esc(csrf),
         transcript = esc(transcript_json),
-        key_options = key_options,
-        model_options = model_options,
-        temperature = esc(temperature),
-        max_tokens = esc(max_tokens),
-        stream_checked = stream_checked,
-        system = esc(&view.system),
+        key_field = key_field,
+        model_field = model_field,
+        temperature_field = temperature_field,
+        max_tokens_field = max_tokens_field,
+        stream_field = stream_field,
+        system_field = system_field,
         messages = messages,
         prompt = esc(&view.prompt),
     )
 }
 
-fn render_key_options(keys: &[ApiKey], selected: &str) -> String {
+fn key_select_options(keys: &[ApiKey]) -> Vec<(String, String)> {
     if keys.is_empty() {
-        return r#"<option value="">No active keys</option>"#.to_string();
+        return vec![("".to_string(), "No active keys".to_string())];
     }
     keys.iter()
         .map(|key| {
-            let sel = if key.id == selected { " selected" } else { "" };
             let group = if key.group.is_empty() {
                 "any"
             } else {
@@ -550,35 +592,22 @@ fn render_key_options(keys: &[ApiKey], selected: &str) -> String {
             } else {
                 String::new()
             };
-            format!(
-                r#"<option value="{id}"{sel}>{name} · group {group}{quota}</option>"#,
-                id = esc(&key.id),
-                sel = sel,
-                name = esc(&key.name),
-                group = esc(group),
-                quota = esc(&quota),
+            (
+                key.id.clone(),
+                format!("{} · group {}{}", key.name, group, quota),
             )
         })
-        .collect::<Vec<_>>()
-        .join("")
+        .collect()
 }
 
-fn render_model_options(models: &[String], selected: &str) -> String {
+fn model_select_options(models: &[String]) -> Vec<(String, String)> {
     if models.is_empty() {
-        return r#"<option value="">No models</option>"#.to_string();
+        return vec![("".to_string(), "No models".to_string())];
     }
     models
         .iter()
-        .map(|model| {
-            let sel = if model == selected { " selected" } else { "" };
-            format!(
-                r#"<option value="{model}"{sel}>{model}</option>"#,
-                model = esc(model),
-                sel = sel
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("")
+        .map(|model| (model.clone(), model.clone()))
+        .collect()
 }
 
 fn render_messages(view: &PlaygroundView, result: Option<&RunResult>) -> String {

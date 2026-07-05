@@ -387,79 +387,83 @@ async fn build_dashboard(
         ),
     };
 
+    let main_col = odyssey::raw(format!(
+        r##"<section class="card">
+  <div class="card__head"><h2>Recent requests</h2></div>
+  <div class="card__body--list">{log_table}</div>
+</section>
+<section class="card">
+  <div class="card__head"><h2>Usage &amp; cost</h2></div>
+  <div class="card__body--list">{usage_table}</div>
+</section>"##,
+        log_table = log_table,
+        usage_table = usage_table,
+    ));
+    let side_col = odyssey::raw(format!(
+        r##"{wallet}
+<section class="card">
+  <div class="card__head"><h2>Your API keys</h2></div>
+  <div class="card__body">
+    <ul class="key-list">{key_list}</ul>
+  </div>
+</section>
+<section class="card">
+  <div class="card__head"><h2>Create key</h2></div>
+  <div class="card__body">
+    <form method="post" action="/keys">
+      <input type="hidden" name="csrf_token" value="{csrf}">
+      <div class="field">
+        <label for="name">Key name</label>
+        <input type="text" id="name" name="name" maxlength="100" placeholder="e.g. grimoire" autocomplete="off" required>
+      </div>
+      <div class="field">
+        <label for="group">Token group <span class="key-item__meta">(optional)</span></label>
+        <input type="text" id="group" name="group" maxlength="64" placeholder="blank = any channel" autocomplete="off">
+        <p class="hint">Restrict this key to channels in the same group. Blank = unrestricted.</p>
+      </div>
+      <div class="field">
+        <label for="quota">Spend cap <span class="key-item__meta">(µ$, optional)</span></label>
+        <input type="number" id="quota" name="quota" min="0" step="1" placeholder="blank = unlimited" autocomplete="off">
+        <p class="hint">Per-token lifetime cap in micro-USD (1 000 000 = $1). Blank = unlimited.</p>
+      </div>
+      <div class="field">
+        <label for="expires_days">Expires in <span class="key-item__meta">(days, optional)</span></label>
+        <input type="number" id="expires_days" name="expires_days" min="0" step="1" placeholder="blank = never" autocomplete="off">
+        <p class="hint">Auto-expire this key after N days. Blank = never expires.</p>
+      </div>
+      <div class="actions"><button class="btn btn-primary" type="submit">Create key</button></div>
+    </form>
+  </div>
+</section>
+<section class="card">
+  <div class="card__head"><h2>Upstream</h2></div>
+  <div class="card__body">
+    <p class="upstream-line"><span class="upstream-line__label">Target</span> <code>{upstream}</code></p>
+    <p class="muted">{model_hint}</p>
+  </div>
+</section>"##,
+        wallet = wallet,
+        key_list = key_list,
+        csrf = esc(csrf),
+        upstream = upstream,
+        model_hint = model_hint,
+    ));
+    let layout = odyssey::layout_split(main_col, side_col);
+
     format!(
         r##"<div class="console__head">
   <h1>Relay</h1>
   <p class="sub">Sovereign OpenAI-compatible LLM gateway for {email}. Call <code>POST /v1/chat/completions</code> with one of your keys as <code>Authorization: Bearer …</code>.</p>
 </div>
-	{banner}
-	{stat_grid}
-	{analytics_panel}
-	<div class="layout">
-  <section class="card">
-    <div class="card__head"><h2>Recent requests</h2></div>
-    <div class="card__body--list">{log_table}</div>
-  </section>
-  <section class="card">
-    <div class="card__head"><h2>Usage &amp; cost</h2></div>
-    <div class="card__body--list">{usage_table}</div>
-  </section>
-  <div>
-    {wallet}
-    <section class="card">
-      <div class="card__head"><h2>Your API keys</h2></div>
-      <div class="card__body">
-        <ul class="key-list">{key_list}</ul>
-      </div>
-    </section>
-    <section class="card">
-      <div class="card__head"><h2>Create key</h2></div>
-      <div class="card__body">
-        <form method="post" action="/keys">
-          <input type="hidden" name="csrf_token" value="{csrf}">
-          <div class="field">
-            <label for="name">Key name</label>
-            <input type="text" id="name" name="name" maxlength="100" placeholder="e.g. grimoire" autocomplete="off" required>
-          </div>
-          <div class="field">
-            <label for="group">Token group <span class="key-item__meta">(optional)</span></label>
-            <input type="text" id="group" name="group" maxlength="64" placeholder="blank = any channel" autocomplete="off">
-            <p class="hint">Restrict this key to channels in the same group. Blank = unrestricted.</p>
-          </div>
-          <div class="field">
-            <label for="quota">Spend cap <span class="key-item__meta">(µ$, optional)</span></label>
-            <input type="number" id="quota" name="quota" min="0" step="1" placeholder="blank = unlimited" autocomplete="off">
-            <p class="hint">Per-token lifetime cap in micro-USD (1 000 000 = $1). Blank = unlimited.</p>
-          </div>
-          <div class="field">
-            <label for="expires_days">Expires in <span class="key-item__meta">(days, optional)</span></label>
-            <input type="number" id="expires_days" name="expires_days" min="0" step="1" placeholder="blank = never" autocomplete="off">
-            <p class="hint">Auto-expire this key after N days. Blank = never expires.</p>
-          </div>
-          <div class="actions"><button class="btn btn-primary" type="submit">Create key</button></div>
-        </form>
-      </div>
-    </section>
-    <section class="card">
-      <div class="card__head"><h2>Upstream</h2></div>
-      <div class="card__body">
-        <p class="upstream-line"><span class="upstream-line__label">Target</span> <code>{upstream}</code></p>
-        <p class="muted">{model_hint}</p>
-      </div>
-    </section>
-  </div>
-</div>"##,
+		{banner}
+		{stat_grid}
+		{analytics_panel}
+		{layout}"##,
         email = esc(&who.email),
         banner = banner,
         stat_grid = stat_grid,
         analytics_panel = analytics_panel,
-        log_table = log_table,
-        usage_table = usage_table,
-        key_list = key_list,
-        wallet = wallet,
-        csrf = esc(csrf),
-        upstream = upstream,
-        model_hint = model_hint,
+        layout = layout,
     )
 }
 

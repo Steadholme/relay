@@ -14,6 +14,8 @@ name = "relay"
 path = "src/main.rs"
 
 [dependencies]
+# Vendored Odyssey UI helpers + canonical CSS for server-rendered console surfaces.
+odyssey = { path = "crates/odyssey" }
 # HTTP framework (shared with keystone/loom/cellar/sanctum): State/Path/Form/Json extractors,
 # server-rendered HTML for the SSO console, typed JSON responses for the /v1 gateway.
 axum = "0.8"
