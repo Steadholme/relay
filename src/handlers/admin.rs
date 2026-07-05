@@ -30,9 +30,12 @@ use crate::config::DAY_SECS;
 use crate::error::AppError;
 use crate::gateway::{self, ChatMessage, ChatRequest};
 use crate::handlers::assets;
+use crate::handlers::dashboard::{self, RankRow};
 use crate::handlers::v1::window_secs;
-use crate::handlers::{esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect, short};
-use crate::model::{ApiKey, Channel, DailyCost, KeyUsage, ModelPrice, ModelUsage, RequestStats};
+use crate::handlers::{
+    esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect, short, Section,
+};
+use crate::model::{ApiKey, Channel, KeyUsage, ModelPrice, ModelUsage, OwnerUsage};
 use crate::{now_secs, random_alnum, AppState};
 
 // ===========================================================================
@@ -47,7 +50,7 @@ pub async fn index(
     auth::require_admin(&headers)?;
     let who = auth::identity(&headers);
     let csrf = auth::new_csrf_token();
-    Ok(render(&state, &who, &csrf, &q.window).await)
+    Ok(render(&state, &who, &csrf, &q.window, &q.chart).await)
 }
 
 /// The `?window=` selector for the Usage panel (`24h` | `7d` | `30d`; default `30d`). Also drives
@@ -56,6 +59,8 @@ pub async fn index(
 pub struct AdminQuery {
     #[serde(default)]
     pub window: String,
+    #[serde(default)]
+    pub chart: String,
 }
 
 // ===========================================================================
@@ -89,7 +94,12 @@ pub async fn set_budget(
     let who = auth::identity(&headers);
     // Blank / negative / unparseable degrade to `0` = unlimited (a forgiving, boring form).
     let budget_tokens = form.budget_tokens.trim().parse::<i64>().unwrap_or(0).max(0);
-    let budget_usd = form.budget_usd.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+    let budget_usd = form
+        .budget_usd
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+        .max(0.0);
     // Resolve the key's owner, then REUSE the owner-scoped budget setter for ANY owner's key.
     if let Some(key) = state.store.find_api_key_by_id(&id).await? {
         let changed = state
@@ -134,7 +144,10 @@ pub async fn set_group(
     let who = auth::identity(&headers);
     let group: String = form.group.trim().chars().take(64).collect();
     if let Some(key) = state.store.find_api_key_by_id(&id).await? {
-        let changed = state.store.set_api_key_group(&id, &key.owner_sub, &group).await?;
+        let changed = state
+            .store
+            .set_api_key_group(&id, &key.owner_sub, &group)
+            .await?;
         if changed {
             state.audit.emit(AuditEvent::notice(
                 "relay.admin_key_group",
@@ -186,11 +199,19 @@ pub async fn purge_cache(
             "admin purged an owner's response cache".to_string(),
         )
     };
-    tracing::info!(admin = who.email, owner = target, removed, "admin cache purge");
+    tracing::info!(
+        admin = who.email,
+        owner = target,
+        removed,
+        "admin cache purge"
+    );
     // Destructive op => a `notice`-severity audit event.
-    state
-        .audit
-        .emit(AuditEvent::notice("relay.admin_cache_purge", &who.email, &target, &detail));
+    state.audit.emit(AuditEvent::notice(
+        "relay.admin_cache_purge",
+        &who.email,
+        &target,
+        &detail,
+    ));
     Ok(redirect("/admin"))
 }
 
@@ -230,16 +251,27 @@ pub async fn upsert_price(
     let who = auth::identity(&headers);
     let model = form.model.trim();
     if model.is_empty() {
-        return Err(AppError::BadRequest("A model name is required.".to_string()));
+        return Err(AppError::BadRequest(
+            "A model name is required.".to_string(),
+        ));
     }
     let price = ModelPrice {
         model: model.chars().take(200).collect(),
         prompt_per_1k: form.prompt_per_1k.trim().parse::<i64>().unwrap_or(0).max(0),
-        completion_per_1k: form.completion_per_1k.trim().parse::<i64>().unwrap_or(0).max(0),
+        completion_per_1k: form
+            .completion_per_1k
+            .trim()
+            .parse::<i64>()
+            .unwrap_or(0)
+            .max(0),
         enabled: !form.enabled.is_empty(),
     };
     state.store.upsert_model_price(&price).await?;
-    tracing::info!(admin = who.email, model = price.model, "model price upserted");
+    tracing::info!(
+        admin = who.email,
+        model = price.model,
+        "model price upserted"
+    );
     state.audit.emit(AuditEvent::notice(
         "relay.price_upsert",
         &who.email,
@@ -359,7 +391,9 @@ impl ChannelForm {
             enabled: !self.enabled.is_empty(),
             auto_ban: !self.auto_ban.is_empty(),
             // Normalize the format to the canonical label (blank/unknown => openai).
-            format: crate::model::ChannelFormat::parse(&self.format).as_str().to_string(),
+            format: crate::model::ChannelFormat::parse(&self.format)
+                .as_str()
+                .to_string(),
             group: self.group.trim().chars().take(64).collect(),
         })
     }
@@ -426,7 +460,7 @@ pub async fn edit_channel(
     let body = render_channel_edit(&channel, &csrf);
     Ok(html_with_csrf(
         StatusCode::OK,
-        page("Relay Admin", Some(&who.email), &body),
+        page(Section::Admin, "Relay Admin", Some(&who.email), &body),
         &csrf,
     ))
 }
@@ -532,9 +566,12 @@ pub async fn toggle_channel(
         } else {
             "admin disabled upstream channel"
         };
-        state
-            .audit
-            .emit(AuditEvent::notice("relay.channel_toggle", &who.email, &id, detail));
+        state.audit.emit(AuditEvent::notice(
+            "relay.channel_toggle",
+            &who.email,
+            &id,
+            detail,
+        ));
     }
     Ok(redirect("/admin"))
 }
@@ -586,9 +623,12 @@ pub async fn test_channel(
         Err(e) => (e.to_string(), format!("channel test failed in {ms}ms")),
     };
     state.store.record_channel_test(&id, ms, &error).await?;
-    state
-        .audit
-        .emit(AuditEvent::info("relay.channel_test", &who.email, &id, &detail));
+    state.audit.emit(AuditEvent::info(
+        "relay.channel_test",
+        &who.email,
+        &id,
+        &detail,
+    ));
     Ok(redirect("/admin"))
 }
 
@@ -614,10 +654,16 @@ pub async fn toggle_channel_json(
     Form(form): Form<CsrfOnlyForm>,
 ) -> Response {
     if auth::require_admin(&headers).is_err() {
-        return json_error(StatusCode::FORBIDDEN, "The admin panel requires an admin group.");
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "The admin panel requires an admin group.",
+        );
     }
     if !auth::verify_csrf(&headers, &form.csrf_token) {
-        return json_error(StatusCode::BAD_REQUEST, "Your session token expired. Reload the page.");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Your session token expired. Reload the page.",
+        );
     }
     let who = auth::identity(&headers);
     let channel = match state.store.find_channel(&id).await {
@@ -634,9 +680,12 @@ pub async fn toggle_channel_json(
                 } else {
                     "admin disabled upstream channel"
                 };
-                state
-                    .audit
-                    .emit(AuditEvent::notice("relay.channel_toggle", &who.email, &id, detail));
+                state.audit.emit(AuditEvent::notice(
+                    "relay.channel_toggle",
+                    &who.email,
+                    &id,
+                    detail,
+                ));
             }
             // Re-read for the authoritative failure counter (re-enable clears an auto-ban).
             let failures = state
@@ -661,10 +710,16 @@ pub async fn delete_channel_json(
     Form(form): Form<CsrfOnlyForm>,
 ) -> Response {
     if auth::require_admin(&headers).is_err() {
-        return json_error(StatusCode::FORBIDDEN, "The admin panel requires an admin group.");
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "The admin panel requires an admin group.",
+        );
     }
     if !auth::verify_csrf(&headers, &form.csrf_token) {
-        return json_error(StatusCode::BAD_REQUEST, "Your session token expired. Reload the page.");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Your session token expired. Reload the page.",
+        );
     }
     let who = auth::identity(&headers);
     match state.store.delete_channel(&id).await {
@@ -693,10 +748,16 @@ pub async fn test_channel_json(
     Form(form): Form<CsrfOnlyForm>,
 ) -> Response {
     if auth::require_admin(&headers).is_err() {
-        return json_error(StatusCode::FORBIDDEN, "The admin panel requires an admin group.");
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "The admin panel requires an admin group.",
+        );
     }
     if !auth::verify_csrf(&headers, &form.csrf_token) {
-        return json_error(StatusCode::BAD_REQUEST, "Your session token expired. Reload the page.");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Your session token expired. Reload the page.",
+        );
     }
     let who = auth::identity(&headers);
     let channel = match state.store.find_channel(&id).await {
@@ -727,14 +788,21 @@ pub async fn test_channel_json(
     let ms = (started.elapsed().as_millis() as i64).max(1);
     let (error, detail, passed) = match &result {
         Ok(_) => (String::new(), format!("channel test ok in {ms}ms"), true),
-        Err(e) => (e.to_string(), format!("channel test failed in {ms}ms"), false),
+        Err(e) => (
+            e.to_string(),
+            format!("channel test failed in {ms}ms"),
+            false,
+        ),
     };
     if let Err(e) = state.store.record_channel_test(&id, ms, &error).await {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
-    state
-        .audit
-        .emit(AuditEvent::info("relay.channel_test", &who.email, &id, &detail));
+    state.audit.emit(AuditEvent::info(
+        "relay.channel_test",
+        &who.email,
+        &id,
+        &detail,
+    ));
     json_ok(serde_json::json!({
         "ok": true,
         "passed": passed,
@@ -748,28 +816,75 @@ pub async fn test_channel_json(
 // Rendering
 // ===========================================================================
 
-async fn render(state: &AppState, who: &Identity, csrf: &str, window: &str) -> Response {
-    let body = build_dashboard(state, who, csrf, window).await;
-    html_with_csrf(StatusCode::OK, page("Relay Admin", Some(&who.email), &body), csrf)
+async fn render(
+    state: &AppState,
+    who: &Identity,
+    csrf: &str,
+    window: &str,
+    chart: &str,
+) -> Response {
+    let body = build_dashboard(state, who, csrf, window, chart).await;
+    html_with_csrf(
+        StatusCode::OK,
+        page(Section::Admin, "Relay Admin", Some(&who.email), &body),
+        csrf,
+    )
 }
 
-async fn build_dashboard(state: &AppState, who: &Identity, csrf: &str, window: &str) -> String {
+async fn build_dashboard(
+    state: &AppState,
+    who: &Identity,
+    csrf: &str,
+    window: &str,
+    chart: &str,
+) -> String {
     let keys = state.store.list_all_api_keys().await.unwrap_or_default();
     let usage = state.store.usage_all_keys().await.unwrap_or_default();
-    let stats = state.store.request_stats_all().await.unwrap_or_default();
     let cache_size = state.store.cache_size().await.unwrap_or(0);
     let channels = state.store.list_channels().await.unwrap_or_default();
     let prices = state.store.list_model_prices().await.unwrap_or_default();
 
-    // Windowed usage rollups (per key + per model) + the 14-day daily-cost chart.
+    // Windowed usage rollups (per key + per model) and dashboard daily analytics.
     let (win_label, win_secs) = window_secs(window);
     let now = now_secs();
-    let key_rollup = state.store.usage_by_key_since(now - win_secs).await.unwrap_or_default();
-    let model_rollup = state.store.usage_by_model_since(now - win_secs).await.unwrap_or_default();
-    let daily = state.store.daily_cost_since(now - DAY_SECS * 14).await.unwrap_or_default();
+    let since = now - win_secs;
+    let chart_since = if win_label == "24h" {
+        now - DAY_SECS * 7
+    } else {
+        since
+    };
+    let model_rollup = state
+        .store
+        .usage_by_model_since(since)
+        .await
+        .unwrap_or_default();
+    let minute_rollup = state
+        .store
+        .usage_by_key_since(now - 60)
+        .await
+        .unwrap_or_default();
+    let window_daily = state
+        .store
+        .daily_usage_since(since, None)
+        .await
+        .unwrap_or_default();
+    let spark_daily = state
+        .store
+        .daily_usage_since(now - DAY_SECS * 14, None)
+        .await
+        .unwrap_or_default();
+    let chart_daily_model = state
+        .store
+        .daily_model_usage_since(chart_since, None)
+        .await
+        .unwrap_or_default();
 
     // Asset-management sections (all empty tables => the section renders its own empty state).
-    let owner_rollup = state.store.usage_by_owner_since(now - win_secs).await.unwrap_or_default();
+    let owner_rollup = state
+        .store
+        .usage_by_owner_since(since)
+        .await
+        .unwrap_or_default();
     let credits = state.store.list_user_credits().await.unwrap_or_default();
     let redemptions = state.store.list_redemptions().await.unwrap_or_default();
     let ratios = state.store.list_group_ratios().await.unwrap_or_default();
@@ -777,15 +892,31 @@ async fn build_dashboard(state: &AppState, who: &Identity, csrf: &str, window: &
 
     let usage_by_id: HashMap<&str, &KeyUsage> =
         usage.iter().map(|u| (u.api_key_id.as_str(), u)).collect();
-    let name_by_id: HashMap<&str, &str> =
-        keys.iter().map(|k| (k.id.as_str(), k.name.as_str())).collect();
 
-    let stat_grid = render_stats(&stats, cache_size);
+    let mut metrics = dashboard::metrics_from_daily(&window_daily);
+    metrics.rpm = minute_rollup.iter().map(|u| u.requests).sum();
+    metrics.tpm = minute_rollup
+        .iter()
+        .map(|u| u.prompt_tokens + u.completion_tokens)
+        .sum();
+    metrics.cache_size = Some(cache_size);
+
+    let stat_grid = dashboard::render_stat_tiles(win_label, &spark_daily, &metrics, now);
     let channel_table = render_channels(&channels, csrf);
     let channel_create = render_channel_create(csrf);
     let key_rows = render_all_keys(&keys, &usage_by_id, csrf);
     let cache_admin = render_cache_admin(csrf);
-    let usage_panel = render_usage_panel(win_label, &key_rollup, &model_rollup, &daily, &name_by_id, now);
+    let model_rows = model_rank_rows(&model_rollup);
+    let consumer_rows = owner_rank_rows(&owner_rollup);
+    let usage_panel = dashboard::render_analytics_panel(
+        "/admin",
+        win_label,
+        chart,
+        &chart_daily_model,
+        &model_rows,
+        &consumer_rows,
+        now,
+    );
     let pricing = render_pricing(&prices, csrf);
     let analytics = assets::render_analytics(&owner_rollup);
     let credits_admin = assets::render_credits_admin(&credits, csrf);
@@ -833,6 +964,32 @@ async fn build_dashboard(state: &AppState, who: &Identity, csrf: &str, window: &
         key_rows = key_rows,
         cache_admin = cache_admin,
     )
+}
+
+fn model_rank_rows(usage: &[ModelUsage]) -> Vec<RankRow> {
+    usage
+        .iter()
+        .map(|u| RankRow {
+            label: u.model.clone(),
+            meta: "model".to_string(),
+            requests: u.requests,
+            tokens: u.prompt_tokens + u.completion_tokens,
+            cost_micro: u.cost_micro,
+        })
+        .collect()
+}
+
+fn owner_rank_rows(usage: &[OwnerUsage]) -> Vec<RankRow> {
+    usage
+        .iter()
+        .map(|u| RankRow {
+            label: u.owner_sub.clone(),
+            meta: "owner".to_string(),
+            requests: u.requests,
+            tokens: u.prompt_tokens + u.completion_tokens,
+            cost_micro: u.cost_micro,
+        })
+        .collect()
 }
 
 /// The channels table: routing facts (models, priority/weight), health (status pill, failure
@@ -985,35 +1142,46 @@ fn render_channel_edit(channel: &Channel, csrf: &str) -> String {
 /// The shared create/edit field set. `Some(channel)` prefills for edit (the api_key stays blank —
 /// the secret never renders); `None` renders the create defaults (enabled + auto-ban checked).
 fn channel_form_fields(channel: Option<&Channel>) -> String {
-    let (name, base_url, models, mapping, priority, weight, enabled, auto_ban, key_hint, format, group) =
-        match channel {
-            Some(c) => (
-                esc(&c.name),
-                esc(&c.base_url),
-                esc(&c.models),
-                esc(&c.model_mapping),
-                c.priority.to_string(),
-                c.weight.to_string(),
-                c.enabled,
-                c.auto_ban,
-                "leave blank to keep the stored key",
-                c.channel_format(),
-                esc(&c.group),
-            ),
-            None => (
-                String::new(),
-                String::new(),
-                String::new(),
-                String::new(),
-                "0".to_string(),
-                "0".to_string(),
-                true,
-                true,
-                "sent as Authorization: Bearer …",
-                crate::model::ChannelFormat::OpenAI,
-                String::new(),
-            ),
-        };
+    let (
+        name,
+        base_url,
+        models,
+        mapping,
+        priority,
+        weight,
+        enabled,
+        auto_ban,
+        key_hint,
+        format,
+        group,
+    ) = match channel {
+        Some(c) => (
+            esc(&c.name),
+            esc(&c.base_url),
+            esc(&c.models),
+            esc(&c.model_mapping),
+            c.priority.to_string(),
+            c.weight.to_string(),
+            c.enabled,
+            c.auto_ban,
+            "leave blank to keep the stored key",
+            c.channel_format(),
+            esc(&c.group),
+        ),
+        None => (
+            String::new(),
+            String::new(),
+            String::new(),
+            String::new(),
+            "0".to_string(),
+            "0".to_string(),
+            true,
+            true,
+            "sent as Authorization: Bearer …",
+            crate::model::ChannelFormat::OpenAI,
+            String::new(),
+        ),
+    };
     let checked = |b: bool| if b { " checked" } else { "" };
     let sel = |f: crate::model::ChannelFormat| if f == format { " selected" } else { "" };
     let format_field = format!(
@@ -1102,166 +1270,6 @@ fn mask_key(key: &str) -> String {
         let tail: String = key.chars().skip(n - 4).collect();
         format!("{}…{}", short(key, 4), tail)
     }
-}
-
-fn render_stats(stats: &RequestStats, cache_size: i64) -> String {
-    format!(
-        r##"<div class="stat-grid">
-  <div class="stat"><div class="stat__num">{total}</div><div class="stat__label">Total requests</div></div>
-  <div class="stat"><div class="stat__num">{cached}</div><div class="stat__label">Cache hits</div></div>
-  <div class="stat"><div class="stat__num">{rate}%</div><div class="stat__meter" aria-hidden="true"><span style="width:{rate}%"></span></div><div class="stat__label">Hit rate</div></div>
-  <div class="stat"><div class="stat__num">{size}</div><div class="stat__label">Cache size</div></div>
-  <div class="stat"><div class="stat__num">{tokens}</div><div class="stat__label">Tokens (p+c)</div></div>
-  <div class="stat"><div class="stat__num">${cost:.4}</div><div class="stat__label">Est. cost</div></div>
-</div>"##,
-        total = stats.total,
-        cached = stats.cached,
-        rate = stats.hit_rate_pct(),
-        size = cache_size,
-        tokens = stats.prompt_tokens + stats.completion_tokens,
-        cost = stats.cost_usd,
-    )
-}
-
-/// Micro-USD rendered as a 4-decimal USD figure (the float-free store value, shown as dollars).
-fn usd(micro: i64) -> String {
-    format!("${:.4}", micro as f64 / 1_000_000.0)
-}
-
-/// A compact `MM-DD` label for a whole-day bucket (`day_index` = days since epoch).
-fn day_label(day_index: i64) -> String {
-    match time::OffsetDateTime::from_unix_timestamp(day_index * DAY_SECS) {
-        Ok(dt) => format!("{:02}-{:02}", dt.month() as u8, dt.day()),
-        Err(_) => day_index.to_string(),
-    }
-}
-
-/// The Usage panel: a window selector (24h/7d/30d), per-key and per-model rollup tables (computed
-/// with GROUP BY aggregates — one query each, not N), and a pure-CSS 14-day daily-cost bar chart.
-fn render_usage_panel(
-    win_label: &str,
-    by_key: &[KeyUsage],
-    by_model: &[ModelUsage],
-    daily: &[DailyCost],
-    name_by_id: &HashMap<&str, &str>,
-    now: i64,
-) -> String {
-    let tab = |w: &str, label: &str| {
-        let active = if w == win_label { " is-active" } else { "" };
-        format!(r#"<a class="tab{active}" href="/admin?window={w}">{label}</a>"#)
-    };
-    let tabs = format!(
-        r#"<div class="tabs">{}{}{}</div>"#,
-        tab("24h", "24h"),
-        tab("7d", "7d"),
-        tab("30d", "30d"),
-    );
-
-    let key_rows = if by_key.is_empty() {
-        r#"<tr><td colspan="4" class="muted">No usage in this window.</td></tr>"#.to_string()
-    } else {
-        by_key
-            .iter()
-            .map(|u| {
-                let name = name_by_id.get(u.api_key_id.as_str()).copied().unwrap_or("—");
-                format!(
-                    r##"<tr><td>{name} <span class="key-item__meta"><code>{id}</code></span></td><td class="log__tokens">{req}</td><td class="log__tokens">{pt} / {ct}</td><td class="usage__cost">{cost}</td></tr>"##,
-                    name = esc(name),
-                    id = esc(&u.api_key_id),
-                    req = u.requests,
-                    pt = u.prompt_tokens,
-                    ct = u.completion_tokens,
-                    cost = usd(u.cost_micro),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("")
-    };
-
-    let model_rows = if by_model.is_empty() {
-        r#"<tr><td colspan="4" class="muted">No usage in this window.</td></tr>"#.to_string()
-    } else {
-        by_model
-            .iter()
-            .map(|u| {
-                format!(
-                    r##"<tr><td><code>{model}</code></td><td class="log__tokens">{req}</td><td class="log__tokens">{pt} / {ct}</td><td class="usage__cost">{cost}</td></tr>"##,
-                    model = esc(&u.model),
-                    req = u.requests,
-                    pt = u.prompt_tokens,
-                    ct = u.completion_tokens,
-                    cost = usd(u.cost_micro),
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("")
-    };
-
-    let chart = render_daily_chart(daily, now);
-
-    format!(
-        r##"<section class="card">
-  <div class="card__head"><h2>Usage &amp; cost</h2></div>
-  <div class="card__body">
-    {tabs}
-    <div class="chart-wrap">
-      <h3 class="chart-title">Daily cost · last 14 days</h3>
-      {chart}
-    </div>
-  </div>
-  <div class="layout">
-    <div class="card__body--list">
-      <table class="data">
-        <thead><tr><th>Key</th><th>Requests</th><th>Tokens (p/c)</th><th>Cost</th></tr></thead>
-        <tbody>{key_rows}</tbody>
-      </table>
-    </div>
-    <div class="card__body--list">
-      <table class="data">
-        <thead><tr><th>Model</th><th>Requests</th><th>Tokens (p/c)</th><th>Cost</th></tr></thead>
-        <tbody>{model_rows}</tbody>
-      </table>
-    </div>
-  </div>
-</section>"##,
-        tabs = tabs,
-        chart = chart,
-        key_rows = key_rows,
-        model_rows = model_rows,
-    )
-}
-
-/// The pure-CSS daily-cost bar chart for the last 14 whole days. Sparse `daily` rows are aligned
-/// onto a fixed 14-bucket axis (missing days render as an empty bar); heights are scaled to the
-/// window's max via integer percentage math. No script, no external chart lib.
-fn render_daily_chart(daily: &[DailyCost], now: i64) -> String {
-    let today = now / DAY_SECS;
-    let cost_of: HashMap<i64, i64> = daily.iter().map(|d| (d.day_index, d.cost_micro)).collect();
-    let days: Vec<i64> = (0..14).map(|i| today - 13 + i).collect();
-    let max = days.iter().map(|d| *cost_of.get(d).unwrap_or(&0)).max().unwrap_or(0);
-    if max <= 0 {
-        return r#"<div class="empty"><p>No cost recorded in the last 14 days.</p></div>"#.to_string();
-    }
-    let cols = days
-        .iter()
-        .map(|d| {
-            let cost = *cost_of.get(d).unwrap_or(&0);
-            // Integer percentage of the tallest bar; a non-zero day gets at least a 2% sliver.
-            let pct = if cost > 0 {
-                (cost * 100 / max).clamp(2, 100)
-            } else {
-                0
-            };
-            format!(
-                r##"<div class="chart__col" title="{label}: {cost}"><div class="chart__bar"><span class="chart__fill" style="height:{pct}%"></span></div><div class="chart__x">{label}</div></div>"##,
-                label = esc(&day_label(*d)),
-                cost = esc(&usd(cost)),
-                pct = pct,
-            )
-        })
-        .collect::<Vec<_>>()
-        .join("");
-    format!(r#"<div class="chart"><div class="chart__bars">{cols}</div></div>"#)
 }
 
 /// The per-model Pricing table (CRUD): each row is an inline upsert form (rates in micro-USD per 1k
@@ -1354,6 +1362,7 @@ fn render_all_keys(keys: &[ApiKey], usage: &HashMap<&str, &KeyUsage>, csrf: &str
     if keys.is_empty() {
         return "<div class=\"log-empty\">No API keys across any owner yet.</div>".to_string();
     }
+    let now = now_secs();
     keys.iter()
         .map(|k| {
             let u = usage.get(k.id.as_str());
@@ -1361,11 +1370,11 @@ fn render_all_keys(keys: &[ApiKey], usage: &HashMap<&str, &KeyUsage>, csrf: &str
                 Some(u) => (u.requests, u.prompt_tokens, u.completion_tokens, u.cost_usd),
                 None => (0, 0, 0, 0.0),
             };
-            let state_badge = if k.is_active() {
-                "<span class=\"state-badge state-badge--open\">active</span>"
-            } else {
-                "<span class=\"state-badge state-badge--closed\">revoked</span>"
-            };
+            let state_badge = key_status_pill(k, now);
+            let playground = format!(
+                r#"<a class="btn btn-ghost btn-sm" href="/playground?key={id}">Playground</a>"#,
+                id = esc(&k.id)
+            );
             let budget = if k.is_active() {
                 format!("{}{}", render_budget_form(k, csrf), render_group_form(k, csrf))
             } else {
@@ -1376,6 +1385,7 @@ fn render_all_keys(keys: &[ApiKey], usage: &HashMap<&str, &KeyUsage>, csrf: &str
   <div class="key-item__head">
     <span class="key-item__name">{name}</span>
     {state_badge}
+    {playground}
   </div>
   <span class="key-item__meta">owner <code>{owner}</code> · <code>{id}</code> · created {created}</span>
   <span class="key-item__meta">{requests} requests · {ptok} / {ctok} tokens · est. ${cost:.4}</span>
@@ -1383,6 +1393,7 @@ fn render_all_keys(keys: &[ApiKey], usage: &HashMap<&str, &KeyUsage>, csrf: &str
 </li>"##,
                 name = esc(&k.name),
                 state_badge = state_badge,
+                playground = playground,
                 owner = esc(&k.owner_sub),
                 id = esc(&k.id),
                 created = esc(&fmt_ts(k.created_at)),
@@ -1395,6 +1406,18 @@ fn render_all_keys(keys: &[ApiKey], usage: &HashMap<&str, &KeyUsage>, csrf: &str
         })
         .collect::<Vec<_>>()
         .join("")
+}
+
+fn key_status_pill(k: &ApiKey, now: i64) -> String {
+    if !k.is_active() {
+        r#"<span class="pill pill-down">revoked</span>"#.to_string()
+    } else if k.is_expired(now) {
+        r#"<span class="pill">expired</span>"#.to_string()
+    } else if k.token_quota_exhausted() {
+        r#"<span class="pill pill-warn">exhausted</span>"#.to_string()
+    } else {
+        r#"<span class="pill pill-ok">active</span>"#.to_string()
+    }
 }
 
 /// Inline "monthly budget" form for one active key (admin variant, POSTs to `/admin/...`). A

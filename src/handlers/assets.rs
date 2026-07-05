@@ -25,7 +25,7 @@ use crate::audit::AuditEvent;
 use crate::auth;
 use crate::error::AppError;
 use crate::handlers::v1::window_secs;
-use crate::handlers::{esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect};
+use crate::handlers::{esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect, Section};
 use crate::model::{
     GroupRatio, LogEntry, LogFilter, ModelAlias, OwnerUsage, Redemption, UserCredit,
 };
@@ -73,7 +73,11 @@ pub async fn redeem_submit(
     if code.is_empty() {
         return Err(AppError::BadRequest("Enter a redemption code.".to_string()));
     }
-    match state.store.redeem_code(code, &who.subject, now_secs()).await? {
+    match state
+        .store
+        .redeem_code(code, &who.subject, now_secs())
+        .await?
+    {
         Some(amount) => {
             state.audit.emit(AuditEvent::notice(
                 "relay.redeem",
@@ -100,14 +104,21 @@ pub async fn redeem_json(
     Form(form): Form<RedeemForm>,
 ) -> Response {
     if !auth::verify_csrf(&headers, &form.csrf_token) {
-        return json_error(StatusCode::BAD_REQUEST, "Your session token expired. Reload the page.");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Your session token expired. Reload the page.",
+        );
     }
     let who = auth::identity(&headers);
     let code = form.code.trim();
     if code.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "Enter a redemption code.");
     }
-    match state.store.redeem_code(code, &who.subject, now_secs()).await {
+    match state
+        .store
+        .redeem_code(code, &who.subject, now_secs())
+        .await
+    {
         Ok(Some(amount)) => {
             state.audit.emit(AuditEvent::notice(
                 "relay.redeem",
@@ -193,7 +204,11 @@ pub async fn logs(
     }
     let body = render_logs_page(&filter, win_label, &rows, has_more);
     let csrf = auth::new_csrf_token();
-    Ok(html_with_csrf(StatusCode::OK, page("Relay Admin", Some(&who.email), &body), &csrf))
+    Ok(html_with_csrf(
+        StatusCode::OK,
+        page(Section::Admin, "Relay Admin", Some(&who.email), &body),
+        &csrf,
+    ))
 }
 
 // ===========================================================================
@@ -225,14 +240,25 @@ pub async fn adjust_credit(
     let who = auth::identity(&headers);
     let owner: String = form.owner_sub.trim().chars().take(128).collect();
     if owner.is_empty() {
-        return Err(AppError::BadRequest("An owner subject is required.".to_string()));
+        return Err(AppError::BadRequest(
+            "An owner subject is required.".to_string(),
+        ));
     }
     let amount = form.amount_micro.trim().parse::<i64>().map_err(|_| {
         AppError::BadRequest("Enter an integer micro-USD amount (may be negative).".to_string())
     })?;
     let reason: String = form.reason.trim().chars().take(200).collect();
-    let new_balance = state.store.adjust_user_credit(&owner, amount, now_secs()).await?;
-    tracing::info!(admin = who.email, owner, amount, new_balance, "admin credit adjust");
+    let new_balance = state
+        .store
+        .adjust_user_credit(&owner, amount, now_secs())
+        .await?;
+    tracing::info!(
+        admin = who.email,
+        owner,
+        amount,
+        new_balance,
+        "admin credit adjust"
+    );
     state.audit.emit(AuditEvent::notice(
         "relay.credit_adjust",
         &who.email,
@@ -270,7 +296,12 @@ pub async fn create_redemptions(
         return Err(csrf_error());
     }
     let who = auth::identity(&headers);
-    let count = form.count.trim().parse::<i64>().unwrap_or(0).clamp(1, MAX_REDEMPTION_BATCH);
+    let count = form
+        .count
+        .trim()
+        .parse::<i64>()
+        .unwrap_or(0)
+        .clamp(1, MAX_REDEMPTION_BATCH);
     let amount = form.amount_micro.trim().parse::<i64>().unwrap_or(0);
     if amount <= 0 {
         return Err(AppError::BadRequest(
@@ -295,16 +326,29 @@ pub async fn create_redemptions(
             Err(e) => tracing::warn!(error = %e, "redemption insert failed — skipped"),
         }
     }
-    tracing::info!(admin = who.email, minted = codes.len(), amount, "redemption codes generated");
+    tracing::info!(
+        admin = who.email,
+        minted = codes.len(),
+        amount,
+        "redemption codes generated"
+    );
     state.audit.emit(AuditEvent::notice(
         "relay.redemption_create",
         &who.email,
         &codes.len().to_string(),
-        &format!("generated {} redemption codes of {} micro-USD each", codes.len(), amount),
+        &format!(
+            "generated {} redemption codes of {} micro-USD each",
+            codes.len(),
+            amount
+        ),
     ));
     let csrf = auth::new_csrf_token();
     let body = render_codes_reveal(&codes, amount);
-    Ok(html_with_csrf(StatusCode::OK, page("Relay Admin", Some(&who.email), &body), &csrf))
+    Ok(html_with_csrf(
+        StatusCode::OK,
+        page(Section::Admin, "Relay Admin", Some(&who.email), &body),
+        &csrf,
+    ))
 }
 
 /// The delete/disable form body (a bare code + CSRF; code in the body avoids URL-encoding).
@@ -366,7 +410,9 @@ pub async fn upsert_ratio(
     let who = auth::identity(&headers);
     let group: String = form.group.trim().chars().take(64).collect();
     if group.is_empty() {
-        return Err(AppError::BadRequest("A group name is required.".to_string()));
+        return Err(AppError::BadRequest(
+            "A group name is required.".to_string(),
+        ));
     }
     let multiplier_milli = form
         .multiplier_milli
@@ -376,7 +422,10 @@ pub async fn upsert_ratio(
         .max(0);
     state
         .store
-        .upsert_group_ratio(&GroupRatio { group_name: group.clone(), multiplier_milli })
+        .upsert_group_ratio(&GroupRatio {
+            group_name: group.clone(),
+            multiplier_milli,
+        })
         .await?;
     state.audit.emit(AuditEvent::notice(
         "relay.ratio_upsert",
@@ -444,7 +493,13 @@ pub async fn upsert_alias(
             "Both an alias and a target model are required.".to_string(),
         ));
     }
-    state.store.upsert_model_alias(&ModelAlias { alias: alias.clone(), target: target.clone() }).await?;
+    state
+        .store
+        .upsert_model_alias(&ModelAlias {
+            alias: alias.clone(),
+            target: target.clone(),
+        })
+        .await?;
     state.audit.emit(AuditEvent::notice(
         "relay.alias_upsert",
         &who.email,
@@ -798,7 +853,12 @@ fn render_codes_reveal(codes: &[String], amount: i64) -> String {
 
 /// The dedicated `/admin/logs` page: a GET filter form (owner/key term, model, status, window), the
 /// results table, and a keyset "Load older" link when more rows exist.
-fn render_logs_page(filter: &LogFilter, win_label: &str, rows: &[LogEntry], has_more: bool) -> String {
+fn render_logs_page(
+    filter: &LogFilter,
+    win_label: &str,
+    rows: &[LogEntry],
+    has_more: bool,
+) -> String {
     let sel = |opt: &str, cur: &str| if opt == cur { " selected" } else { "" };
     let win_sel = |w: &str| if w == win_label { " selected" } else { "" };
 

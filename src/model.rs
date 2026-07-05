@@ -173,6 +173,29 @@ pub struct DailyCost {
     pub cost_micro: i64,
 }
 
+/// One day's request totals for dashboard analytics. `day_index` is whole UTC days since epoch.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct DailyUsage {
+    pub day_index: i64,
+    pub requests: i64,
+    pub errors: i64,
+    pub cached_hits: i64,
+    pub prompt_tokens: i64,
+    pub completion_tokens: i64,
+    pub cost_micro: i64,
+    pub latency_ms_sum: i64,
+}
+
+/// One model's contribution inside one day bucket for stacked dashboard charts.
+#[derive(Clone, Debug, Default)]
+pub struct DailyModelUsage {
+    pub day_index: i64,
+    pub model: String,
+    pub requests: i64,
+    pub tokens: i64,
+    pub cost_micro: i64,
+}
+
 /// A per-model price row (the `model_prices` table). Rates are integer MICRO-USD per 1000 tokens —
 /// no floats in storage — so `$2.50 / 1M prompt tokens` is `2500` micro-USD per 1k. A `disabled`
 /// row is ignored by the cost pipeline (the request falls back to the flat/env cost), so an
@@ -206,11 +229,26 @@ impl ModelPrice {
 pub fn default_model_prices() -> Vec<ModelPrice> {
     vec![
         // gpt-4o: $2.50 / 1M prompt, $10.00 / 1M completion.
-        ModelPrice { model: "gpt-4o".to_string(), prompt_per_1k: 2500, completion_per_1k: 10_000, enabled: true },
+        ModelPrice {
+            model: "gpt-4o".to_string(),
+            prompt_per_1k: 2500,
+            completion_per_1k: 10_000,
+            enabled: true,
+        },
         // gpt-4o-mini: $0.15 / 1M prompt, $0.60 / 1M completion.
-        ModelPrice { model: "gpt-4o-mini".to_string(), prompt_per_1k: 150, completion_per_1k: 600, enabled: true },
+        ModelPrice {
+            model: "gpt-4o-mini".to_string(),
+            prompt_per_1k: 150,
+            completion_per_1k: 600,
+            enabled: true,
+        },
         // The deterministic offline stub is free.
-        ModelPrice { model: crate::config::STUB_MODEL.to_string(), prompt_per_1k: 0, completion_per_1k: 0, enabled: true },
+        ModelPrice {
+            model: crate::config::STUB_MODEL.to_string(),
+            prompt_per_1k: 0,
+            completion_per_1k: 0,
+            enabled: true,
+        },
     ]
 }
 
@@ -545,16 +583,30 @@ mod price_tests {
         // Negative counts clamp to zero (a malformed usage block never credits).
         assert_eq!(p.cost_micro(-9, -9), 0);
         // A zero-rate model is always free.
-        let free = ModelPrice { model: "stub".to_string(), prompt_per_1k: 0, completion_per_1k: 0, enabled: true };
+        let free = ModelPrice {
+            model: "stub".to_string(),
+            prompt_per_1k: 0,
+            completion_per_1k: 0,
+            enabled: true,
+        };
         assert_eq!(free.cost_micro(9_999, 9_999), 0);
     }
 
     #[test]
     fn defaults_are_seeded_with_stub_free() {
         let seeds = default_model_prices();
-        assert!(seeds.iter().any(|p| p.model == "gpt-4o" && p.completion_per_1k == 10_000));
-        let stub = seeds.iter().find(|p| p.model == crate::config::STUB_MODEL).unwrap();
-        assert_eq!(stub.cost_micro(1_000, 1_000), 0, "the offline stub is seeded free");
+        assert!(seeds
+            .iter()
+            .any(|p| p.model == "gpt-4o" && p.completion_per_1k == 10_000));
+        let stub = seeds
+            .iter()
+            .find(|p| p.model == crate::config::STUB_MODEL)
+            .unwrap();
+        assert_eq!(
+            stub.cost_micro(1_000, 1_000),
+            0,
+            "the offline stub is seeded free"
+        );
     }
 }
 
@@ -591,12 +643,19 @@ mod channel_tests {
         assert!(c.serves_model("fast"));
         assert!(!c.serves_model("other"));
         assert!(!c.serves_model(""));
-        assert_eq!(c.model_list(), vec!["gpt-4o".to_string(), "fast".to_string()]);
+        assert_eq!(
+            c.model_list(),
+            vec!["gpt-4o".to_string(), "fast".to_string()]
+        );
     }
 
     #[test]
     fn mapping_parses_newline_and_comma_pairs() {
-        let c = channel("m", "gpt-4o=qwen-max\nfast = qwen-turbo ,,bad,x=", "http://x");
+        let c = channel(
+            "m",
+            "gpt-4o=qwen-max\nfast = qwen-turbo ,,bad,x=",
+            "http://x",
+        );
         let m = c.mapping();
         assert_eq!(m.get("gpt-4o").map(String::as_str), Some("qwen-max"));
         assert_eq!(m.get("fast").map(String::as_str), Some("qwen-turbo"));
@@ -623,7 +682,9 @@ mod channel_tests {
         );
         // The derived Upstream also resolves the sibling embeddings endpoint.
         assert_eq!(
-            channel("m", "", "https://api.openai.com").to_upstream().embeddings_url(),
+            channel("m", "", "https://api.openai.com")
+                .to_upstream()
+                .embeddings_url(),
             "https://api.openai.com/v1/embeddings"
         );
     }
@@ -662,9 +723,15 @@ mod channel_tests {
         c.consecutive_failures = AUTO_BAN_THRESHOLD;
         assert!(c.is_auto_banned());
         c.auto_ban = false;
-        assert!(!c.is_auto_banned(), "manual-only channels are never shown auto-banned");
+        assert!(
+            !c.is_auto_banned(),
+            "manual-only channels are never shown auto-banned"
+        );
         c.auto_ban = true;
         c.consecutive_failures = 1;
-        assert!(!c.is_auto_banned(), "below the trip point it is a manual disable");
+        assert!(
+            !c.is_auto_banned(),
+            "below the trip point it is a manual disable"
+        );
     }
 }

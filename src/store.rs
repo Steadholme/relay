@@ -18,9 +18,9 @@ use thiserror::Error;
 
 use crate::config::LOG_LIMIT;
 use crate::model::{
-    ApiKey, CacheEntry, Channel, DailyCost, GroupRatio, KeyUsage, LogEntry, LogFilter, ModelAlias,
-    ModelPrice, ModelUsage, OwnerUsage, PeriodUsage, Redemption, RequestLog, RequestStats,
-    UserCredit,
+    ApiKey, CacheEntry, Channel, DailyCost, DailyModelUsage, DailyUsage, GroupRatio, KeyUsage,
+    LogEntry, LogFilter, ModelAlias, ModelPrice, ModelUsage, OwnerUsage, PeriodUsage, Redemption,
+    RequestLog, RequestStats, UserCredit,
 };
 
 /// Storage failure surfaced to the handler layer (mapped to a 500 `server_error`).
@@ -125,9 +125,28 @@ pub trait Store: Send + Sync {
     /// daily-cost bar chart. One GROUP BY aggregate keyed on `created_at / 86400`, oldest day first.
     async fn daily_cost_since(&self, since: i64) -> Result<Vec<DailyCost>, StoreError>;
 
+    /// Daily request totals for rows at or after `since`. When `owner_sub` is `Some`, rows are scoped
+    /// through that owner's API keys; `None` means estate-wide.
+    async fn daily_usage_since(
+        &self,
+        since: i64,
+        owner_sub: Option<&str>,
+    ) -> Result<Vec<DailyUsage>, StoreError>;
+
+    /// Daily per-model totals for rows at or after `since`, optionally scoped to one owner.
+    async fn daily_model_usage_since(
+        &self,
+        since: i64,
+        owner_sub: Option<&str>,
+    ) -> Result<Vec<DailyModelUsage>, StoreError>;
+
     /// ONE key's windowed usage rollup (requests, token sums, micro-USD cost) for rows at or after
     /// `since` — the caller-facing `GET /v1/usage` totals.
-    async fn usage_for_key_since(&self, api_key_id: &str, since: i64) -> Result<KeyUsage, StoreError>;
+    async fn usage_for_key_since(
+        &self,
+        api_key_id: &str,
+        since: i64,
+    ) -> Result<KeyUsage, StoreError>;
 
     // --- per-model pricing (model_prices) ------------------------------------
     /// Every configured model price, model-ascending — the admin Pricing table.
@@ -356,7 +375,11 @@ impl Store for InMemoryStore {
             .filter(|k| k.owner_sub == owner_sub)
             .cloned()
             .collect();
-        v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        v.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         Ok(v)
     }
 
@@ -366,7 +389,11 @@ impl Store for InMemoryStore {
             .lock()
             .expect("api_keys lock poisoned")
             .clone();
-        v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        v.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         Ok(v)
     }
 
@@ -467,7 +494,11 @@ impl Store for InMemoryStore {
             .filter(|r| owned.iter().any(|id| id == &r.api_key_id))
             .cloned()
             .collect();
-        v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        v.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         v.truncate(LOG_LIMIT);
         Ok(v)
     }
@@ -493,15 +524,18 @@ impl Store for InMemoryStore {
     async fn usage_by_key(&self, owner_sub: &str) -> Result<Vec<KeyUsage>, StoreError> {
         let owned = self.owned_key_ids(owner_sub);
         let log = self.request_log.lock().expect("request_log lock poisoned");
-        let mut by_key: std::collections::HashMap<String, KeyUsage> = std::collections::HashMap::new();
+        let mut by_key: std::collections::HashMap<String, KeyUsage> =
+            std::collections::HashMap::new();
         for r in log.iter() {
             if !owned.iter().any(|id| id == &r.api_key_id) {
                 continue;
             }
-            let u = by_key.entry(r.api_key_id.clone()).or_insert_with(|| KeyUsage {
-                api_key_id: r.api_key_id.clone(),
-                ..KeyUsage::default()
-            });
+            let u = by_key
+                .entry(r.api_key_id.clone())
+                .or_insert_with(|| KeyUsage {
+                    api_key_id: r.api_key_id.clone(),
+                    ..KeyUsage::default()
+                });
             u.requests += 1;
             u.prompt_tokens += r.prompt_tokens;
             u.completion_tokens += r.completion_tokens;
@@ -515,12 +549,15 @@ impl Store for InMemoryStore {
 
     async fn usage_all_keys(&self) -> Result<Vec<KeyUsage>, StoreError> {
         let log = self.request_log.lock().expect("request_log lock poisoned");
-        let mut by_key: std::collections::HashMap<String, KeyUsage> = std::collections::HashMap::new();
+        let mut by_key: std::collections::HashMap<String, KeyUsage> =
+            std::collections::HashMap::new();
         for r in log.iter() {
-            let u = by_key.entry(r.api_key_id.clone()).or_insert_with(|| KeyUsage {
-                api_key_id: r.api_key_id.clone(),
-                ..KeyUsage::default()
-            });
+            let u = by_key
+                .entry(r.api_key_id.clone())
+                .or_insert_with(|| KeyUsage {
+                    api_key_id: r.api_key_id.clone(),
+                    ..KeyUsage::default()
+                });
             u.requests += 1;
             u.prompt_tokens += r.prompt_tokens;
             u.completion_tokens += r.completion_tokens;
@@ -561,12 +598,15 @@ impl Store for InMemoryStore {
 
     async fn usage_by_key_since(&self, since: i64) -> Result<Vec<KeyUsage>, StoreError> {
         let log = self.request_log.lock().expect("request_log lock poisoned");
-        let mut by_key: std::collections::HashMap<String, KeyUsage> = std::collections::HashMap::new();
+        let mut by_key: std::collections::HashMap<String, KeyUsage> =
+            std::collections::HashMap::new();
         for r in log.iter().filter(|r| r.created_at >= since) {
-            let u = by_key.entry(r.api_key_id.clone()).or_insert_with(|| KeyUsage {
-                api_key_id: r.api_key_id.clone(),
-                ..KeyUsage::default()
-            });
+            let u = by_key
+                .entry(r.api_key_id.clone())
+                .or_insert_with(|| KeyUsage {
+                    api_key_id: r.api_key_id.clone(),
+                    ..KeyUsage::default()
+                });
             u.requests += 1;
             u.prompt_tokens += r.prompt_tokens;
             u.completion_tokens += r.completion_tokens;
@@ -575,7 +615,11 @@ impl Store for InMemoryStore {
         }
         let mut v: Vec<KeyUsage> = by_key.into_values().collect();
         // Highest cost first (ties by id) — mirrors the Pg ORDER BY.
-        v.sort_by(|a, b| b.cost_micro.cmp(&a.cost_micro).then_with(|| a.api_key_id.cmp(&b.api_key_id)));
+        v.sort_by(|a, b| {
+            b.cost_micro
+                .cmp(&a.cost_micro)
+                .then_with(|| a.api_key_id.cmp(&b.api_key_id))
+        });
         Ok(v)
     }
 
@@ -584,10 +628,12 @@ impl Store for InMemoryStore {
         let mut by_model: std::collections::HashMap<String, ModelUsage> =
             std::collections::HashMap::new();
         for r in log.iter().filter(|r| r.created_at >= since) {
-            let u = by_model.entry(r.model.clone()).or_insert_with(|| ModelUsage {
-                model: r.model.clone(),
-                ..ModelUsage::default()
-            });
+            let u = by_model
+                .entry(r.model.clone())
+                .or_insert_with(|| ModelUsage {
+                    model: r.model.clone(),
+                    ..ModelUsage::default()
+                });
             u.requests += 1;
             u.prompt_tokens += r.prompt_tokens;
             u.completion_tokens += r.completion_tokens;
@@ -595,7 +641,11 @@ impl Store for InMemoryStore {
             u.cost_micro += r.cost_micro;
         }
         let mut v: Vec<ModelUsage> = by_model.into_values().collect();
-        v.sort_by(|a, b| b.cost_micro.cmp(&a.cost_micro).then_with(|| a.model.cmp(&b.model)));
+        v.sort_by(|a, b| {
+            b.cost_micro
+                .cmp(&a.cost_micro)
+                .then_with(|| a.model.cmp(&b.model))
+        });
         Ok(v)
     }
 
@@ -608,11 +658,100 @@ impl Store for InMemoryStore {
         }
         Ok(by_day
             .into_iter()
-            .map(|(day_index, cost_micro)| DailyCost { day_index, cost_micro })
+            .map(|(day_index, cost_micro)| DailyCost {
+                day_index,
+                cost_micro,
+            })
             .collect())
     }
 
-    async fn usage_for_key_since(&self, api_key_id: &str, since: i64) -> Result<KeyUsage, StoreError> {
+    async fn daily_usage_since(
+        &self,
+        since: i64,
+        owner_sub: Option<&str>,
+    ) -> Result<Vec<DailyUsage>, StoreError> {
+        use crate::config::DAY_SECS;
+        let allowed_keys = owner_sub.map(|owner| {
+            self.api_keys
+                .lock()
+                .expect("api_keys lock poisoned")
+                .iter()
+                .filter(|k| k.owner_sub == owner)
+                .map(|k| k.id.clone())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut by_day: std::collections::BTreeMap<i64, DailyUsage> =
+            std::collections::BTreeMap::new();
+        for r in log.iter().filter(|r| r.created_at >= since) {
+            if let Some(keys) = &allowed_keys {
+                if !keys.contains(&r.api_key_id) {
+                    continue;
+                }
+            }
+            let day_index = r.created_at / DAY_SECS;
+            let u = by_day.entry(day_index).or_insert_with(|| DailyUsage {
+                day_index,
+                ..DailyUsage::default()
+            });
+            u.requests += 1;
+            if r.status == "error" {
+                u.errors += 1;
+            }
+            if r.cached {
+                u.cached_hits += 1;
+            }
+            u.prompt_tokens += r.prompt_tokens;
+            u.completion_tokens += r.completion_tokens;
+            u.cost_micro += r.cost_micro;
+            u.latency_ms_sum += r.latency_ms.max(0);
+        }
+        Ok(by_day.into_values().collect())
+    }
+
+    async fn daily_model_usage_since(
+        &self,
+        since: i64,
+        owner_sub: Option<&str>,
+    ) -> Result<Vec<DailyModelUsage>, StoreError> {
+        use crate::config::DAY_SECS;
+        let allowed_keys = owner_sub.map(|owner| {
+            self.api_keys
+                .lock()
+                .expect("api_keys lock poisoned")
+                .iter()
+                .filter(|k| k.owner_sub == owner)
+                .map(|k| k.id.clone())
+                .collect::<std::collections::HashSet<_>>()
+        });
+        let log = self.request_log.lock().expect("request_log lock poisoned");
+        let mut by_day_model: std::collections::BTreeMap<(i64, String), DailyModelUsage> =
+            std::collections::BTreeMap::new();
+        for r in log.iter().filter(|r| r.created_at >= since) {
+            if let Some(keys) = &allowed_keys {
+                if !keys.contains(&r.api_key_id) {
+                    continue;
+                }
+            }
+            let day_index = r.created_at / DAY_SECS;
+            let key = (day_index, r.model.clone());
+            let u = by_day_model.entry(key).or_insert_with(|| DailyModelUsage {
+                day_index,
+                model: r.model.clone(),
+                ..DailyModelUsage::default()
+            });
+            u.requests += 1;
+            u.tokens += r.prompt_tokens + r.completion_tokens;
+            u.cost_micro += r.cost_micro;
+        }
+        Ok(by_day_model.into_values().collect())
+    }
+
+    async fn usage_for_key_since(
+        &self,
+        api_key_id: &str,
+        since: i64,
+    ) -> Result<KeyUsage, StoreError> {
         let log = self.request_log.lock().expect("request_log lock poisoned");
         let mut u = KeyUsage {
             api_key_id: api_key_id.to_string(),
@@ -651,7 +790,10 @@ impl Store for InMemoryStore {
     }
 
     async fn upsert_model_price(&self, price: &ModelPrice) -> Result<(), StoreError> {
-        let mut prices = self.model_prices.lock().expect("model_prices lock poisoned");
+        let mut prices = self
+            .model_prices
+            .lock()
+            .expect("model_prices lock poisoned");
         match prices.iter_mut().find(|p| p.model == price.model) {
             Some(existing) => *existing = price.clone(),
             None => prices.push(price.clone()),
@@ -660,7 +802,10 @@ impl Store for InMemoryStore {
     }
 
     async fn delete_model_price(&self, model: &str) -> Result<bool, StoreError> {
-        let mut prices = self.model_prices.lock().expect("model_prices lock poisoned");
+        let mut prices = self
+            .model_prices
+            .lock()
+            .expect("model_prices lock poisoned");
         let before = prices.len();
         prices.retain(|p| p.model != model);
         Ok(prices.len() != before)
@@ -696,7 +841,10 @@ impl Store for InMemoryStore {
         delta_micro: i64,
         updated_at: i64,
     ) -> Result<i64, StoreError> {
-        let mut credits = self.user_credits.lock().expect("user_credits lock poisoned");
+        let mut credits = self
+            .user_credits
+            .lock()
+            .expect("user_credits lock poisoned");
         match credits.iter_mut().find(|c| c.owner_sub == owner_sub) {
             Some(c) => {
                 c.balance_micro += delta_micro;
@@ -720,7 +868,10 @@ impl Store for InMemoryStore {
         amount_micro: i64,
         updated_at: i64,
     ) -> Result<(), StoreError> {
-        let mut credits = self.user_credits.lock().expect("user_credits lock poisoned");
+        let mut credits = self
+            .user_credits
+            .lock()
+            .expect("user_credits lock poisoned");
         if let Some(c) = credits.iter_mut().find(|c| c.owner_sub == owner_sub) {
             c.balance_micro -= amount_micro;
             c.updated_at = updated_at;
@@ -753,13 +904,20 @@ impl Store for InMemoryStore {
             .lock()
             .expect("redemptions lock poisoned")
             .clone();
-        v.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.code.cmp(&a.code)));
+        v.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.code.cmp(&a.code))
+        });
         Ok(v)
     }
 
     async fn disable_redemption(&self, code: &str) -> Result<bool, StoreError> {
         let mut reds = self.redemptions.lock().expect("redemptions lock poisoned");
-        match reds.iter_mut().find(|r| r.code == code && r.status == Redemption::ACTIVE) {
+        match reds
+            .iter_mut()
+            .find(|r| r.code == code && r.status == Redemption::ACTIVE)
+        {
             Some(r) => {
                 r.status = Redemption::DISABLED.to_string();
                 Ok(true)
@@ -778,7 +936,10 @@ impl Store for InMemoryStore {
         // No `.await` is held across either guard, so the two locks are a linear critical section.
         let amount = {
             let mut reds = self.redemptions.lock().expect("redemptions lock poisoned");
-            match reds.iter_mut().find(|r| r.code == code && r.status == Redemption::ACTIVE) {
+            match reds
+                .iter_mut()
+                .find(|r| r.code == code && r.status == Redemption::ACTIVE)
+            {
                 Some(r) => {
                     r.status = Redemption::USED.to_string();
                     r.redeemed_by = redeemer_sub.to_string();
@@ -813,7 +974,10 @@ impl Store for InMemoryStore {
     }
 
     async fn upsert_group_ratio(&self, ratio: &GroupRatio) -> Result<(), StoreError> {
-        let mut ratios = self.group_ratios.lock().expect("group_ratios lock poisoned");
+        let mut ratios = self
+            .group_ratios
+            .lock()
+            .expect("group_ratios lock poisoned");
         match ratios.iter_mut().find(|r| r.group_name == ratio.group_name) {
             Some(existing) => existing.multiplier_milli = ratio.multiplier_milli,
             None => ratios.push(ratio.clone()),
@@ -822,7 +986,10 @@ impl Store for InMemoryStore {
     }
 
     async fn delete_group_ratio(&self, group_name: &str) -> Result<bool, StoreError> {
-        let mut ratios = self.group_ratios.lock().expect("group_ratios lock poisoned");
+        let mut ratios = self
+            .group_ratios
+            .lock()
+            .expect("group_ratios lock poisoned");
         let before = ratios.len();
         ratios.retain(|r| r.group_name != group_name);
         Ok(ratios.len() != before)
@@ -849,7 +1016,10 @@ impl Store for InMemoryStore {
     }
 
     async fn upsert_model_alias(&self, alias: &ModelAlias) -> Result<(), StoreError> {
-        let mut aliases = self.model_aliases.lock().expect("model_aliases lock poisoned");
+        let mut aliases = self
+            .model_aliases
+            .lock()
+            .expect("model_aliases lock poisoned");
         match aliases.iter_mut().find(|a| a.alias == alias.alias) {
             Some(existing) => existing.target = alias.target.clone(),
             None => aliases.push(alias.clone()),
@@ -858,7 +1028,10 @@ impl Store for InMemoryStore {
     }
 
     async fn delete_model_alias(&self, alias: &str) -> Result<bool, StoreError> {
-        let mut aliases = self.model_aliases.lock().expect("model_aliases lock poisoned");
+        let mut aliases = self
+            .model_aliases
+            .lock()
+            .expect("model_aliases lock poisoned");
         let before = aliases.len();
         aliases.retain(|a| a.alias != alias);
         Ok(aliases.len() != before)
@@ -890,7 +1063,11 @@ impl Store for InMemoryStore {
             u.cost_micro += r.cost_micro;
         }
         let mut v: Vec<OwnerUsage> = by_owner.into_values().collect();
-        v.sort_by(|a, b| b.cost_micro.cmp(&a.cost_micro).then_with(|| a.owner_sub.cmp(&b.owner_sub)));
+        v.sort_by(|a, b| {
+            b.cost_micro
+                .cmp(&a.cost_micro)
+                .then_with(|| a.owner_sub.cmp(&b.owner_sub))
+        });
         Ok(v)
     }
 
@@ -902,8 +1079,12 @@ impl Store for InMemoryStore {
         ) = {
             let keys = self.api_keys.lock().expect("api_keys lock poisoned");
             (
-                keys.iter().map(|k| (k.id.clone(), k.owner_sub.clone())).collect(),
-                keys.iter().map(|k| (k.id.clone(), k.name.clone())).collect(),
+                keys.iter()
+                    .map(|k| (k.id.clone(), k.owner_sub.clone()))
+                    .collect(),
+                keys.iter()
+                    .map(|k| (k.id.clone(), k.name.clone()))
+                    .collect(),
             )
         };
         let term = filter.term.to_lowercase();
@@ -951,7 +1132,11 @@ impl Store for InMemoryStore {
             })
             .collect();
         // Newest first.
-        rows.sort_by(|a, b| b.created_at.cmp(&a.created_at).then_with(|| b.id.cmp(&a.id)));
+        rows.sort_by(|a, b| {
+            b.created_at
+                .cmp(&a.created_at)
+                .then_with(|| b.id.cmp(&a.id))
+        });
         // Keyset: keep rows strictly older than the cursor (created_at, id).
         if filter.cursor_created_at > 0 {
             rows.retain(|r| {
@@ -1187,9 +1372,11 @@ impl PgStore {
         .await?;
         // Additive: the optional token GROUP scoping model access (idempotent; standard SQL). `''`
         // (the default) means unrestricted, so pre-existing keys reach every channel unchanged.
-        sqlx::query("ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS group_name TEXT NOT NULL DEFAULT ''")
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "ALTER TABLE api_keys ADD COLUMN IF NOT EXISTS group_name TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await?;
         // Additive self-service-token columns (idempotent; portable). `token_quota = -1` (unlimited)
         // and `expires_at = 0` (never) keep every pre-existing key's behavior byte-identical.
         sqlx::query(
@@ -1219,6 +1406,11 @@ impl PgStore {
         .await?;
         sqlx::query(
             "CREATE INDEX IF NOT EXISTS idx_request_log_key ON request_log (api_key_id, created_at)",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_request_log_created_at ON request_log (created_at)",
         )
         .execute(&self.pool)
         .await?;
@@ -1284,15 +1476,21 @@ impl PgStore {
         // Additive channel columns (idempotent ALTERs; portable standard SQL). Each keeps the
         // pre-existing behavior for a row that omits it: `format=''` => OpenAI, `group_name=''` =>
         // the default pool, `last_test_at=0` => never probed.
-        sqlx::query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS format TEXT NOT NULL DEFAULT 'openai'")
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS group_name TEXT NOT NULL DEFAULT ''")
-            .execute(&self.pool)
-            .await?;
-        sqlx::query("ALTER TABLE channels ADD COLUMN IF NOT EXISTS last_test_at BIGINT NOT NULL DEFAULT 0")
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "ALTER TABLE channels ADD COLUMN IF NOT EXISTS format TEXT NOT NULL DEFAULT 'openai'",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "ALTER TABLE channels ADD COLUMN IF NOT EXISTS group_name TEXT NOT NULL DEFAULT ''",
+        )
+        .execute(&self.pool)
+        .await?;
+        sqlx::query(
+            "ALTER TABLE channels ADD COLUMN IF NOT EXISTS last_test_at BIGINT NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await?;
 
         // Per-model pricing (micro-USD per 1k tokens). An EMPTY table keeps every model on the
         // flat/env cost path, so existing deployments migrate with zero behavior change; a model
@@ -1356,9 +1554,11 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
-        sqlx::query("CREATE INDEX IF NOT EXISTS idx_redemptions_created ON redemptions (created_at)")
-            .execute(&self.pool)
-            .await?;
+        sqlx::query(
+            "CREATE INDEX IF NOT EXISTS idx_redemptions_created ON redemptions (created_at)",
+        )
+        .execute(&self.pool)
+        .await?;
 
         // Per-group cost multipliers (thousandths; 1000 = 1.0x). An EMPTY table is a 1.0x no-op.
         sqlx::query(
@@ -1682,8 +1882,12 @@ impl Store for PgStore {
         .fetch_one(&self.pool)
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
-        let total: i64 = row.try_get("total").map_err(|e| StoreError::Backend(e.to_string()))?;
-        let cached: i64 = row.try_get("cached").map_err(|e| StoreError::Backend(e.to_string()))?;
+        let total: i64 = row
+            .try_get("total")
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        let cached: i64 = row
+            .try_get("cached")
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         let prompt_tokens: i64 = row
             .try_get("prompt_tokens")
             .map_err(|e| StoreError::Backend(e.to_string()))?;
@@ -1757,8 +1961,12 @@ impl Store for PgStore {
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(RequestStats {
-            total: row.try_get("total").map_err(|e| StoreError::Backend(e.to_string()))?,
-            cached: row.try_get("cached").map_err(|e| StoreError::Backend(e.to_string()))?,
+            total: row
+                .try_get("total")
+                .map_err(|e| StoreError::Backend(e.to_string()))?,
+            cached: row
+                .try_get("cached")
+                .map_err(|e| StoreError::Backend(e.to_string()))?,
             prompt_tokens: row
                 .try_get("prompt_tokens")
                 .map_err(|e| StoreError::Backend(e.to_string()))?,
@@ -1783,7 +1991,9 @@ impl Store for PgStore {
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(PeriodUsage {
-            tokens: row.try_get("tokens").map_err(|e| StoreError::Backend(e.to_string()))?,
+            tokens: row
+                .try_get("tokens")
+                .map_err(|e| StoreError::Backend(e.to_string()))?,
             cost_usd: row
                 .try_get("cost_usd")
                 .map_err(|e| StoreError::Backend(e.to_string()))?,
@@ -1868,7 +2078,112 @@ impl Store for PgStore {
             .map_err(|e| StoreError::Backend(e.to_string()))
     }
 
-    async fn usage_for_key_since(&self, api_key_id: &str, since: i64) -> Result<KeyUsage, StoreError> {
+    async fn daily_usage_since(
+        &self,
+        since: i64,
+        owner_sub: Option<&str>,
+    ) -> Result<Vec<DailyUsage>, StoreError> {
+        use crate::config::DAY_SECS;
+        let sql = match owner_sub {
+            Some(_) => format!(
+                "SELECT (r.created_at / {DAY_SECS}) AS day_index, \
+                        COUNT(*) AS requests, \
+                        CAST(COALESCE(SUM(CASE WHEN r.status = 'error' THEN 1 ELSE 0 END), 0) AS BIGINT) AS errors, \
+                        CAST(COALESCE(SUM(CASE WHEN r.cached THEN 1 ELSE 0 END), 0) AS BIGINT) AS cached_hits, \
+                        CAST(COALESCE(SUM(r.prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
+                        CAST(COALESCE(SUM(r.completion_tokens), 0) AS BIGINT) AS completion_tokens, \
+                        CAST(COALESCE(SUM(r.cost_micro), 0) AS BIGINT) AS cost_micro, \
+                        CAST(COALESCE(SUM(r.latency_ms), 0) AS BIGINT) AS latency_ms_sum \
+                 FROM request_log r JOIN api_keys k ON k.id = r.api_key_id AND k.owner_sub = $2 \
+                 WHERE r.created_at >= $1 \
+                 GROUP BY (r.created_at / {DAY_SECS}) ORDER BY day_index"
+            ),
+            None => format!(
+                "SELECT (created_at / {DAY_SECS}) AS day_index, \
+                        COUNT(*) AS requests, \
+                        CAST(COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS BIGINT) AS errors, \
+                        CAST(COALESCE(SUM(CASE WHEN cached THEN 1 ELSE 0 END), 0) AS BIGINT) AS cached_hits, \
+                        CAST(COALESCE(SUM(prompt_tokens), 0) AS BIGINT) AS prompt_tokens, \
+                        CAST(COALESCE(SUM(completion_tokens), 0) AS BIGINT) AS completion_tokens, \
+                        CAST(COALESCE(SUM(cost_micro), 0) AS BIGINT) AS cost_micro, \
+                        CAST(COALESCE(SUM(latency_ms), 0) AS BIGINT) AS latency_ms_sum \
+                 FROM request_log WHERE created_at >= $1 \
+                 GROUP BY (created_at / {DAY_SECS}) ORDER BY day_index"
+            ),
+        };
+        let query = sqlx::query(&sql).bind(since);
+        let rows = match owner_sub {
+            Some(owner) => query.bind(owner).fetch_all(&self.pool).await,
+            None => query.fetch_all(&self.pool).await,
+        }
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(DailyUsage {
+                    day_index: r.try_get("day_index")?,
+                    requests: r.try_get("requests")?,
+                    errors: r.try_get("errors")?,
+                    cached_hits: r.try_get("cached_hits")?,
+                    prompt_tokens: r.try_get("prompt_tokens")?,
+                    completion_tokens: r.try_get("completion_tokens")?,
+                    cost_micro: r.try_get("cost_micro")?,
+                    latency_ms_sum: r.try_get("latency_ms_sum")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn daily_model_usage_since(
+        &self,
+        since: i64,
+        owner_sub: Option<&str>,
+    ) -> Result<Vec<DailyModelUsage>, StoreError> {
+        use crate::config::DAY_SECS;
+        let sql = match owner_sub {
+            Some(_) => format!(
+                "SELECT (r.created_at / {DAY_SECS}) AS day_index, r.model AS model, \
+                        COUNT(*) AS requests, \
+                        CAST(COALESCE(SUM(r.prompt_tokens + r.completion_tokens), 0) AS BIGINT) AS tokens, \
+                        CAST(COALESCE(SUM(r.cost_micro), 0) AS BIGINT) AS cost_micro \
+                 FROM request_log r JOIN api_keys k ON k.id = r.api_key_id AND k.owner_sub = $2 \
+                 WHERE r.created_at >= $1 \
+                 GROUP BY (r.created_at / {DAY_SECS}), r.model ORDER BY day_index, model"
+            ),
+            None => format!(
+                "SELECT (created_at / {DAY_SECS}) AS day_index, model AS model, \
+                        COUNT(*) AS requests, \
+                        CAST(COALESCE(SUM(prompt_tokens + completion_tokens), 0) AS BIGINT) AS tokens, \
+                        CAST(COALESCE(SUM(cost_micro), 0) AS BIGINT) AS cost_micro \
+                 FROM request_log WHERE created_at >= $1 \
+                 GROUP BY (created_at / {DAY_SECS}), model ORDER BY day_index, model"
+            ),
+        };
+        let query = sqlx::query(&sql).bind(since);
+        let rows = match owner_sub {
+            Some(owner) => query.bind(owner).fetch_all(&self.pool).await,
+            None => query.fetch_all(&self.pool).await,
+        }
+        .map_err(|e| StoreError::Backend(e.to_string()))?;
+        rows.iter()
+            .map(|r| {
+                Ok(DailyModelUsage {
+                    day_index: r.try_get("day_index")?,
+                    model: r.try_get("model")?,
+                    requests: r.try_get("requests")?,
+                    tokens: r.try_get("tokens")?,
+                    cost_micro: r.try_get("cost_micro")?,
+                })
+            })
+            .collect::<Result<Vec<_>, sqlx::Error>>()
+            .map_err(|e| StoreError::Backend(e.to_string()))
+    }
+
+    async fn usage_for_key_since(
+        &self,
+        api_key_id: &str,
+        since: i64,
+    ) -> Result<KeyUsage, StoreError> {
         let row = sqlx::query(
             "SELECT $1 AS api_key_id, \
                     COUNT(*) AS requests, \
@@ -1953,11 +2268,15 @@ impl Store for PgStore {
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         match row {
             Some(r) => Ok(Some(UserCredit {
-                owner_sub: r.try_get("owner_sub").map_err(|e| StoreError::Backend(e.to_string()))?,
+                owner_sub: r
+                    .try_get("owner_sub")
+                    .map_err(|e| StoreError::Backend(e.to_string()))?,
                 balance_micro: r
                     .try_get("balance_micro")
                     .map_err(|e| StoreError::Backend(e.to_string()))?,
-                updated_at: r.try_get("updated_at").map_err(|e| StoreError::Backend(e.to_string()))?,
+                updated_at: r
+                    .try_get("updated_at")
+                    .map_err(|e| StoreError::Backend(e.to_string()))?,
             })),
             None => Ok(None),
         }
@@ -2004,7 +2323,8 @@ impl Store for PgStore {
         .fetch_one(&self.pool)
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
-        row.try_get("balance_micro").map_err(|e| StoreError::Backend(e.to_string()))
+        row.try_get("balance_micro")
+            .map_err(|e| StoreError::Backend(e.to_string()))
     }
 
     async fn deduct_user_credit(
@@ -2122,10 +2442,14 @@ impl Store for PgStore {
         .map_err(|e| StoreError::Backend(e.to_string()))?;
         let Some(row) = claimed else {
             // Missing / already used / disabled — nothing to do.
-            tx.rollback().await.map_err(|e| StoreError::Backend(e.to_string()))?;
+            tx.rollback()
+                .await
+                .map_err(|e| StoreError::Backend(e.to_string()))?;
             return Ok(None);
         };
-        let amount: i64 = row.try_get("amount_micro").map_err(|e| StoreError::Backend(e.to_string()))?;
+        let amount: i64 = row
+            .try_get("amount_micro")
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         sqlx::query(
             "INSERT INTO user_credits (owner_sub, balance_micro, updated_at) \
              VALUES ($1, $2, $3) \
@@ -2139,7 +2463,9 @@ impl Store for PgStore {
         .execute(&mut *tx)
         .await
         .map_err(|e| StoreError::Backend(e.to_string()))?;
-        tx.commit().await.map_err(|e| StoreError::Backend(e.to_string()))?;
+        tx.commit()
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
         Ok(Some(amount))
     }
 
@@ -2169,7 +2495,8 @@ impl Store for PgStore {
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         match row {
             Some(r) => Ok(Some(
-                r.try_get("multiplier_milli").map_err(|e| StoreError::Backend(e.to_string()))?,
+                r.try_get("multiplier_milli")
+                    .map_err(|e| StoreError::Backend(e.to_string()))?,
             )),
             None => Ok(None),
         }
@@ -2220,7 +2547,10 @@ impl Store for PgStore {
             .await
             .map_err(|e| StoreError::Backend(e.to_string()))?;
         match row {
-            Some(r) => Ok(Some(r.try_get("target").map_err(|e| StoreError::Backend(e.to_string()))?)),
+            Some(r) => Ok(Some(
+                r.try_get("target")
+                    .map_err(|e| StoreError::Backend(e.to_string()))?,
+            )),
             None => Ok(None),
         }
     }
@@ -2343,7 +2673,9 @@ impl Store for PgStore {
                 prompt_hash: r
                     .try_get("prompt_hash")
                     .map_err(|e| StoreError::Backend(e.to_string()))?,
-                model: r.try_get("model").map_err(|e| StoreError::Backend(e.to_string()))?,
+                model: r
+                    .try_get("model")
+                    .map_err(|e| StoreError::Backend(e.to_string()))?,
                 response_body: r
                     .try_get("response_body")
                     .map_err(|e| StoreError::Backend(e.to_string()))?,
@@ -2384,7 +2716,8 @@ impl Store for PgStore {
             .fetch_one(&self.pool)
             .await
             .map_err(|e| StoreError::Backend(e.to_string()))?;
-        row.try_get("n").map_err(|e| StoreError::Backend(e.to_string()))
+        row.try_get("n")
+            .map_err(|e| StoreError::Backend(e.to_string()))
     }
 
     async fn clear_cache_all(&self) -> Result<u64, StoreError> {
@@ -2609,7 +2942,10 @@ mod tests {
     #[tokio::test]
     async fn api_key_create_find_revoke() {
         let store = InMemoryStore::new();
-        store.create_api_key(&key("ak_1", "alice", "h1")).await.unwrap();
+        store
+            .create_api_key(&key("ak_1", "alice", "h1"))
+            .await
+            .unwrap();
         let found = store.find_api_key_by_hash("h1").await.unwrap().unwrap();
         assert_eq!(found.id, "ak_1");
         assert!(found.is_active());
@@ -2620,15 +2956,24 @@ mod tests {
         assert_eq!(after.revoked_at, 99);
         assert!(!after.is_active());
         // Wrong owner cannot revoke.
-        store.create_api_key(&key("ak_2", "bob", "h2")).await.unwrap();
+        store
+            .create_api_key(&key("ak_2", "bob", "h2"))
+            .await
+            .unwrap();
         assert!(!store.revoke_api_key("ak_2", "alice", 1).await.unwrap());
     }
 
     #[tokio::test]
     async fn request_log_scoped_to_owner_and_stats() {
         let store = InMemoryStore::new();
-        store.create_api_key(&key("ak_1", "alice", "h1")).await.unwrap();
-        store.create_api_key(&key("ak_2", "bob", "h2")).await.unwrap();
+        store
+            .create_api_key(&key("ak_1", "alice", "h1"))
+            .await
+            .unwrap();
+        store
+            .create_api_key(&key("ak_2", "bob", "h2"))
+            .await
+            .unwrap();
         for (i, (kid, cached)) in [("ak_1", false), ("ak_1", true), ("ak_2", true)]
             .into_iter()
             .enumerate()
@@ -2674,17 +3019,29 @@ mod tests {
     #[tokio::test]
     async fn budget_set_scoped_and_usage_since_windowed() {
         let store = InMemoryStore::new();
-        store.create_api_key(&key("ak_1", "alice", "h1")).await.unwrap();
+        store
+            .create_api_key(&key("ak_1", "alice", "h1"))
+            .await
+            .unwrap();
         // Owner-scoped: bob cannot set alice's budget; alice can.
-        assert!(!store.set_api_key_budget("ak_1", "bob", 100, 1.0).await.unwrap());
-        assert!(store.set_api_key_budget("ak_1", "alice", 100, 1.0).await.unwrap());
+        assert!(!store
+            .set_api_key_budget("ak_1", "bob", 100, 1.0)
+            .await
+            .unwrap());
+        assert!(store
+            .set_api_key_budget("ak_1", "alice", 100, 1.0)
+            .await
+            .unwrap());
         let k = store.find_api_key_by_hash("h1").await.unwrap().unwrap();
         assert_eq!(k.budget_tokens, 100);
         assert!((k.budget_usd - 1.0).abs() < 1e-9);
         assert!(k.has_budget());
 
         // usage_since sums tokens+cost for ONE key at/after the cutoff only.
-        for (i, (kid, ts)) in [("ak_1", 5), ("ak_1", 10), ("ak_1", 20)].into_iter().enumerate() {
+        for (i, (kid, ts)) in [("ak_1", 5), ("ak_1", 10), ("ak_1", 20)]
+            .into_iter()
+            .enumerate()
+        {
             store
                 .insert_request_log(&RequestLog {
                     id: format!("rq_{i}"),
@@ -2731,11 +3088,18 @@ mod tests {
     #[tokio::test]
     async fn admin_all_keys_usage_stats_and_cache_purge() {
         let store = InMemoryStore::new();
-        store.create_api_key(&key("ak_1", "alice", "h1")).await.unwrap();
-        store.create_api_key(&key("ak_2", "bob", "h2")).await.unwrap();
+        store
+            .create_api_key(&key("ak_1", "alice", "h1"))
+            .await
+            .unwrap();
+        store
+            .create_api_key(&key("ak_2", "bob", "h2"))
+            .await
+            .unwrap();
         // Two prompt hashes: pa produced by alice's key, pb by bob's.
-        for (i, (kid, ph, cached)) in
-            [("ak_1", "pa", false), ("ak_2", "pb", true)].into_iter().enumerate()
+        for (i, (kid, ph, cached)) in [("ak_1", "pa", false), ("ak_2", "pb", true)]
+            .into_iter()
+            .enumerate()
         {
             store
                 .insert_request_log(&RequestLog {
@@ -2777,7 +3141,12 @@ mod tests {
         // All-keys view spans both owners; find-by-id resolves a key's owner.
         assert_eq!(store.list_all_api_keys().await.unwrap().len(), 2);
         assert_eq!(
-            store.find_api_key_by_id("ak_2").await.unwrap().unwrap().owner_sub,
+            store
+                .find_api_key_by_id("ak_2")
+                .await
+                .unwrap()
+                .unwrap()
+                .owner_sub,
             "bob"
         );
         // Cross-owner usage + global stats.
@@ -2847,10 +3216,16 @@ mod tests {
         assert_eq!(after.priority, 99);
         assert_eq!(after.format, "claude", "the outbound format persists");
         assert_eq!(after.group, "team-a", "the token group persists");
-        assert_eq!(after.consecutive_failures, 0, "update must not touch the failure counter");
+        assert_eq!(
+            after.consecutive_failures, 0,
+            "update must not touch the failure counter"
+        );
 
         // Updating / deleting a missing id reports no change.
-        assert!(!store.update_channel(&channel("ch_missing", 0)).await.unwrap());
+        assert!(!store
+            .update_channel(&channel("ch_missing", 0))
+            .await
+            .unwrap());
         assert!(!store.delete_channel("ch_missing").await.unwrap());
         assert!(store.delete_channel("ch_b").await.unwrap());
         assert_eq!(store.list_channels().await.unwrap().len(), 1);
@@ -2862,13 +3237,28 @@ mod tests {
         store.create_channel(&channel("ch_a", 0)).await.unwrap();
 
         // Failures increment and stamp last_error; the new count is returned.
-        assert_eq!(store.record_channel_failure("ch_a", "boom 1").await.unwrap(), 1);
-        assert_eq!(store.record_channel_failure("ch_a", "boom 2").await.unwrap(), 2);
+        assert_eq!(
+            store
+                .record_channel_failure("ch_a", "boom 1")
+                .await
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            store
+                .record_channel_failure("ch_a", "boom 2")
+                .await
+                .unwrap(),
+            2
+        );
         let c = store.find_channel("ch_a").await.unwrap().unwrap();
         assert_eq!(c.consecutive_failures, 2);
         assert_eq!(c.last_error, "boom 2");
         // A missing channel reports 0 (never trips a ban).
-        assert_eq!(store.record_channel_failure("ch_nope", "x").await.unwrap(), 0);
+        assert_eq!(
+            store.record_channel_failure("ch_nope", "x").await.unwrap(),
+            0
+        );
 
         // Success resets the counter and clears the error.
         store.record_channel_success("ch_a").await.unwrap();
@@ -2897,7 +3287,10 @@ mod tests {
         let c = store.find_channel("ch_a").await.unwrap().unwrap();
         assert_eq!(c.last_test_ms, 123);
         assert!(c.last_error.is_empty());
-        store.record_channel_test("ch_a", 45, "connect refused").await.unwrap();
+        store
+            .record_channel_test("ch_a", 45, "connect refused")
+            .await
+            .unwrap();
         let c = store.find_channel("ch_a").await.unwrap().unwrap();
         assert_eq!(c.last_test_ms, 45);
         assert_eq!(c.last_error, "connect refused");
@@ -2937,10 +3330,19 @@ mod tests {
         assert!(store.list_model_prices().await.unwrap().is_empty());
         assert!(store.find_model_price("gpt-4o").await.unwrap().is_none());
 
-        store.upsert_model_price(&price("gpt-4o", 2500, 10_000)).await.unwrap();
-        store.upsert_model_price(&price("gpt-4o-mini", 150, 600)).await.unwrap();
+        store
+            .upsert_model_price(&price("gpt-4o", 2500, 10_000))
+            .await
+            .unwrap();
+        store
+            .upsert_model_price(&price("gpt-4o-mini", 150, 600))
+            .await
+            .unwrap();
         // Upsert on the SAME model key updates in place (no duplicate row).
-        store.upsert_model_price(&price("gpt-4o", 3000, 12_000)).await.unwrap();
+        store
+            .upsert_model_price(&price("gpt-4o", 3000, 12_000))
+            .await
+            .unwrap();
 
         let listed = store.list_model_prices().await.unwrap();
         assert_eq!(listed.len(), 2, "upsert must not duplicate a model");
@@ -2953,7 +3355,10 @@ mod tests {
         assert_eq!(found.completion_per_1k, 12_000);
 
         assert!(store.delete_model_price("gpt-4o").await.unwrap());
-        assert!(!store.delete_model_price("gpt-4o").await.unwrap(), "second delete is a no-op");
+        assert!(
+            !store.delete_model_price("gpt-4o").await.unwrap(),
+            "second delete is a no-op"
+        );
         assert_eq!(store.list_model_prices().await.unwrap().len(), 1);
     }
 
@@ -2961,13 +3366,19 @@ mod tests {
     async fn windowed_rollups_group_and_bucket() {
         use crate::config::DAY_SECS;
         let store = InMemoryStore::new();
-        store.create_api_key(&key("ak_1", "alice", "h1")).await.unwrap();
-        store.create_api_key(&key("ak_2", "bob", "h2")).await.unwrap();
+        store
+            .create_api_key(&key("ak_1", "alice", "h1"))
+            .await
+            .unwrap();
+        store
+            .create_api_key(&key("ak_2", "bob", "h2"))
+            .await
+            .unwrap();
         // Rows on day 0 and day 2 (created_at bucketed by DAY_SECS), two models, two keys.
         let rows = [
-            ("ak_1", "gpt-4o", 10, 20, 300i64, 0i64),          // day 0
-            ("ak_1", "gpt-4o", 5, 5, 100, DAY_SECS * 2 + 5),   // day 2
-            ("ak_2", "mini", 1, 1, 50, DAY_SECS * 2 + 9),      // day 2
+            ("ak_1", "gpt-4o", 10, 20, 300i64, 0i64),        // day 0
+            ("ak_1", "gpt-4o", 5, 5, 100, DAY_SECS * 2 + 5), // day 2
+            ("ak_2", "mini", 1, 1, 50, DAY_SECS * 2 + 9),    // day 2
         ];
         for (i, (kid, model, pt, ct, micro, ts)) in rows.into_iter().enumerate() {
             store
@@ -3024,9 +3435,114 @@ mod tests {
         assert_eq!(one.completion_tokens, 25);
         assert_eq!(one.cost_micro, 400);
         // A key with no rows in the window rolls up to zero.
-        let none = store.usage_for_key_since("ak_2", DAY_SECS * 3).await.unwrap();
+        let none = store
+            .usage_for_key_since("ak_2", DAY_SECS * 3)
+            .await
+            .unwrap();
         assert_eq!(none.requests, 0);
         assert_eq!(none.cost_micro, 0);
+    }
+
+    #[tokio::test]
+    async fn daily_usage_rollups_scope_by_owner_and_model() {
+        use crate::config::DAY_SECS;
+        let store = InMemoryStore::new();
+        store
+            .create_api_key(&key("ak_1", "alice", "h1"))
+            .await
+            .unwrap();
+        store
+            .create_api_key(&key("ak_2", "bob", "h2"))
+            .await
+            .unwrap();
+        let rows = [
+            (
+                "rq_1", "ak_1", "gpt-4o", 10, 20, 300, true, "ok", 11, DAY_SECS,
+            ),
+            (
+                "rq_2",
+                "ak_1",
+                "mini",
+                1,
+                2,
+                50,
+                false,
+                "error",
+                7,
+                DAY_SECS + 9,
+            ),
+            (
+                "rq_3",
+                "ak_2",
+                "gpt-4o",
+                4,
+                6,
+                200,
+                false,
+                "ok",
+                13,
+                DAY_SECS * 2,
+            ),
+        ];
+        for (id, kid, model, pt, ct, micro, cached, status, latency, ts) in rows {
+            store
+                .insert_request_log(&RequestLog {
+                    id: id.to_string(),
+                    api_key_id: kid.to_string(),
+                    model: model.to_string(),
+                    prompt_hash: "p".to_string(),
+                    prompt_tokens: pt,
+                    completion_tokens: ct,
+                    cost_usd: micro as f64 / 1_000_000.0,
+                    cost_micro: micro,
+                    cached,
+                    status: status.to_string(),
+                    latency_ms: latency,
+                    created_at: ts,
+                })
+                .await
+                .unwrap();
+        }
+
+        let global = store.daily_usage_since(DAY_SECS, None).await.unwrap();
+        assert_eq!(global.len(), 2);
+        assert_eq!(global[0].day_index, 1);
+        assert_eq!(global[0].requests, 2);
+        assert_eq!(global[0].errors, 1);
+        assert_eq!(global[0].cached_hits, 1);
+        assert_eq!(global[0].prompt_tokens, 11);
+        assert_eq!(global[0].completion_tokens, 22);
+        assert_eq!(global[0].cost_micro, 350);
+        assert_eq!(global[0].latency_ms_sum, 18);
+
+        let alice = store
+            .daily_usage_since(DAY_SECS, Some("alice"))
+            .await
+            .unwrap();
+        assert_eq!(alice.len(), 1);
+        assert_eq!(alice[0].requests, 2);
+        assert_eq!(alice[0].cost_micro, 350);
+        let bob = store
+            .daily_usage_since(DAY_SECS, Some("bob"))
+            .await
+            .unwrap();
+        assert_eq!(bob.len(), 1);
+        assert_eq!(bob[0].day_index, 2);
+        assert_eq!(bob[0].cost_micro, 200);
+
+        let by_model = store
+            .daily_model_usage_since(DAY_SECS, Some("alice"))
+            .await
+            .unwrap();
+        assert_eq!(by_model.len(), 2);
+        assert_eq!(by_model[0].day_index, 1);
+        assert_eq!(by_model[0].model, "gpt-4o");
+        assert_eq!(by_model[0].tokens, 30);
+        assert_eq!(by_model[0].cost_micro, 300);
+        assert_eq!(by_model[1].model, "mini");
+        assert_eq!(by_model[1].requests, 1);
+        assert_eq!(by_model[1].tokens, 3);
+        assert_eq!(by_model[1].cost_micro, 50);
     }
 
     /// A request-log row with an explicit status/model, for the asset-management tests.
@@ -3053,14 +3569,37 @@ mod tests {
         // No row => None (the caller falls back to per-key budget).
         assert!(store.find_user_credit("alice").await.unwrap().is_none());
         // First adjust CREATES the row; a second ADDS to the stored balance (race-safe).
-        assert_eq!(store.adjust_user_credit("alice", 5_000_000, 10).await.unwrap(), 5_000_000);
-        assert_eq!(store.adjust_user_credit("alice", -1_000_000, 20).await.unwrap(), 4_000_000);
+        assert_eq!(
+            store
+                .adjust_user_credit("alice", 5_000_000, 10)
+                .await
+                .unwrap(),
+            5_000_000
+        );
+        assert_eq!(
+            store
+                .adjust_user_credit("alice", -1_000_000, 20)
+                .await
+                .unwrap(),
+            4_000_000
+        );
         let c = store.find_user_credit("alice").await.unwrap().unwrap();
         assert_eq!(c.balance_micro, 4_000_000);
         assert_eq!(c.updated_at, 20);
         // Deduct only touches an EXISTING row.
-        store.deduct_user_credit("alice", 500_000, 30).await.unwrap();
-        assert_eq!(store.find_user_credit("alice").await.unwrap().unwrap().balance_micro, 3_500_000);
+        store
+            .deduct_user_credit("alice", 500_000, 30)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .find_user_credit("alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .balance_micro,
+            3_500_000
+        );
         // Deducting a non-existent owner is a silent no-op (the fallback contract).
         store.deduct_user_credit("nobody", 999, 40).await.unwrap();
         assert!(store.find_user_credit("nobody").await.unwrap().is_none());
@@ -3078,16 +3617,49 @@ mod tests {
         let mut unlimited = key("ak_u", "alice", "hu");
         unlimited.token_quota = -1;
         store.create_api_key(&unlimited).await.unwrap();
-        store.decrement_token_quota("ak_u", 1_000_000).await.unwrap();
-        assert_eq!(store.find_api_key_by_id("ak_u").await.unwrap().unwrap().token_quota, -1);
+        store
+            .decrement_token_quota("ak_u", 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .find_api_key_by_id("ak_u")
+                .await
+                .unwrap()
+                .unwrap()
+                .token_quota,
+            -1
+        );
         // A metered key decrements, clamped at 0 (never crosses into the -1 sentinel).
         let mut capped = key("ak_c", "alice", "hc");
         capped.token_quota = 1_500_000;
         store.create_api_key(&capped).await.unwrap();
-        store.decrement_token_quota("ak_c", 1_000_000).await.unwrap();
-        assert_eq!(store.find_api_key_by_id("ak_c").await.unwrap().unwrap().token_quota, 500_000);
-        store.decrement_token_quota("ak_c", 9_000_000).await.unwrap();
-        assert_eq!(store.find_api_key_by_id("ak_c").await.unwrap().unwrap().token_quota, 0);
+        store
+            .decrement_token_quota("ak_c", 1_000_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .find_api_key_by_id("ak_c")
+                .await
+                .unwrap()
+                .unwrap()
+                .token_quota,
+            500_000
+        );
+        store
+            .decrement_token_quota("ak_c", 9_000_000)
+            .await
+            .unwrap();
+        assert_eq!(
+            store
+                .find_api_key_by_id("ak_c")
+                .await
+                .unwrap()
+                .unwrap()
+                .token_quota,
+            0
+        );
     }
 
     #[tokio::test]
@@ -3104,14 +3676,28 @@ mod tests {
         };
         store.create_redemption(&code).await.unwrap();
         // First redeem credits the user and returns the amount.
-        assert_eq!(store.redeem_code("GIFT-1", "alice", 100).await.unwrap(), Some(2_000_000));
-        assert_eq!(store.find_user_credit("alice").await.unwrap().unwrap().balance_micro, 2_000_000);
+        assert_eq!(
+            store.redeem_code("GIFT-1", "alice", 100).await.unwrap(),
+            Some(2_000_000)
+        );
+        assert_eq!(
+            store
+                .find_user_credit("alice")
+                .await
+                .unwrap()
+                .unwrap()
+                .balance_micro,
+            2_000_000
+        );
         // Second redeem is refused (single-use) and credits nothing more.
         assert_eq!(store.redeem_code("GIFT-1", "bob", 200).await.unwrap(), None);
         assert!(store.find_user_credit("bob").await.unwrap().is_none());
         // A missing code and a disabled code both return None.
         assert_eq!(store.redeem_code("NOPE", "alice", 1).await.unwrap(), None);
-        let code2 = Redemption { code: "GIFT-2".to_string(), ..code.clone() };
+        let code2 = Redemption {
+            code: "GIFT-2".to_string(),
+            ..code.clone()
+        };
         store.create_redemption(&code2).await.unwrap();
         assert!(store.disable_redemption("GIFT-2").await.unwrap());
         assert_eq!(store.redeem_code("GIFT-2", "alice", 1).await.unwrap(), None);
@@ -3125,11 +3711,17 @@ mod tests {
         // Ratios: unset => None (=> 1.0x); upsert then update-in-place; delete.
         assert!(store.find_group_ratio("team-a").await.unwrap().is_none());
         store
-            .upsert_group_ratio(&GroupRatio { group_name: "team-a".to_string(), multiplier_milli: 1500 })
+            .upsert_group_ratio(&GroupRatio {
+                group_name: "team-a".to_string(),
+                multiplier_milli: 1500,
+            })
             .await
             .unwrap();
         store
-            .upsert_group_ratio(&GroupRatio { group_name: "team-a".to_string(), multiplier_milli: 2000 })
+            .upsert_group_ratio(&GroupRatio {
+                group_name: "team-a".to_string(),
+                multiplier_milli: 2000,
+            })
             .await
             .unwrap();
         assert_eq!(store.find_group_ratio("team-a").await.unwrap(), Some(2000));
@@ -3139,10 +3731,16 @@ mod tests {
         // Aliases: unset => None; upsert; resolve; delete.
         assert!(store.find_model_alias("gpt-4").await.unwrap().is_none());
         store
-            .upsert_model_alias(&ModelAlias { alias: "gpt-4".to_string(), target: "gpt-4o".to_string() })
+            .upsert_model_alias(&ModelAlias {
+                alias: "gpt-4".to_string(),
+                target: "gpt-4o".to_string(),
+            })
             .await
             .unwrap();
-        assert_eq!(store.find_model_alias("gpt-4").await.unwrap().as_deref(), Some("gpt-4o"));
+        assert_eq!(
+            store.find_model_alias("gpt-4").await.unwrap().as_deref(),
+            Some("gpt-4o")
+        );
         assert_eq!(store.list_model_aliases().await.unwrap().len(), 1);
         assert!(store.delete_model_alias("gpt-4").await.unwrap());
         assert!(store.find_model_alias("gpt-4").await.unwrap().is_none());
@@ -3151,12 +3749,27 @@ mod tests {
     #[tokio::test]
     async fn owner_rollup_and_log_query_filters_and_keyset() {
         let store = InMemoryStore::new();
-        store.create_api_key(&key("ak_1", "alice", "h1")).await.unwrap();
-        store.create_api_key(&key("ak_2", "bob", "h2")).await.unwrap();
+        store
+            .create_api_key(&key("ak_1", "alice", "h1"))
+            .await
+            .unwrap();
+        store
+            .create_api_key(&key("ak_2", "bob", "h2"))
+            .await
+            .unwrap();
         // alice: two ok rows (gpt-4o), bob: one error row (mini).
-        store.insert_request_log(&logrow("rq_1", "ak_1", "gpt-4o", 300, "ok", 10)).await.unwrap();
-        store.insert_request_log(&logrow("rq_2", "ak_1", "gpt-4o", 100, "ok", 20)).await.unwrap();
-        store.insert_request_log(&logrow("rq_3", "ak_2", "mini", 0, "error", 30)).await.unwrap();
+        store
+            .insert_request_log(&logrow("rq_1", "ak_1", "gpt-4o", 300, "ok", 10))
+            .await
+            .unwrap();
+        store
+            .insert_request_log(&logrow("rq_2", "ak_1", "gpt-4o", 100, "ok", 20))
+            .await
+            .unwrap();
+        store
+            .insert_request_log(&logrow("rq_3", "ak_2", "mini", 0, "error", 30))
+            .await
+            .unwrap();
 
         // Per-owner rollup, highest cost first (alice 400 > bob 0).
         let owners = store.usage_by_owner_since(0).await.unwrap();
@@ -3167,7 +3780,10 @@ mod tests {
 
         // Unfiltered newest-first.
         let all = store
-            .query_logs(&LogFilter { limit: 10, ..LogFilter::default() })
+            .query_logs(&LogFilter {
+                limit: 10,
+                ..LogFilter::default()
+            })
             .await
             .unwrap();
         assert_eq!(all.len(), 3);
@@ -3177,7 +3793,11 @@ mod tests {
 
         // Filter by owner term.
         let alice = store
-            .query_logs(&LogFilter { term: "alice".to_string(), limit: 10, ..LogFilter::default() })
+            .query_logs(&LogFilter {
+                term: "alice".to_string(),
+                limit: 10,
+                ..LogFilter::default()
+            })
             .await
             .unwrap();
         assert_eq!(alice.len(), 2);
@@ -3185,7 +3805,11 @@ mod tests {
 
         // Filter by status=error.
         let errs = store
-            .query_logs(&LogFilter { status: "error".to_string(), limit: 10, ..LogFilter::default() })
+            .query_logs(&LogFilter {
+                status: "error".to_string(),
+                limit: 10,
+                ..LogFilter::default()
+            })
             .await
             .unwrap();
         assert_eq!(errs.len(), 1);
@@ -3193,14 +3817,21 @@ mod tests {
 
         // Filter by model substring.
         let g4 = store
-            .query_logs(&LogFilter { model: "gpt".to_string(), limit: 10, ..LogFilter::default() })
+            .query_logs(&LogFilter {
+                model: "gpt".to_string(),
+                limit: 10,
+                ..LogFilter::default()
+            })
             .await
             .unwrap();
         assert_eq!(g4.len(), 2);
 
         // Keyset pagination: page size 2 then the cursor yields the 3rd (oldest) row.
         let page1 = store
-            .query_logs(&LogFilter { limit: 2, ..LogFilter::default() })
+            .query_logs(&LogFilter {
+                limit: 2,
+                ..LogFilter::default()
+            })
             .await
             .unwrap();
         assert_eq!(page1.len(), 2);
@@ -3221,7 +3852,11 @@ mod tests {
 
         // A window `since` drops older rows.
         let recent = store
-            .query_logs(&LogFilter { since: 25, limit: 10, ..LogFilter::default() })
+            .query_logs(&LogFilter {
+                since: 25,
+                limit: 10,
+                ..LogFilter::default()
+            })
             .await
             .unwrap();
         assert_eq!(recent.len(), 1);

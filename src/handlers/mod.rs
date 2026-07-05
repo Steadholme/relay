@@ -12,7 +12,10 @@
 pub mod admin;
 pub mod assets;
 pub mod console;
+pub mod dashboard;
 pub mod health;
+pub mod models;
+pub mod playground;
 pub mod v1;
 
 use axum::http::{header, StatusCode};
@@ -36,7 +39,11 @@ pub fn json_ok(value: serde_json::Value) -> Response {
 /// A small JSON error envelope (`{ ok:false, error }`) for the additive `*.json` endpoints. The
 /// browser rolls its optimistic update back and toasts `error` (rendered via `textContent`).
 pub fn json_error(status: StatusCode, message: &str) -> Response {
-    (status, Json(serde_json::json!({ "ok": false, "error": message }))).into_response()
+    (
+        status,
+        Json(serde_json::json!({ "ok": false, "error": message })),
+    )
+        .into_response()
 }
 
 /// The Relay app-tile mark — a Lucide-style "zap" (the gateway energizes / routes calls).
@@ -56,6 +63,14 @@ pub const LOGOUT_URL: &str = "https://sso.w33d.xyz/_gw/auth/logout";
 /// Branded page + error shells.
 const PAGE_HTML: &str = include_str!("../../templates/page.html");
 const ERROR_HTML: &str = include_str!("../../templates/error.html");
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Section {
+    Console,
+    Models,
+    Playground,
+    Admin,
+}
 
 /// Format epoch seconds as a compact UTC timestamp `YYYY-MM-DD HH:MM:SSZ`.
 pub fn fmt_ts(secs: i64) -> String {
@@ -80,12 +95,12 @@ pub fn short(s: &str, n: usize) -> String {
 
 /// Render the shared HTML page shell with the app-bar. `title` is the app-bar page label, `email`
 /// the signed-in identity (shown when known), `body` the already-escaped main content HTML.
-pub fn page(title: &str, email: Option<&str>, body: &str) -> String {
+pub fn page(section: Section, title: &str, email: Option<&str>, body: &str) -> String {
     PAGE_HTML
         .replace("{{CSS}}", APP_CSS)
         .replace("{{ICON}}", APP_ICON_SVG)
         .replace("{{TITLE}}", &esc(title))
-        .replace("{{NAV}}", &nav(title))
+        .replace("{{NAV}}", &nav(section))
         .replace("{{USERBOX}}", &userbox(email))
         .replace("{{BODY}}", body)
         .replace("{{SCRIPT}}", APP_JS)
@@ -103,21 +118,44 @@ pub fn html_with_csrf(status: StatusCode, body: String, csrf: &str) -> Response 
 
 /// A `303 See Other` redirect (post/redirect/get).
 pub fn redirect(location: &str) -> Response {
-    (StatusCode::SEE_OTHER, [(header::LOCATION, location.to_string())]).into_response()
+    (
+        StatusCode::SEE_OTHER,
+        [(header::LOCATION, location.to_string())],
+    )
+        .into_response()
 }
 
-/// The app-bar section nav. It offers only this surface's real destinations: the per-owner
-/// console (`/`) and — when rendering the operator surface — the admin panel (`/admin`). The
-/// current section is marked `.is-active`. The admin link is emitted ONLY on the admin page
-/// (keyed off its title), so ordinary users are never handed a link that would 403.
-pub fn nav(title: &str) -> String {
-    let on_admin = title == "Relay Admin";
+/// The app-bar section nav. It offers SSO user surfaces to every signed-in user. The admin link is
+/// emitted ONLY on the admin page, so ordinary users are never handed a link that would 403.
+pub fn nav(section: Section) -> String {
     let console = format!(
         "<a class=\"appnav{active}\" href=\"/\">{icon}<span>Console</span></a>",
-        active = if on_admin { "" } else { " is-active" },
+        active = if section == Section::Console {
+            " is-active"
+        } else {
+            ""
+        },
         icon = ICON_CONSOLE,
     );
-    let admin = if on_admin {
+    let models = format!(
+        "<a class=\"appnav{active}\" href=\"/models\">{icon}<span>Models</span></a>",
+        active = if section == Section::Models {
+            " is-active"
+        } else {
+            ""
+        },
+        icon = ICON_GRID,
+    );
+    let playground = format!(
+        "<a class=\"appnav{active}\" href=\"/playground\">{icon}<span>Playground</span></a>",
+        active = if section == Section::Playground {
+            " is-active"
+        } else {
+            ""
+        },
+        icon = ICON_CONSOLE,
+    );
+    let admin = if section == Section::Admin {
         format!(
             "<a class=\"appnav is-active\" href=\"/admin\">{icon}<span>Admin</span></a>",
             icon = ICON_ADMIN,
@@ -125,7 +163,7 @@ pub fn nav(title: &str) -> String {
     } else {
         String::new()
     };
-    format!("{console}{admin}")
+    format!("{console}{models}{playground}{admin}")
 }
 
 /// The right side of the app-bar: an "All apps" waffle to the apex portal, then the avatar
@@ -136,7 +174,11 @@ pub fn userbox(email: Option<&str>) -> String {
     // `avatar` is either escaped initials (identity known) or an inline SVG glyph (unknown).
     let (avatar, name, sub) = match email {
         Some(e) if !e.is_empty() => (esc(&initials(e)), esc(&local_part(e)), esc(e)),
-        _ => (ICON_ACCOUNT.to_string(), "Account".to_string(), "Not signed in".to_string()),
+        _ => (
+            ICON_ACCOUNT.to_string(),
+            "Account".to_string(),
+            "Not signed in".to_string(),
+        ),
     };
     format!(
         concat!(
@@ -201,7 +243,7 @@ pub fn render_error(
     let body = ERROR_HTML
         .replace("{{CSS}}", APP_CSS)
         .replace("{{ICON}}", APP_ICON_SVG)
-        .replace("{{NAV}}", &nav("Relay"))
+        .replace("{{NAV}}", &nav(Section::Console))
         .replace("{{USERBOX}}", &userbox(email))
         .replace("{{STATUS}}", &status.as_u16().to_string())
         .replace("{{HEADING}}", &esc(heading))

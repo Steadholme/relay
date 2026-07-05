@@ -6,7 +6,7 @@
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use relay::auth;
-use relay::model::ApiKey;
+use relay::model::{ApiKey, ModelPrice};
 use relay::{app, build_dev_state, now_secs, AppState};
 use tower::ServiceExt;
 
@@ -59,7 +59,9 @@ async fn chat_completions_requires_a_key() {
     let state = build_dev_state();
     let req = Request::post("/v1/chat/completions")
         .header("content-type", "application/json")
-        .body(Body::from(r#"{"model":"x","messages":[{"role":"user","content":"hi"}]}"#))
+        .body(Body::from(
+            r#"{"model":"x","messages":[{"role":"user","content":"hi"}]}"#,
+        ))
         .unwrap();
     let resp = app(state).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
@@ -103,7 +105,10 @@ async fn stub_completion_and_cache_hit() {
     let resp2 = router.clone().oneshot(make()).await.unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
     let body2 = body_string(resp2).await;
-    assert_eq!(body1, body2, "cache hit must return the stored body verbatim");
+    assert_eq!(
+        body1, body2,
+        "cache hit must return the stored body verbatim"
+    );
 }
 
 #[tokio::test]
@@ -174,7 +179,11 @@ async fn streaming_bypasses_cache_read_and_write() {
     let resp = router.clone().oneshot(stream_req()).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let _ = body_string(resp).await;
-    assert_eq!(state.store.cache_size().await.unwrap(), 0, "stream must not write the cache");
+    assert_eq!(
+        state.store.cache_size().await.unwrap(),
+        0,
+        "stream must not write the cache"
+    );
 
     // 2. The identical NON-stream request is a miss served fresh, populating the cache as before.
     let json_req = Request::post("/v1/chat/completions")
@@ -187,7 +196,10 @@ async fn streaming_bypasses_cache_read_and_write() {
     let resp2 = router.clone().oneshot(json_req).await.unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
     assert_eq!(
-        resp2.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+        resp2
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
         "application/json"
     );
     let v: serde_json::Value = serde_json::from_str(&body_string(resp2).await).unwrap();
@@ -199,7 +211,10 @@ async fn streaming_bypasses_cache_read_and_write() {
     let resp3 = router.clone().oneshot(stream_req()).await.unwrap();
     assert_eq!(resp3.status(), StatusCode::OK);
     assert_eq!(
-        resp3.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+        resp3
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
         "text/event-stream"
     );
     let body3 = body_string(resp3).await;
@@ -306,7 +321,10 @@ async fn stream_budget_precheck_enforces_429() {
         .unwrap();
     assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
     assert_eq!(
-        resp2.headers().get(axum::http::header::CONTENT_TYPE).unwrap(),
+        resp2
+            .headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
         "application/json"
     );
     let v: serde_json::Value = serde_json::from_str(&body_string(resp2).await).unwrap();
@@ -334,7 +352,106 @@ async fn models_lists_stub_for_keyed_caller() {
         .iter()
         .map(|m| m["id"].as_str().unwrap())
         .collect();
-    assert!(ids.contains(&"relay-embed-stub"), "models must advertise the embeddings stub");
+    assert!(
+        ids.contains(&"relay-embed-stub"),
+        "models must advertise the embeddings stub"
+    );
+}
+
+#[tokio::test]
+async fn model_catalog_page_renders_price_rows_and_nav() {
+    let state = build_dev_state();
+    state
+        .store
+        .upsert_model_price(&ModelPrice {
+            model: "gpt-4o".to_string(),
+            prompt_per_1k: 2500,
+            completion_per_1k: 10_000,
+            enabled: true,
+        })
+        .await
+        .unwrap();
+    let resp = app(state)
+        .oneshot(
+            Request::get("/models")
+                .header("x-auth-subject", "u_test")
+                .header("x-auth-email", "u@test.local")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let body = body_string(resp).await;
+    assert!(body.contains("Model catalog"));
+    assert!(body.contains("gpt-4o"));
+    assert!(body.contains("$2.50"));
+    assert!(body.contains("href=\"/models\""));
+    assert!(body.contains("href=\"/playground\""));
+}
+
+#[tokio::test]
+async fn playground_html_post_forces_buffered_completion() {
+    let state = build_dev_state();
+    let _secret = seed_key(&state).await;
+    let router = app(state);
+    let (cookie, token) = csrf_pair();
+    let resp = router
+        .oneshot(
+            Request::post("/playground/run")
+                .header("x-auth-subject", "u_test")
+                .header("x-auth-email", "u@test.local")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf_token={token}&key_id=ak_test&model=relay-stub&temperature=0.7&max_tokens=64&stream=1&transcript=%5B%5D&prompt=hello"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    assert_ne!(
+        resp.headers()
+            .get(axum::http::header::CONTENT_TYPE)
+            .unwrap(),
+        "text/event-stream"
+    );
+    let body = body_string(resp).await;
+    assert!(body.contains("Assistant"));
+    assert!(body.contains("Raw response"));
+    assert!(body.contains("relay-stub"));
+}
+
+#[tokio::test]
+async fn playground_json_post_returns_completion_payload() {
+    let state = build_dev_state();
+    let _secret = seed_key(&state).await;
+    let router = app(state);
+    let (cookie, token) = csrf_pair();
+    let resp = router
+        .oneshot(
+            Request::post("/playground/run.json")
+                .header("x-auth-subject", "u_test")
+                .header("x-auth-email", "u@test.local")
+                .header("cookie", cookie)
+                .header("content-type", "application/x-www-form-urlencoded")
+                .body(Body::from(format!(
+                    "csrf_token={token}&key_id=ak_test&model=relay-stub&temperature=0.7&max_tokens=64&transcript=%5B%5D&prompt=hello"
+                )))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
+    assert_eq!(v["ok"], true);
+    assert!(v["content"]
+        .as_str()
+        .unwrap()
+        .contains("[relay-stub: no upstream configured]"));
+    assert!(v["prompt_tokens"].as_i64().unwrap() > 0);
+    assert!(v["transcript"].as_str().unwrap().contains("assistant"));
 }
 
 #[tokio::test]
@@ -347,7 +464,9 @@ async fn embeddings_requires_a_key() {
     let resp = app(state).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::UNAUTHORIZED);
     assert_eq!(
-        resp.headers().get(axum::http::header::WWW_AUTHENTICATE).unwrap(),
+        resp.headers()
+            .get(axum::http::header::WWW_AUTHENTICATE)
+            .unwrap(),
         "Bearer"
     );
 }
@@ -387,7 +506,9 @@ async fn embeddings_stub_shape_and_determinism() {
     let single = Request::post("/v1/embeddings")
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {secret}"))
-        .body(Body::from(r#"{"model":"relay-embed-stub","input":"the quick brown fox"}"#))
+        .body(Body::from(
+            r#"{"model":"relay-embed-stub","input":"the quick brown fox"}"#,
+        ))
         .unwrap();
     let resp2 = router.clone().oneshot(single).await.unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
@@ -459,7 +580,10 @@ async fn temperature_splits_cache_key() {
     let b15 = body_string(router.clone().oneshot(make("1.5")).await.unwrap()).await;
     let v0: serde_json::Value = serde_json::from_str(&b0).unwrap();
     let v15: serde_json::Value = serde_json::from_str(&b15).unwrap();
-    assert_ne!(v0["id"], v15["id"], "different temperature must be a cache miss");
+    assert_ne!(
+        v0["id"], v15["id"],
+        "different temperature must be a cache miss"
+    );
 
     // Repeating temp=0 IS a cache hit -> the stored body verbatim (same id).
     let b0_again = body_string(router.clone().oneshot(make("0")).await.unwrap()).await;
@@ -570,13 +694,20 @@ async fn admin_set_budget_on_any_key() {
         .header("x-auth-groups", "infra-admins")
         .header("content-type", "application/x-www-form-urlencoded")
         .header("cookie", cookie)
-        .body(Body::from(format!("csrf_token={token}&budget_tokens=500&budget_usd=2.5")))
+        .body(Body::from(format!(
+            "csrf_token={token}&budget_tokens=500&budget_usd=2.5"
+        )))
         .unwrap();
     let resp = app(state.clone()).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
 
     // The budget landed on another owner's key.
-    let k = state.store.find_api_key_by_id("ak_bob").await.unwrap().unwrap();
+    let k = state
+        .store
+        .find_api_key_by_id("ak_bob")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(k.budget_tokens, 500);
     assert!((k.budget_usd - 2.5).abs() < 1e-9);
 }
@@ -621,7 +752,10 @@ async fn admin_cache_purge_all_and_by_owner() {
                 r#"{{"model":"relay-stub","messages":[{{"role":"user","content":"{content}"}}]}}"#
             )))
             .unwrap();
-        assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+        assert_eq!(
+            router.clone().oneshot(req).await.unwrap().status(),
+            StatusCode::OK
+        );
     }
     assert_eq!(state.store.cache_size().await.unwrap(), 2);
 
@@ -646,7 +780,10 @@ async fn admin_cache_purge_all_and_by_owner() {
             r#"{"model":"relay-stub","messages":[{"role":"user","content":"a third admin prompt"}]}"#,
         ))
         .unwrap();
-    assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::OK);
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::OK
+    );
     assert_eq!(state.store.cache_size().await.unwrap(), 1);
 
     let (cookie, token) = csrf_pair();

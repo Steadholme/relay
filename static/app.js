@@ -96,10 +96,14 @@
   function attachCopy() {
     document.querySelectorAll("[data-copy]").forEach(function (el) {
       if (el.dataset.copyBound) return; el.dataset.copyBound = "1";
+      if (el.tagName === "BUTTON") {
+        el.addEventListener("click", function () { copyText(el.getAttribute("data-copy") || el.textContent, el); });
+        return;
+      }
       var btn = document.createElement("button");
       btn.type = "button"; btn.className = "copy-btn"; btn.textContent = "Copy";
       btn.setAttribute("aria-label", "Copy to clipboard");
-      btn.addEventListener("click", function () { copyText(el.textContent, btn); });
+      btn.addEventListener("click", function () { copyText(el.getAttribute("data-copy") || el.textContent, btn); });
       el.insertAdjacentElement("afterend", btn);
     });
     document.querySelectorAll(".token-reveal").forEach(function (box) {
@@ -198,8 +202,8 @@
     var snapshot = head ? head.innerHTML : null; // our own trusted prior markup
     var action = form.action, csrf = csrfOf(form);
     if (head) {
-      var badge = head.querySelector(".state-badge");
-      if (badge) { badge.className = "state-badge state-badge--closed"; badge.textContent = "revoked"; }
+      var badge = head.querySelector(".state-badge,.pill");
+      if (badge) { badge.className = "pill pill-down"; badge.textContent = "revoked"; }
     }
     form.remove(); // optimistic
     var r = await postJson(action, { csrf_token: csrf });
@@ -226,6 +230,114 @@
     }
   }
 
+  // ---- playground ------------------------------------------------------------
+  function pgMsg(role, content) {
+    var msg = document.createElement("div");
+    msg.className = "msg " + (role === "assistant" ? "msg--assistant" : "msg--user");
+    var r = document.createElement("div");
+    r.className = "msg__role";
+    r.textContent = role === "assistant" ? "Assistant" : "You";
+    var b = document.createElement("div");
+    b.className = "msg__body";
+    b.textContent = content || "";
+    msg.appendChild(r);
+    msg.appendChild(b);
+    return { wrap: msg, body: b };
+  }
+  function pgTranscript(form) {
+    var hidden = form.querySelector("#pg-transcript");
+    try {
+      var parsed = JSON.parse((hidden && hidden.value) || "[]");
+      return Array.isArray(parsed) ? parsed : [];
+    } catch (e) { return []; }
+  }
+  function pgSetTranscript(form, messages) {
+    var hidden = form.querySelector("#pg-transcript");
+    if (hidden) hidden.value = JSON.stringify(messages.slice(-40));
+  }
+  function pgMeta(msg, model, data) {
+    var meta = document.createElement("div");
+    meta.className = "msg__meta";
+    var tokens = (Number(data.prompt_tokens || 0) + Number(data.completion_tokens || 0));
+    meta.textContent = model + " · " + tokens + " tokens · $" + (Number(data.cost_micro || 0) / 1000000).toFixed(4) + " · " + Number(data.latency_ms || 0) + " ms";
+    if (data.cached) {
+      var pill = document.createElement("span");
+      pill.className = "pill pill-info";
+      pill.textContent = "cached";
+      meta.appendChild(document.createTextNode(" "));
+      meta.appendChild(pill);
+    }
+    msg.appendChild(meta);
+  }
+  async function handlePlayground(form) {
+    var prompt = form.querySelector('textarea[name="prompt"]');
+    var text = prompt ? prompt.value.trim() : "";
+    if (!text) { if (prompt) prompt.focus(); return; }
+    var box = document.getElementById("pg-msgs");
+    if (!box) return;
+    var empty = box.querySelector(".empty");
+    if (empty) empty.remove();
+    var user = pgMsg("user", text);
+    box.appendChild(user.wrap);
+    var assistant = pgMsg("assistant", "");
+    box.appendChild(assistant.wrap);
+    var btn = form.querySelector('button[type="submit"]');
+    var label = btn ? btn.textContent : "Send";
+    setBusy(btn, true); if (btn) btn.textContent = "Sending…";
+    var fields = new URLSearchParams(new FormData(form));
+    try {
+      var res = await fetch("/playground/run.json", {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json, text/event-stream" },
+        body: fields.toString(),
+        credentials: "same-origin",
+      });
+      var ct = res.headers.get("content-type") || "";
+      if (ct.indexOf("text/event-stream") === -1) {
+        var data = await res.json().catch(function () { return {}; });
+        if (!res.ok || !data.ok) throw new Error(data.error || "Playground request failed.");
+        assistant.body.textContent = data.content || "";
+        pgMeta(assistant.wrap, fields.get("model") || "", data);
+        if (data.transcript) {
+          form.querySelector("#pg-transcript").value = data.transcript;
+        } else {
+          var t = pgTranscript(form); t.push({ role: "user", content: text }, { role: "assistant", content: data.content || "" }); pgSetTranscript(form, t);
+        }
+      } else {
+        var reader = res.body && res.body.getReader ? res.body.getReader() : null;
+        if (!reader) throw new Error("Streaming is not supported by this browser.");
+        var decoder = new TextDecoder();
+        var buf = "", full = "";
+        while (true) {
+          var chunk = await reader.read();
+          if (chunk.done) break;
+          buf += decoder.decode(chunk.value, { stream: true });
+          var lines = buf.split("\n");
+          buf = lines.pop() || "";
+          lines.forEach(function (line) {
+            if (line.indexOf("data: ") !== 0) return;
+            var payload = line.slice(6).trim();
+            if (!payload || payload === "[DONE]") return;
+            try {
+              var evt = JSON.parse(payload);
+              var delta = evt.choices && evt.choices[0] && evt.choices[0].delta && evt.choices[0].delta.content;
+              if (delta) { full += delta; assistant.body.textContent = full; }
+            } catch (e) { /* ignore malformed upstream event */ }
+          });
+        }
+        var transcript = pgTranscript(form);
+        transcript.push({ role: "user", content: text }, { role: "assistant", content: full });
+        pgSetTranscript(form, transcript);
+      }
+      if (prompt) prompt.value = "";
+    } catch (e) {
+      assistant.body.textContent = e.message || "Playground request failed.";
+      toast(assistant.body.textContent, "err");
+    } finally {
+      setBusy(btn, false); if (btn) btn.textContent = label;
+    }
+  }
+
   // ---- wire-up (event delegation so restored nodes stay live) --------------
   function init() {
     // Drop inline confirm()s on JS-enhanced forms so we don't double-prompt.
@@ -233,6 +345,12 @@
       f.removeAttribute("onsubmit");
     });
     attachCopy();
+    document.querySelectorAll('#pg-form input[type="range"][name="temperature"]').forEach(function (range) {
+      var out = range.parentNode && range.parentNode.querySelector("output");
+      if (!out || range.dataset.outputBound) return;
+      range.dataset.outputBound = "1";
+      range.addEventListener("input", function () { out.textContent = range.value; });
+    });
   }
 
   document.addEventListener("submit", function (e) {
@@ -243,6 +361,7 @@
     else if (form.matches("[data-relay-delete]")) { e.preventDefault(); handleDeleteChannel(form); }
     else if (form.matches("[data-relay-revoke]")) { e.preventDefault(); handleRevoke(form); }
     else if (form.matches("[data-relay-redeem]")) { e.preventDefault(); handleRedeem(form); }
+    else if (form.matches("#pg-form")) { e.preventDefault(); handlePlayground(form); }
   });
 
   if (document.readyState === "loading") document.addEventListener("DOMContentLoaded", init);

@@ -69,8 +69,15 @@ pub fn app(state: AppState) -> Router {
         .route("/keys", post(handlers::console::create_key))
         .route("/keys/{id}/revoke", post(handlers::console::revoke_key))
         // Additive JSON sibling for the optimistic (no-reload) revoke; the form route above stays.
-        .route("/keys/{id}/revoke.json", post(handlers::console::revoke_key_json))
+        .route(
+            "/keys/{id}/revoke.json",
+            post(handlers::console::revoke_key_json),
+        )
         .route("/keys/{id}/budget", post(handlers::console::set_budget))
+        .route("/models", get(handlers::models::catalog))
+        .route("/playground", get(handlers::playground::playground))
+        .route("/playground/run", post(handlers::playground::run))
+        .route("/playground/run.json", post(handlers::playground::run_json))
         // --- user credits: redeem a gift/recharge code into the caller's balance ---
         .route("/redeem", post(handlers::assets::redeem_submit))
         // Additive JSON sibling for the in-place wallet update; the form route above stays.
@@ -80,15 +87,27 @@ pub fn app(state: AppState) -> Router {
         // --- admin: request-log query view (filters + keyset pagination) ---
         .route("/admin/logs", get(handlers::assets::logs))
         // --- admin: per-user credit adjust (audited) ---
-        .route("/admin/credits/adjust", post(handlers::assets::adjust_credit))
+        .route(
+            "/admin/credits/adjust",
+            post(handlers::assets::adjust_credit),
+        )
         // --- admin: redemption codes (batch-generate / disable) ---
-        .route("/admin/redemptions", post(handlers::assets::create_redemptions))
-        .route("/admin/redemptions/disable", post(handlers::assets::disable_redemption))
+        .route(
+            "/admin/redemptions",
+            post(handlers::assets::create_redemptions),
+        )
+        .route(
+            "/admin/redemptions/disable",
+            post(handlers::assets::disable_redemption),
+        )
         // --- admin: group cost multipliers + model aliases ---
         .route("/admin/ratios", post(handlers::assets::upsert_ratio))
         .route("/admin/ratios/delete", post(handlers::assets::delete_ratio))
         .route("/admin/aliases", post(handlers::assets::upsert_alias))
-        .route("/admin/aliases/delete", post(handlers::assets::delete_alias))
+        .route(
+            "/admin/aliases/delete",
+            post(handlers::assets::delete_alias),
+        )
         .route("/admin/keys/{id}/budget", post(handlers::admin::set_budget))
         .route("/admin/keys/{id}/group", post(handlers::admin::set_group))
         .route("/admin/cache/purge", post(handlers::admin::purge_cache))
@@ -101,14 +120,32 @@ pub fn app(state: AppState) -> Router {
             "/admin/channels/{id}",
             get(handlers::admin::edit_channel).post(handlers::admin::update_channel),
         )
-        .route("/admin/channels/{id}/delete", post(handlers::admin::delete_channel))
-        .route("/admin/channels/{id}/toggle", post(handlers::admin::toggle_channel))
-        .route("/admin/channels/{id}/test", post(handlers::admin::test_channel))
+        .route(
+            "/admin/channels/{id}/delete",
+            post(handlers::admin::delete_channel),
+        )
+        .route(
+            "/admin/channels/{id}/toggle",
+            post(handlers::admin::toggle_channel),
+        )
+        .route(
+            "/admin/channels/{id}/test",
+            post(handlers::admin::test_channel),
+        )
         // Additive JSON siblings for the optimistic channels table (no full-page reload). Each
         // mirrors the form route's admin scope + CSRF + audit; the form routes above are unchanged.
-        .route("/admin/channels/{id}/delete.json", post(handlers::admin::delete_channel_json))
-        .route("/admin/channels/{id}/toggle.json", post(handlers::admin::toggle_channel_json))
-        .route("/admin/channels/{id}/test.json", post(handlers::admin::test_channel_json))
+        .route(
+            "/admin/channels/{id}/delete.json",
+            post(handlers::admin::delete_channel_json),
+        )
+        .route(
+            "/admin/channels/{id}/toggle.json",
+            post(handlers::admin::toggle_channel_json),
+        )
+        .route(
+            "/admin/channels/{id}/test.json",
+            post(handlers::admin::test_channel_json),
+        )
         // --- public OpenAI-compatible gateway (own bearer-key auth) ---
         .route("/v1/chat/completions", post(handlers::v1::chat_completions))
         .route("/v1/messages", post(handlers::v1::messages))
@@ -240,7 +277,11 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
                 Err(e) => tracing::error!(error = %e, service = %name, "service key lookup failed"),
             }
         }
-        tracing::info!(seeded, present = pairs.len(), "internal service api keys ensured");
+        tracing::info!(
+            seeded,
+            present = pairs.len(),
+            "internal service api keys ensured"
+        );
     }
 
     let rate = Arc::new(RateLimiter::new(
@@ -327,7 +368,10 @@ pub fn month_start_secs(now: i64) -> i64 {
         return now;
     };
     match Date::from_calendar_date(dt.year(), dt.month(), 1) {
-        Ok(first) => first.with_time(Time::MIDNIGHT).assume_utc().unix_timestamp(),
+        Ok(first) => first
+            .with_time(Time::MIDNIGHT)
+            .assume_utc()
+            .unix_timestamp(),
         Err(_) => now,
     }
 }

@@ -6,7 +6,7 @@
 //! upstream status. A freshly minted key's plaintext is shown EXACTLY ONCE; only its SHA-256 hash
 //! is stored. Every POST is double-submit CSRF protected.
 
-use axum::extract::{Path, State};
+use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::Response;
 use axum::Form;
@@ -16,8 +16,12 @@ use crate::audit::AuditEvent;
 use crate::auth::{self, Identity};
 use crate::config::{DAY_SECS, STUB_MODEL};
 use crate::error::AppError;
-use crate::handlers::{esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect, short};
-use crate::model::{ApiKey, KeyUsage, RequestLog, RequestStats};
+use crate::handlers::dashboard::{self, RankRow};
+use crate::handlers::v1::window_secs;
+use crate::handlers::{
+    esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect, short, Section,
+};
+use crate::model::{ApiKey, KeyUsage, RequestLog};
 use crate::{now_secs, random_alnum, AppState};
 
 const KEY_ID_LEN: usize = 16;
@@ -26,10 +30,22 @@ const KEY_ID_LEN: usize = 16;
 // GET / — console dashboard
 // ===========================================================================
 
-pub async fn index(State(state): State<AppState>, headers: HeaderMap) -> Response {
+pub async fn index(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DashboardQuery>,
+) -> Response {
     let who = auth::identity(&headers);
     let csrf = auth::new_csrf_token();
-    render_msg(&state, &who, &csrf, Reveal::None).await
+    render_msg(&state, &who, &csrf, Reveal::None, &q.window, &q.chart).await
+}
+
+#[derive(Debug, Deserialize)]
+pub struct DashboardQuery {
+    #[serde(default)]
+    pub window: String,
+    #[serde(default)]
+    pub chart: String,
 }
 
 // ===========================================================================
@@ -68,7 +84,15 @@ pub async fn create_key(
     let name = form.name.trim();
     let csrf = auth::new_csrf_token();
     if name.is_empty() {
-        return Ok(render_msg(&state, &who, &csrf, Reveal::Error("Key name cannot be empty.")).await);
+        return Ok(render_msg(
+            &state,
+            &who,
+            &csrf,
+            Reveal::Error("Key name cannot be empty."),
+            "",
+            "",
+        )
+        .await);
     }
 
     // Optional per-token quota: blank / negative / unparseable => -1 (unlimited).
@@ -106,7 +130,7 @@ pub async fn create_key(
         "api key minted",
     ));
 
-    Ok(render_msg(&state, &who, &csrf, Reveal::Secret(&secret)).await)
+    Ok(render_msg(&state, &who, &csrf, Reveal::Secret(&secret), "", "").await)
 }
 
 // ===========================================================================
@@ -132,7 +156,10 @@ pub async fn revoke_key(
     }
     let who = auth::identity(&headers);
     // Ownership-scoped: a user can only revoke their own keys.
-    let changed = state.store.revoke_api_key(&id, &who.subject, now_secs()).await?;
+    let changed = state
+        .store
+        .revoke_api_key(&id, &who.subject, now_secs())
+        .await?;
     if changed {
         state.audit.emit(AuditEvent::notice(
             "relay.key_revoke",
@@ -154,10 +181,17 @@ pub async fn revoke_key_json(
     Form(form): Form<RevokeForm>,
 ) -> Response {
     if !auth::verify_csrf(&headers, &form.csrf_token) {
-        return json_error(StatusCode::BAD_REQUEST, "Your session token expired. Reload the page.");
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Your session token expired. Reload the page.",
+        );
     }
     let who = auth::identity(&headers);
-    match state.store.revoke_api_key(&id, &who.subject, now_secs()).await {
+    match state
+        .store
+        .revoke_api_key(&id, &who.subject, now_secs())
+        .await
+    {
         Ok(changed) => {
             if changed {
                 state.audit.emit(AuditEvent::notice(
@@ -203,7 +237,12 @@ pub async fn set_budget(
     let who = auth::identity(&headers);
     // Blank / negative / unparseable degrade to `0` = unlimited (a forgiving, boring form).
     let budget_tokens = form.budget_tokens.trim().parse::<i64>().unwrap_or(0).max(0);
-    let budget_usd = form.budget_usd.trim().parse::<f64>().unwrap_or(0.0).max(0.0);
+    let budget_usd = form
+        .budget_usd
+        .trim()
+        .parse::<f64>()
+        .unwrap_or(0.0)
+        .max(0.0);
     // Ownership-scoped: a user can only budget their own keys.
     let changed = state
         .store
@@ -237,13 +276,19 @@ async fn render_msg(
     who: &Identity,
     csrf: &str,
     reveal: Reveal<'_>,
+    window: &str,
+    chart: &str,
 ) -> Response {
     let status = match reveal {
         Reveal::Error(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::OK,
     };
-    let body = build_dashboard(state, who, csrf, &reveal).await;
-    html_with_csrf(status, page("Relay", Some(&who.email), &body), csrf)
+    let body = build_dashboard(state, who, csrf, &reveal, window, chart).await;
+    html_with_csrf(
+        status,
+        page(Section::Console, "Relay", Some(&who.email), &body),
+        csrf,
+    )
 }
 
 async fn build_dashboard(
@@ -251,15 +296,82 @@ async fn build_dashboard(
     who: &Identity,
     csrf: &str,
     reveal: &Reveal<'_>,
+    window: &str,
+    chart: &str,
 ) -> String {
-    let keys = state.store.list_api_keys(&who.subject).await.unwrap_or_default();
-    let log = state.store.list_request_log(&who.subject).await.unwrap_or_default();
-    let stats = state.store.request_stats(&who.subject).await.unwrap_or_default();
-    let usage = state.store.usage_by_key(&who.subject).await.unwrap_or_default();
-    let credit = state.store.find_user_credit(&who.subject).await.ok().flatten();
+    let keys = state
+        .store
+        .list_api_keys(&who.subject)
+        .await
+        .unwrap_or_default();
+    let log = state
+        .store
+        .list_request_log(&who.subject)
+        .await
+        .unwrap_or_default();
+    let usage = state
+        .store
+        .usage_by_key(&who.subject)
+        .await
+        .unwrap_or_default();
+    let credit = state
+        .store
+        .find_user_credit(&who.subject)
+        .await
+        .ok()
+        .flatten();
+
+    let (win_label, win_secs) = window_secs(window);
+    let now = now_secs();
+    let since = now - win_secs;
+    let chart_since = if win_label == "24h" {
+        now - DAY_SECS * 7
+    } else {
+        since
+    };
+    let window_daily = state
+        .store
+        .daily_usage_since(since, Some(&who.subject))
+        .await
+        .unwrap_or_default();
+    let spark_daily = state
+        .store
+        .daily_usage_since(now - DAY_SECS * 14, Some(&who.subject))
+        .await
+        .unwrap_or_default();
+    let chart_daily_model = state
+        .store
+        .daily_model_usage_since(chart_since, Some(&who.subject))
+        .await
+        .unwrap_or_default();
+    let rank_daily_model = state
+        .store
+        .daily_model_usage_since(since, Some(&who.subject))
+        .await
+        .unwrap_or_default();
+    let key_rollup = usage_for_keys_since(state, &keys, since).await;
+    let minute = usage_for_keys_since(state, &keys, now - 60).await;
+
+    let mut metrics = dashboard::metrics_from_daily(&window_daily);
+    metrics.rpm = minute.iter().map(|u| u.requests).sum();
+    metrics.tpm = minute
+        .iter()
+        .map(|u| u.prompt_tokens + u.completion_tokens)
+        .sum();
 
     let banner = render_banner(reveal);
-    let stat_grid = render_stats(state, &stats, credit.as_ref());
+    let stat_grid = dashboard::render_stat_tiles(win_label, &spark_daily, &metrics, now);
+    let model_rows = dashboard::model_rank_rows_from_daily(&rank_daily_model);
+    let consumer_rows = key_rank_rows(&key_rollup, &keys);
+    let analytics_panel = dashboard::render_analytics_panel(
+        "/",
+        win_label,
+        chart,
+        &chart_daily_model,
+        &model_rows,
+        &consumer_rows,
+        now,
+    );
     let key_list = render_keys(&keys, csrf);
     let log_table = render_log(&log);
     let usage_table = render_usage(&usage, &keys);
@@ -280,9 +392,10 @@ async fn build_dashboard(
   <h1>Relay</h1>
   <p class="sub">Sovereign OpenAI-compatible LLM gateway for {email}. Call <code>POST /v1/chat/completions</code> with one of your keys as <code>Authorization: Bearer …</code>.</p>
 </div>
-{banner}
-{stat_grid}
-<div class="layout">
+	{banner}
+	{stat_grid}
+	{analytics_panel}
+	<div class="layout">
   <section class="card">
     <div class="card__head"><h2>Recent requests</h2></div>
     <div class="card__body--list">{log_table}</div>
@@ -339,6 +452,7 @@ async fn build_dashboard(
         email = esc(&who.email),
         banner = banner,
         stat_grid = stat_grid,
+        analytics_panel = analytics_panel,
         log_table = log_table,
         usage_table = usage_table,
         key_list = key_list,
@@ -347,6 +461,44 @@ async fn build_dashboard(
         upstream = upstream,
         model_hint = model_hint,
     )
+}
+
+async fn usage_for_keys_since(state: &AppState, keys: &[ApiKey], since: i64) -> Vec<KeyUsage> {
+    let mut out = Vec::new();
+    for key in keys {
+        match state.store.usage_for_key_since(&key.id, since).await {
+            Ok(u) if u.requests > 0 => out.push(u),
+            Ok(_) => {}
+            Err(e) => tracing::warn!(error = %e, key = %key.id, "key window usage rollup failed"),
+        }
+    }
+    out
+}
+
+fn key_rank_rows(usage: &[KeyUsage], keys: &[ApiKey]) -> Vec<RankRow> {
+    let mut rows = usage
+        .iter()
+        .map(|u| {
+            let key = keys.iter().find(|k| k.id == u.api_key_id);
+            let label = key
+                .map(|k| k.name.clone())
+                .unwrap_or_else(|| u.api_key_id.clone());
+            RankRow {
+                label,
+                meta: u.api_key_id.clone(),
+                requests: u.requests,
+                tokens: u.prompt_tokens + u.completion_tokens,
+                cost_micro: u.cost_micro,
+            }
+        })
+        .collect::<Vec<_>>();
+    rows.sort_by(|a, b| {
+        b.cost_micro
+            .cmp(&a.cost_micro)
+            .then_with(|| b.requests.cmp(&a.requests))
+            .then_with(|| a.label.cmp(&b.label))
+    });
+    rows
 }
 
 /// The wallet card: the caller's current CREDIT balance (only when a credit row exists) and a
@@ -358,7 +510,9 @@ fn render_wallet(credit: Option<&crate::model::UserCredit>, csrf: &str) -> Strin
             r#"<p class="upstream-line"><span class="upstream-line__label">Balance</span> <code data-redeem-balance>${:.4}</code></p>"#,
             c.balance_micro as f64 / 1_000_000.0
         ),
-        None => r#"<p class="muted">No credit balance yet. Redeem a code to start one.</p>"#.to_string(),
+        None => {
+            r#"<p class="muted">No credit balance yet. Redeem a code to start one.</p>"#.to_string()
+        }
     };
     format!(
         r##"<section class="card">
@@ -384,7 +538,10 @@ fn render_banner(reveal: &Reveal<'_>) -> String {
     match reveal {
         Reveal::None => String::new(),
         Reveal::Error(msg) => {
-            format!("<div class=\"alert alert-danger\" role=\"alert\">{}</div>", esc(msg))
+            format!(
+                "<div class=\"alert alert-danger\" role=\"alert\">{}</div>",
+                esc(msg)
+            )
         }
         Reveal::Secret(secret) => format!(
             r##"<div class="token-reveal">
@@ -394,45 +551,6 @@ fn render_banner(reveal: &Reveal<'_>) -> String {
             secret = esc(secret),
         ),
     }
-}
-
-fn render_stats(
-    state: &AppState,
-    stats: &RequestStats,
-    credit: Option<&crate::model::UserCredit>,
-) -> String {
-    let (up_label, up_class) = match &state.config.upstream {
-        Some(_) => ("Upstream", "stat__val--ok"),
-        None => ("Stub", "stat__val--warn"),
-    };
-    // The balance tile is shown ONLY when a credit row exists (otherwise the user is on the per-key
-    // budget path and there is no balance to show).
-    let balance_tile = match credit {
-        Some(c) => format!(
-            r##"<div class="stat"><div class="stat__num">${bal:.4}</div><div class="stat__label">Credit balance</div></div>"##,
-            bal = c.balance_micro as f64 / 1_000_000.0
-        ),
-        None => String::new(),
-    };
-    format!(
-        r##"<div class="stat-grid">
-  <div class="stat"><div class="stat__num">{total}</div><div class="stat__label">Total requests</div></div>
-  <div class="stat"><div class="stat__num">{cached}</div><div class="stat__label">Cache hits</div></div>
-  <div class="stat"><div class="stat__num">{rate}%</div><div class="stat__meter" aria-hidden="true"><span style="width:{rate}%"></span></div><div class="stat__label">Hit rate</div></div>
-  <div class="stat"><div class="stat__num">{tokens}</div><div class="stat__label">Tokens (p+c)</div></div>
-  <div class="stat"><div class="stat__num">${cost:.4}</div><div class="stat__label">Est. cost</div></div>
-  {balance_tile}
-  <div class="stat"><div class="stat__num {up_class}">{up_label}</div><div class="stat__label">Mode</div></div>
-</div>"##,
-        total = stats.total,
-        cached = stats.cached,
-        rate = stats.hit_rate_pct(),
-        tokens = stats.prompt_tokens + stats.completion_tokens,
-        cost = stats.cost_usd,
-        balance_tile = balance_tile,
-        up_class = up_class,
-        up_label = up_label,
-    )
 }
 
 /// Per-key usage + estimated-cost table. Key ids are mapped back to their human names from the
@@ -481,11 +599,16 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
     if keys.is_empty() {
         return "<li class=\"key-item key-item--empty\">No API keys yet. Create one to call the gateway.</li>".to_string();
     }
+    let now = now_secs();
     keys.iter()
         .map(|k| {
-            let (state_badge, action, budget) = if k.is_active() {
+            let state_badge = key_status_pill(k, now);
+            let playground = format!(
+                r#"<a class="btn btn-ghost btn-sm" href="/playground?key={id}">Playground</a>"#,
+                id = esc(&k.id)
+            );
+            let (action, budget) = if k.is_active() {
                 (
-                    "<span class=\"state-badge state-badge--open\">active</span>".to_string(),
                     format!(
                         r##"<form class="inline-form" method="post" action="/keys/{id}/revoke" data-relay-revoke onsubmit="return confirm('Revoke this key? Clients using it will immediately get 401.');">
       <input type="hidden" name="csrf_token" value="{csrf}">
@@ -497,11 +620,7 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
                     render_budget_form(k, csrf),
                 )
             } else {
-                (
-                    "<span class=\"state-badge state-badge--closed\">revoked</span>".to_string(),
-                    String::new(),
-                    String::new(),
-                )
+                (String::new(), String::new())
             };
             format!(
                 r##"<li class="key-item" data-key-row="{id}">
@@ -509,6 +628,7 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
     <span class="key-item__name">{name}</span>
     {state_badge}
     {action}
+    {playground}
   </div>
   <span class="key-item__meta"><code data-copy>{id}</code> · created {created}</span>
   {scope}
@@ -517,6 +637,7 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
                 name = esc(&k.name),
                 state_badge = state_badge,
                 action = action,
+                playground = playground,
                 id = esc(&k.id),
                 created = esc(&fmt_ts(k.created_at)),
                 scope = render_key_scope(k),
@@ -525,6 +646,18 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("")
+}
+
+fn key_status_pill(k: &ApiKey, now: i64) -> String {
+    if !k.is_active() {
+        r#"<span class="pill pill-down">revoked</span>"#.to_string()
+    } else if k.is_expired(now) {
+        r#"<span class="pill">expired</span>"#.to_string()
+    } else if k.token_quota_exhausted() {
+        r#"<span class="pill pill-warn">exhausted</span>"#.to_string()
+    } else {
+        r#"<span class="pill pill-ok">active</span>"#.to_string()
+    }
 }
 
 /// A compact meta line describing a key's per-token scope (group / spend quota / expiry). Renders
@@ -543,7 +676,10 @@ fn render_key_scope(k: &ApiKey) -> String {
     if parts.is_empty() {
         String::new()
     } else {
-        format!(r#"<span class="key-item__meta">{}</span>"#, parts.join(" · "))
+        format!(
+            r#"<span class="key-item__meta">{}</span>"#,
+            parts.join(" · ")
+        )
     }
 }
 

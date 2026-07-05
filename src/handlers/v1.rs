@@ -207,7 +207,7 @@ pub async fn messages(State(state): State<AppState>, headers: HeaderMap, body: B
 /// offline stub — cached (first-writer-wins) and logged. Returns `(openai_body, prompt_tokens,
 /// completion_tokens, cached)`. Shared verbatim by `POST /v1/chat/completions` and the inbound
 /// Anthropic `POST /v1/messages` path, so both surfaces bill/cache/audit identically.
-async fn serve_completion(
+pub(crate) async fn serve_completion(
     state: &AppState,
     key: &ApiKey,
     req: &ChatRequest,
@@ -424,13 +424,7 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
     let created = now_secs();
     let channels = load_channels(&state).await;
     let names: Vec<String> = if !channels.is_empty() {
-        let mut set = std::collections::BTreeSet::new();
-        for channel in channels.iter().filter(|c| c.enabled) {
-            for model in channel.model_list() {
-                set.insert(model);
-            }
-        }
-        set.into_iter().collect()
+        enabled_model_union(&channels).into_iter().collect()
     } else {
         match &state.config.upstream {
             Some(u) if !u.advertised_models().is_empty() => u.advertised_models(),
@@ -454,6 +448,16 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
         })
         .collect();
     Json(json!({ "object": "list", "data": data })).into_response()
+}
+
+pub(crate) fn enabled_model_union(channels: &[Channel]) -> std::collections::BTreeSet<String> {
+    let mut set = std::collections::BTreeSet::new();
+    for channel in channels.iter().filter(|c| c.enabled) {
+        for model in channel.model_list() {
+            set.insert(model);
+        }
+    }
+    set
 }
 
 /// `GET /v1/usage` — the CALLER key's own token + cost totals over a window (OpenAI-ish).
@@ -724,7 +728,7 @@ async fn authenticate(state: &AppState, headers: &HeaderMap) -> Result<ApiKey, R
 ///
 /// Returns `Some(429)` to refuse, `None` to allow. Fails OPEN on a store error (never blocks on an
 /// infra hiccup — the same posture as the cache/budget path).
-async fn enforce_limits(state: &AppState, key: &ApiKey) -> Option<Response> {
+pub(crate) async fn enforce_limits(state: &AppState, key: &ApiKey) -> Option<Response> {
     if key.token_quota_exhausted() {
         state.audit.emit(AuditEvent::warning(
             "relay.quota_exceeded",
@@ -1036,7 +1040,7 @@ fn json_body(body: String) -> Response {
 /// the audit trail. With no upstream configured the deterministic stub completion is synthesized
 /// into a small SSE stream and fed through the SAME tee. A pre-stream upstream failure degrades
 /// to a `502` JSON envelope — never a `500`.
-async fn stream_completion(
+pub(crate) async fn stream_completion(
     state: &AppState,
     key: &ApiKey,
     req: &ChatRequest,
