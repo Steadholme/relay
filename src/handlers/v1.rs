@@ -27,7 +27,7 @@ use serde_json::json;
 use crate::audit::AuditEvent;
 use crate::convert::{self, ClaudeMessagesRequest};
 use crate::gateway::{self, ChatRequest, Completion, EmbeddingRequest, GatewayError};
-use crate::model::{ApiKey, CacheEntry, Channel, RequestLog, AUTO_BAN_THRESHOLD};
+use crate::model::{ApiKey, CacheEntry, Channel, RequestLog, AUTO_BAN_THRESHOLD, CHANNEL_COOLDOWN_SECS};
 use crate::routing;
 use crate::{now_secs, random_alnum, AppState};
 
@@ -547,12 +547,14 @@ async fn channel_completion(
     channels: &[Channel],
 ) -> Result<Completion, Response> {
     let mut excluded: HashSet<String> = HashSet::new();
+    let now = now_secs();
     for _ in 0..routing::MAX_ATTEMPTS {
         let Some(channel) = routing::select_channel(
             channels,
             &req.model,
             &key.group,
             &excluded,
+            now,
             &mut rand::thread_rng(),
         ) else {
             break;
@@ -584,12 +586,14 @@ async fn channel_embeddings(
     channels: &[Channel],
 ) -> Result<gateway::Embeddings, Response> {
     let mut excluded: HashSet<String> = HashSet::new();
+    let now = now_secs();
     for _ in 0..routing::MAX_ATTEMPTS {
         let Some(channel) = routing::select_channel(
             channels,
             model,
             &key.group,
             &excluded,
+            now,
             &mut rand::thread_rng(),
         ) else {
             break;
@@ -625,6 +629,19 @@ async fn channel_success(state: &AppState, channel: &Channel) {
 /// channel opted into `auto_ban` and the counter reaches [`AUTO_BAN_THRESHOLD`], DISABLE it and
 /// emit the audit event — the new-api auto-ban, natively.
 async fn channel_failure(state: &AppState, key: &ApiKey, channel: &Channel, err: &GatewayError) {
+    if err.is_throttle() {
+        let until = now_secs() + CHANNEL_COOLDOWN_SECS;
+        if let Err(e) = state.store.set_channel_cooldown(&channel.id, until).await {
+            tracing::warn!(error = %e, channel = %channel.id, "channel cooldown stamp failed");
+        }
+        state.audit.emit(AuditEvent::notice(
+            "relay.channel_cooldown",
+            &key.id,
+            &channel.id,
+            &format!("channel cooling {CHANNEL_COOLDOWN_SECS}s after upstream throttle"),
+        ));
+        return;
+    }
     tracing::warn!(error = %err, channel = %channel.id, "channel upstream failure");
     let count = match state.store.record_channel_failure(&channel.id, &err.to_string()).await {
         Ok(n) => n,
@@ -1055,12 +1072,14 @@ pub(crate) async fn stream_completion(
     let channels = load_channels(state).await;
     if !channels.is_empty() {
         let mut excluded: HashSet<String> = HashSet::new();
+        let now = now_secs();
         for _ in 0..routing::MAX_ATTEMPTS {
             let Some(channel) = routing::select_channel(
                 &channels,
                 &req.model,
                 &key.group,
                 &excluded,
+                now,
                 &mut rand::thread_rng(),
             ) else {
                 break;

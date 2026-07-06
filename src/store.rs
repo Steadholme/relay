@@ -306,6 +306,10 @@ pub trait Store: Send + Sync {
     /// the channel no longer exists.
     async fn record_channel_failure(&self, id: &str, error: &str) -> Result<i64, StoreError>;
 
+    /// Stamp a short runtime-owned cooldown window after an upstream throttle. This does not touch
+    /// failure counters or operator-edited fields.
+    async fn set_channel_cooldown(&self, id: &str, until: i64) -> Result<(), StoreError>;
+
     /// Record an admin "Test" outcome: the measured latency (ms) and the failure message (empty on
     /// success).
     async fn record_channel_test(&self, id: &str, ms: i64, error: &str) -> Result<(), StoreError>;
@@ -1298,6 +1302,14 @@ impl Store for InMemoryStore {
         }
     }
 
+    async fn set_channel_cooldown(&self, id: &str, until: i64) -> Result<(), StoreError> {
+        let mut channels = self.channels.lock().expect("channels lock poisoned");
+        if let Some(c) = channels.iter_mut().find(|c| c.id == id) {
+            c.cooldown_until = until;
+        }
+        Ok(())
+    }
+
     async fn record_channel_test(&self, id: &str, ms: i64, error: &str) -> Result<(), StoreError> {
         let mut channels = self.channels.lock().expect("channels lock poisoned");
         if let Some(c) = channels.iter_mut().find(|c| c.id == id) {
@@ -1491,6 +1503,11 @@ impl PgStore {
         )
         .execute(&self.pool)
         .await?;
+        sqlx::query(
+            "ALTER TABLE channels ADD COLUMN IF NOT EXISTS cooldown_until BIGINT NOT NULL DEFAULT 0",
+        )
+        .execute(&self.pool)
+        .await?;
 
         // Per-model pricing (micro-USD per 1k tokens). An EMPTY table keeps every model on the
         // flat/env cost path, so existing deployments migrate with zero behavior change; a model
@@ -1614,6 +1631,7 @@ impl PgStore {
             last_error: row.try_get("last_error")?,
             last_test_ms: row.try_get("last_test_ms")?,
             last_test_at: row.try_get("last_test_at")?,
+            cooldown_until: row.try_get("cooldown_until")?,
             format: row.try_get("format")?,
             group: row.try_get("group_name")?,
             created_at: row.try_get("created_at")?,
@@ -2747,7 +2765,7 @@ impl Store for PgStore {
         let rows = sqlx::query(
             "SELECT id, name, base_url, api_key, models, model_mapping, weight, priority, \
                     enabled, auto_ban, consecutive_failures, last_error, last_test_ms, \
-                    last_test_at, format, group_name, created_at \
+                    last_test_at, cooldown_until, format, group_name, created_at \
              FROM channels ORDER BY priority DESC, created_at ASC, id ASC",
         )
         .fetch_all(&self.pool)
@@ -2763,7 +2781,7 @@ impl Store for PgStore {
         let row = sqlx::query(
             "SELECT id, name, base_url, api_key, models, model_mapping, weight, priority, \
                     enabled, auto_ban, consecutive_failures, last_error, last_test_ms, \
-                    last_test_at, format, group_name, created_at \
+                    last_test_at, cooldown_until, format, group_name, created_at \
              FROM channels WHERE id = $1",
         )
         .bind(id)
@@ -2783,8 +2801,8 @@ impl Store for PgStore {
             "INSERT INTO channels \
                  (id, name, base_url, api_key, models, model_mapping, weight, priority, \
                   enabled, auto_ban, consecutive_failures, last_error, last_test_ms, \
-                  last_test_at, format, group_name, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17)",
+                  last_test_at, cooldown_until, format, group_name, created_at) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18)",
         )
         .bind(&channel.id)
         .bind(&channel.name)
@@ -2800,6 +2818,7 @@ impl Store for PgStore {
         .bind(&channel.last_error)
         .bind(channel.last_test_ms)
         .bind(channel.last_test_at)
+        .bind(channel.cooldown_until)
         .bind(&channel.format)
         .bind(&channel.group)
         .bind(channel.created_at)
@@ -2884,6 +2903,16 @@ impl Store for PgStore {
                 .map_err(|e| StoreError::Backend(e.to_string())),
             None => Ok(0),
         }
+    }
+
+    async fn set_channel_cooldown(&self, id: &str, until: i64) -> Result<(), StoreError> {
+        sqlx::query("UPDATE channels SET cooldown_until = $1 WHERE id = $2")
+            .bind(until)
+            .bind(id)
+            .execute(&self.pool)
+            .await
+            .map_err(|e| StoreError::Backend(e.to_string()))?;
+        Ok(())
     }
 
     async fn record_channel_test(&self, id: &str, ms: i64, error: &str) -> Result<(), StoreError> {
@@ -3182,6 +3211,7 @@ mod tests {
             last_error: String::new(),
             last_test_ms: 0,
             last_test_at: 0,
+            cooldown_until: 0,
             format: String::new(),
             group: String::new(),
             created_at: 1,
@@ -3254,6 +3284,10 @@ mod tests {
         let c = store.find_channel("ch_a").await.unwrap().unwrap();
         assert_eq!(c.consecutive_failures, 2);
         assert_eq!(c.last_error, "boom 2");
+        store.set_channel_cooldown("ch_a", 123).await.unwrap();
+        let c = store.find_channel("ch_a").await.unwrap().unwrap();
+        assert_eq!(c.cooldown_until, 123);
+        assert_eq!(c.consecutive_failures, 2, "cooldown must not count as a failure");
         // A missing channel reports 0 (never trips a ban).
         assert_eq!(
             store.record_channel_failure("ch_nope", "x").await.unwrap(),

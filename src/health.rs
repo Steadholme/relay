@@ -147,6 +147,7 @@ mod tests {
             last_error: "boom".to_string(),
             last_test_ms: 0,
             last_test_at: 0,
+            cooldown_until: 0,
             format: String::new(),
             group: String::new(),
             created_at: now_secs(),

@@ -428,6 +428,7 @@ pub async fn create_channel(
         last_error: String::new(),
         last_test_ms: 0,
         last_test_at: 0,
+        cooldown_until: 0,
         format: edits.format,
         group: edits.group,
         created_at: now_secs(),
@@ -1015,6 +1016,15 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
             } else {
                 r#"<span class="pill">disabled</span>"#.to_string()
             };
+            let now = now_secs();
+            let cooldown = if c.cooldown_until > now {
+                format!(
+                    r#"<span class="pill pill-warn" title="skipped by the router until the upstream rate-limit clears">cooling · {}s</span>"#,
+                    c.cooldown_until - now,
+                )
+            } else {
+                String::new()
+            };
             // Live health pill (last probe outcome) + when it was last checked.
             let health = if c.last_test_ms > 0 && c.last_error.is_empty() {
                 format!(r#"<span class="pill pill-ok">healthy · {} ms</span>"#, c.last_test_ms)
@@ -1051,7 +1061,7 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
   <td><code>{base_url}</code><br><span class="key-item__meta">key <code>{masked}</code></span></td>
   <td>{models}<br><span class="key-item__meta">{fmt} · group {group_label}</span></td>
   <td>{priority} / {weight}</td>
-  <td data-channel-status>{status}<br><span class="key-item__meta"><span data-channel-failures>{failures}</span> fails</span></td>
+  <td data-channel-status>{status}{cooldown}<br><span class="key-item__meta"><span data-channel-failures>{failures}</span> fails</span></td>
   <td data-channel-health>{last_test}</td>
   <td>
     <a class="btn btn-ghost btn-sm" href="/admin/channels/{id}">Edit</a>
@@ -1079,6 +1089,7 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
                 priority = c.priority,
                 weight = c.weight,
                 status = status,
+                cooldown = cooldown,
                 failures = c.consecutive_failures,
                 last_test = last_test,
                 toggle_label = toggle_label,

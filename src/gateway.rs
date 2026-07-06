@@ -75,13 +75,19 @@ pub enum GatewayError {
 }
 
 impl GatewayError {
+    /// Whether this failure is a transient upstream throttle/timeout that should cool the channel
+    /// briefly instead of counting toward a permanent auto-ban.
+    pub fn is_throttle(&self) -> bool {
+        matches!(self, GatewayError::Status { status, .. } if matches!(status, 429 | 408 | 529))
+    }
+
     /// Whether a DIFFERENT channel may succeed where this one failed — the channel-retry gate:
     /// 5xx, timeout, and connect/transport errors are retryable; a 4xx is the request's own fault
     /// (or a misconfigured key) and retrying another channel with the same request won't help.
     pub fn is_retryable(&self) -> bool {
         match self {
             GatewayError::Upstream(_) => true,
-            GatewayError::Status { status, .. } => *status >= 500,
+            GatewayError::Status { status, .. } => *status >= 500 || self.is_throttle(),
         }
     }
 }

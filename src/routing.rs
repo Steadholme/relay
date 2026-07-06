@@ -7,11 +7,11 @@
 //! is smoothed by a constant (+10, the new-api factor), so a `weight=0` channel still receives a
 //! share of traffic and a tier can never dead-end on all-zero weights.
 //!
-//! Selection is a pure function over `(channels, model, exclude, rng)` — the caller passes the
-//! RNG, so tests drive it with a seeded [`rand::rngs::StdRng`] and production passes
+//! Selection is a pure function over `(channels, model, exclude, now, rng)` — the caller passes the
+//! clock and RNG, so tests drive it with fixed values and production passes `now_secs()` plus
 //! `rand::thread_rng()`. The retry loop lives in the handler: on an upstream failure it adds the
-//! channel id to `exclude` and reselects, naturally falling through to lower priority tiers, up
-//! to [`MAX_ATTEMPTS`] tries.
+//! channel id to `exclude` and reselects, naturally falling through to lower priority tiers, up to
+//! [`MAX_ATTEMPTS`] tries.
 
 use std::collections::HashSet;
 
@@ -55,11 +55,18 @@ pub fn select_channel<'a, R: Rng>(
     model: &str,
     key_group: &str,
     exclude: &HashSet<String>,
+    now: i64,
     rng: &mut R,
 ) -> Option<&'a Channel> {
     let candidates = eligible(channels, model, key_group, exclude);
-    let top = candidates.iter().map(|c| c.priority).max()?;
-    let tier: Vec<&Channel> = candidates.into_iter().filter(|c| c.priority == top).collect();
+    let hot: Vec<&Channel> = candidates
+        .iter()
+        .copied()
+        .filter(|c| !c.is_cooling_down(now))
+        .collect();
+    let pool = if hot.is_empty() { candidates } else { hot };
+    let top = pool.iter().map(|c| c.priority).max()?;
+    let tier: Vec<&Channel> = pool.into_iter().filter(|c| c.priority == top).collect();
     pick_weighted(&tier, rng)
 }
 
@@ -107,6 +114,7 @@ mod tests {
             last_error: String::new(),
             last_test_ms: 0,
             last_test_at: 0,
+            cooldown_until: 0,
             format: String::new(),
             group: String::new(),
             created_at: 1,
@@ -119,7 +127,7 @@ mod tests {
         let mut rng = StdRng::seed_from_u64(seed);
         let mut counts = std::collections::HashMap::new();
         for _ in 0..draws {
-            let picked = select_channel(channels, model, "", exclude, &mut rng).expect("a channel");
+            let picked = select_channel(channels, model, "", exclude, 0, &mut rng).expect("a channel");
             *counts.entry(picked.id.clone()).or_insert(0) += 1;
         }
         counts
@@ -163,11 +171,34 @@ mod tests {
         let channels = vec![ch("high", "m", 10, 0, true), ch("low", "m", 0, 0, true)];
         let mut rng = StdRng::seed_from_u64(1);
         let mut exclude = HashSet::new();
-        assert_eq!(select_channel(&channels, "m", "", &exclude, &mut rng).unwrap().id, "high");
+        assert_eq!(select_channel(&channels, "m", "", &exclude, 0, &mut rng).unwrap().id, "high");
         exclude.insert("high".to_string());
-        assert_eq!(select_channel(&channels, "m", "", &exclude, &mut rng).unwrap().id, "low");
+        assert_eq!(select_channel(&channels, "m", "", &exclude, 0, &mut rng).unwrap().id, "low");
         exclude.insert("low".to_string());
-        assert!(select_channel(&channels, "m", "", &exclude, &mut rng).is_none());
+        assert!(select_channel(&channels, "m", "", &exclude, 0, &mut rng).is_none());
+    }
+
+    #[test]
+    fn cooling_channels_are_skipped_unless_every_candidate_is_cooling() {
+        let mut cooling = ch("cooling", "m", 10, 0, true);
+        cooling.cooldown_until = 120;
+        let warm = ch("warm", "m", 0, 0, true);
+        let channels = vec![cooling.clone(), warm.clone()];
+        let mut rng = StdRng::seed_from_u64(1);
+        assert_eq!(
+            select_channel(&channels, "m", "", &HashSet::new(), 100, &mut rng)
+                .unwrap()
+                .id,
+            "warm"
+        );
+
+        let mut rng = StdRng::seed_from_u64(1);
+        assert_eq!(
+            select_channel(&[cooling], "m", "", &HashSet::new(), 100, &mut rng)
+                .unwrap()
+                .id,
+            "cooling"
+        );
     }
 
     #[test]
@@ -178,9 +209,9 @@ mod tests {
             ch("ok", "m,y", 0, 0, true),
         ];
         let mut rng = StdRng::seed_from_u64(9);
-        let picked = select_channel(&channels, "m", "", &HashSet::new(), &mut rng).unwrap();
+        let picked = select_channel(&channels, "m", "", &HashSet::new(), 0, &mut rng).unwrap();
         assert_eq!(picked.id, "ok");
-        assert!(select_channel(&channels, "zzz", "", &HashSet::new(), &mut rng).is_none());
+        assert!(select_channel(&channels, "zzz", "", &HashSet::new(), 0, &mut rng).is_none());
     }
 
     #[test]
@@ -196,14 +227,14 @@ mod tests {
         // An empty-group key (backward compat) can reach every channel.
         let mut seen = std::collections::HashSet::new();
         for _ in 0..200 {
-            seen.insert(select_channel(&channels, "m", "", &HashSet::new(), &mut rng).unwrap().id.clone());
+            seen.insert(select_channel(&channels, "m", "", &HashSet::new(), 0, &mut rng).unwrap().id.clone());
         }
         assert_eq!(seen.len(), 3, "empty-group key reaches all channels");
 
         // A team-a key only ever lands on team-a's channel or the default pool — never team-b's.
         let mut seen_a = std::collections::HashSet::new();
         for _ in 0..200 {
-            seen_a.insert(select_channel(&channels, "m", "team-a", &HashSet::new(), &mut rng).unwrap().id.clone());
+            seen_a.insert(select_channel(&channels, "m", "team-a", &HashSet::new(), 0, &mut rng).unwrap().id.clone());
         }
         assert!(seen_a.contains("team-a-ch"));
         assert!(seen_a.contains("default"));
@@ -215,7 +246,7 @@ mod tests {
         team_b.group = "y".to_string();
         let only_grouped = vec![team_a, team_b];
         assert!(
-            select_channel(&only_grouped, "m", "team-a", &HashSet::new(), &mut rng).is_none(),
+            select_channel(&only_grouped, "m", "team-a", &HashSet::new(), 0, &mut rng).is_none(),
             "no channel in the key's group and no default pool => no candidate"
         );
     }

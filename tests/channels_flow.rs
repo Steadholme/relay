@@ -12,7 +12,7 @@ use axum::response::IntoResponse;
 use axum::routing::post;
 use axum::{Json, Router};
 use relay::auth;
-use relay::model::{ApiKey, Channel};
+use relay::model::{ApiKey, Channel, AUTO_BAN_THRESHOLD};
 use relay::{app, build_dev_state, now_secs, AppState};
 use tower::ServiceExt;
 
@@ -68,6 +68,7 @@ fn channel(
         last_error: String::new(),
         last_test_ms: 0,
         last_test_at: 0,
+        cooldown_until: 0,
         format: String::new(),
         group: String::new(),
         created_at: 1,
@@ -140,6 +141,11 @@ async fn fake_chat_500() -> axum::response::Response {
     (StatusCode::INTERNAL_SERVER_ERROR, "upstream exploded").into_response()
 }
 
+/// A throttled upstream (429 — retryable, but must not count toward auto-ban).
+async fn fake_chat_429() -> axum::response::Response {
+    (StatusCode::TOO_MANY_REQUESTS, "rate limited").into_response()
+}
+
 /// A rejecting upstream (400 — NOT retryable: the request itself is at fault).
 async fn fake_chat_400() -> axum::response::Response {
     (StatusCode::BAD_REQUEST, "bad request per upstream").into_response()
@@ -148,6 +154,7 @@ async fn fake_chat_400() -> axum::response::Response {
 /// Serve the fake upstream on an ephemeral local port. Routes:
 /// - `/v1/...` — the healthy recorder,
 /// - `/flaky/v1/chat/completions` — always 500,
+/// - `/throttled/v1/chat/completions` — always 429,
 /// - `/bad/v1/chat/completions` — always 400.
 async fn spawn_fake_upstream() -> (String, Seen) {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
@@ -155,6 +162,7 @@ async fn spawn_fake_upstream() -> (String, Seen) {
         .route("/v1/chat/completions", post(fake_chat))
         .route("/v1/embeddings", post(fake_embeddings))
         .route("/flaky/v1/chat/completions", post(fake_chat_500))
+        .route("/throttled/v1/chat/completions", post(fake_chat_429))
         .route("/bad/v1/chat/completions", post(fake_chat_400))
         .with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
@@ -245,6 +253,74 @@ async fn retry_falls_through_to_lower_priority_channel() {
     assert!(flaky.enabled, "one failure must not ban");
     let ok = state.store.find_channel("ch_ok").await.unwrap().unwrap();
     assert_eq!(ok.consecutive_failures, 0);
+}
+
+#[tokio::test]
+async fn throttle_429_fails_over_to_sibling() {
+    let state = build_dev_state();
+    let secret = seed_key(&state).await;
+    let (url, seen) = spawn_fake_upstream().await;
+    // The top tier is rate-limited; the lower tier is healthy and should serve the request.
+    state
+        .store
+        .create_channel(&channel("ch_throttled", &format!("{url}/throttled"), "m", "", 10, 0, true, true))
+        .await
+        .unwrap();
+    state
+        .store
+        .create_channel(&channel("ch_ok", &url, "m", "", 0, 0, true, true))
+        .await
+        .unwrap();
+    let router = app(state.clone());
+
+    let resp = router
+        .clone()
+        .oneshot(chat_request(
+            &secret,
+            r#"{"model":"m","messages":[{"role":"user","content":"rate limit failover please"}]}"#
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::OK, "429 must fail over to the healthy sibling");
+    assert_eq!(seen.lock().unwrap().as_slice(), ["chat:m"]);
+
+    let throttled = state.store.find_channel("ch_throttled").await.unwrap().unwrap();
+    assert!(throttled.cooldown_until > now_secs(), "429 must stamp a short cooldown");
+    assert_eq!(throttled.consecutive_failures, 0, "429 must not count as a failure");
+    assert!(throttled.last_error.is_empty(), "429 body must not be stored as last_error");
+    assert!(throttled.enabled, "429 must not disable a healthy-but-throttled channel");
+    let ok = state.store.find_channel("ch_ok").await.unwrap().unwrap();
+    assert_eq!(ok.consecutive_failures, 0);
+}
+
+#[tokio::test]
+async fn throttle_never_permanent_bans_single_channel() {
+    let state = build_dev_state();
+    let secret = seed_key(&state).await;
+    let (url, _seen) = spawn_fake_upstream().await;
+    state
+        .store
+        .create_channel(&channel("ch_throttled", &format!("{url}/throttled"), "m", "", 0, 0, true, true))
+        .await
+        .unwrap();
+    let router = app(state.clone());
+
+    for i in 1..=(AUTO_BAN_THRESHOLD + 1) {
+        let resp = router
+            .clone()
+            .oneshot(chat_request(
+                &secret,
+                format!(r#"{{"model":"m","messages":[{{"role":"user","content":"throttle {i}"}}]}}"#),
+            ))
+            .await
+            .unwrap();
+        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "attempt {i} must surface 502");
+        let c = state.store.find_channel("ch_throttled").await.unwrap().unwrap();
+        assert!(c.enabled, "429 must never auto-disable the channel");
+        assert_eq!(c.consecutive_failures, 0, "429 must not bump failure count");
+        assert!(c.cooldown_until > now_secs(), "each 429 should refresh cooldown");
+    }
 }
 
 #[tokio::test]
@@ -658,6 +734,38 @@ async fn admin_channel_crud_guards_and_lifecycle() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert!(state.store.list_channels().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn admin_channels_page_shows_cooling_pill() {
+    let state = build_dev_state();
+    state
+        .store
+        .create_channel(&channel("ch_cool", "http://upstream", "m", "", 0, 0, true, true))
+        .await
+        .unwrap();
+    state
+        .store
+        .set_channel_cooldown("ch_cool", now_secs() + 30)
+        .await
+        .unwrap();
+    let router = app(state.clone());
+
+    let req = Request::get("/admin")
+        .header("x-auth-groups", "readers")
+        .body(Body::empty())
+        .unwrap();
+    assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+
+    let req = Request::get("/admin")
+        .header("x-auth-groups", "admins")
+        .body(Body::empty())
+        .unwrap();
+    let resp = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(resp.status(), StatusCode::OK);
+    let page = body_string(resp).await;
+    assert!(page.contains("enabled"));
+    assert!(page.contains("cooling ·"), "cooldown pill must render on the channels table");
 }
 
 #[tokio::test]

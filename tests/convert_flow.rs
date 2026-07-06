@@ -65,6 +65,7 @@ fn channel(id: &str, base_url: &str, models: &str, format: &str, group: &str) ->
         last_error: String::new(),
         last_test_ms: 0,
         last_test_at: 0,
+        cooldown_until: 0,
         format: format.to_string(),
         group: group.to_string(),
         created_at: 1,

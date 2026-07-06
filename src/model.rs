@@ -256,6 +256,9 @@ pub fn default_model_prices() -> Vec<ModelPrice> {
 /// auto-ban trip point). Re-enabling a channel resets the counter.
 pub const AUTO_BAN_THRESHOLD: i64 = 3;
 
+/// Short per-channel cooldown after an upstream throttle/timeout, in seconds.
+pub const CHANNEL_COOLDOWN_SECS: i64 = 20;
+
 /// The outbound WIRE FORMAT a channel's upstream speaks. `OpenAI` (the default) forwards the
 /// OpenAI-chat request verbatim; `Claude` / `Gemini` translate to/from that upstream's native
 /// protocol (see [`crate::convert`]) so a client always speaks OpenAI. Unknown/blank => `OpenAI`,
@@ -321,6 +324,9 @@ pub struct Channel {
     /// Epoch-seconds of the last "Test" / health probe; `0` = never tested. Drives the admin
     /// "last checked" column.
     pub last_test_at: i64,
+    /// Epoch-seconds until which the router should prefer a sibling channel after a transient
+    /// upstream throttle. `0` means no cooldown.
+    pub cooldown_until: i64,
     /// Outbound wire format (`openai` | `claude` | `gemini`); blank/unknown => `openai`. Stored as
     /// TEXT so the migration is a plain idempotent ALTER with a portable default.
     pub format: String,
@@ -399,6 +405,11 @@ impl Channel {
     /// opposed to an operator's manual disable). Drives the admin status pill.
     pub fn is_auto_banned(&self) -> bool {
         !self.enabled && self.auto_ban && self.consecutive_failures >= AUTO_BAN_THRESHOLD
+    }
+
+    /// Whether this channel is currently in its short throttle cooldown window.
+    pub fn is_cooling_down(&self, now: i64) -> bool {
+        self.cooldown_until > now
     }
 
     /// The parsed outbound [`ChannelFormat`] (blank/unknown => `OpenAI`).
@@ -630,6 +641,7 @@ mod channel_tests {
             last_error: String::new(),
             last_test_ms: 0,
             last_test_at: 0,
+            cooldown_until: 0,
             format: String::new(),
             group: String::new(),
             created_at: 1,
@@ -719,6 +731,10 @@ mod channel_tests {
     fn auto_banned_state_requires_trip_and_auto_ban() {
         let mut c = channel("m", "", "http://x");
         assert!(!c.is_auto_banned());
+        assert!(!c.is_cooling_down(100));
+        c.cooldown_until = 120;
+        assert!(c.is_cooling_down(100));
+        assert!(!c.is_cooling_down(120));
         c.enabled = false;
         c.consecutive_failures = AUTO_BAN_THRESHOLD;
         assert!(c.is_auto_banned());
