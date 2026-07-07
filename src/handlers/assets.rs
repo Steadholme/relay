@@ -24,6 +24,7 @@ use serde::Deserialize;
 use crate::audit::AuditEvent;
 use crate::auth;
 use crate::error::AppError;
+use crate::handlers::rl_chart::{rl_bar_cell, rl_cat_index, rl_rank};
 use crate::handlers::v1::window_secs;
 use crate::handlers::{esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect, Section};
 use crate::model::{
@@ -546,6 +547,12 @@ pub async fn delete_alias(
 /// The Analytics "top consumers" ranking (per-owner rollup over the window). GROUP BY owner —
 /// one aggregate query, highest-cost first.
 pub fn render_analytics(by_owner: &[OwnerUsage]) -> String {
+    let max_cost = by_owner
+        .iter()
+        .map(|u| u.cost_micro)
+        .max()
+        .unwrap_or(0)
+        .max(1);
     let rows = if by_owner.is_empty() {
         r#"<tr><td colspan="4" class="muted">No usage in this window.</td></tr>"#.to_string()
     } else {
@@ -553,14 +560,18 @@ pub fn render_analytics(by_owner: &[OwnerUsage]) -> String {
             .iter()
             .enumerate()
             .map(|(i, u)| {
+                let cat = rl_cat_index(&u.owner_sub);
+                let tile = odyssey::letter_tile(&u.owner_sub, &u.owner_sub);
                 format!(
-                    r##"<tr><td>#{rank} <code>{owner}</code></td><td class="log__tokens">{req}</td><td class="log__tokens">{pt} / {ct}</td><td class="usage__cost">{cost}</td></tr>"##,
-                    rank = i + 1,
+                    r##"<tr><td>{rank} {tile} <code>{owner}</code></td><td class="log__tokens">{req}</td><td class="log__tokens">{pt} / {ct}</td><td class="usage__cost">{cost}{bar}</td></tr>"##,
+                    rank = rl_rank(i + 1),
+                    tile = tile,
                     owner = esc(&u.owner_sub),
                     req = u.requests,
                     pt = u.prompt_tokens,
                     ct = u.completion_tokens,
                     cost = usd(u.cost_micro),
+                    bar = rl_bar_cell(u.cost_micro, max_cost, cat),
                 )
             })
             .collect::<Vec<_>>()
@@ -602,7 +613,7 @@ pub fn render_credits_admin(credits: &[UserCredit], csrf: &str) -> String {
     };
     format!(
         r##"<section class="card">
-  <div class="card__head"><h2>Credits</h2></div>
+  <div class="card__head"><h2>Credits</h2><span class="countpill">{count}</span></div>
   <div class="card__body--list">
     <table class="data">
       <thead><tr><th>User</th><th>Balance</th><th>Updated</th></tr></thead>
@@ -630,6 +641,7 @@ pub fn render_credits_admin(credits: &[UserCredit], csrf: &str) -> String {
   </div>
 </section>"##,
         rows = rows,
+        count = credits.len(),
         csrf = esc(csrf),
     )
 }
@@ -686,7 +698,7 @@ pub fn render_redemptions(redemptions: &[Redemption], csrf: &str) -> String {
     };
     format!(
         r##"<section class="card">
-  <div class="card__head"><h2>Redemption codes</h2></div>
+  <div class="card__head"><h2>Redemption codes</h2><span class="countpill">{count}</span></div>
   <div class="card__body--list">
     <table class="data">
       <thead><tr><th>Code</th><th>Amount</th><th>Redeemed by</th><th></th></tr></thead>
@@ -710,6 +722,7 @@ pub fn render_redemptions(redemptions: &[Redemption], csrf: &str) -> String {
   </div>
 </section>"##,
         rows = rows,
+        count = redemptions.len(),
         csrf = esc(csrf),
     )
 }

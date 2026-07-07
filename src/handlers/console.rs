@@ -17,6 +17,7 @@ use crate::auth::{self, Identity};
 use crate::config::{DAY_SECS, STUB_MODEL};
 use crate::error::AppError;
 use crate::handlers::dashboard::{self, RankRow};
+use crate::handlers::rl_chart::rl_cat_index;
 use crate::handlers::v1::window_secs;
 use crate::handlers::{
     esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect, short, Section,
@@ -372,7 +373,7 @@ async fn build_dashboard(
         &consumer_rows,
         now,
     );
-    let key_list = render_keys(&keys, csrf);
+    let key_list = render_keys(&keys, &key_rollup, csrf);
     let log_table = render_log(&log);
     let usage_table = render_usage(&usage, &keys);
     let wallet = render_wallet(credit.as_ref(), csrf);
@@ -393,7 +394,7 @@ async fn build_dashboard(
   <div class="card__body--list">{log_table}</div>
 </section>
 <section class="card">
-  <div class="card__head"><h2>Usage &amp; cost</h2></div>
+  <div class="card__head"><h2>Per-key usage</h2></div>
   <div class="card__body--list">{usage_table}</div>
 </section>"##,
         log_table = log_table,
@@ -416,21 +417,24 @@ async fn build_dashboard(
         <label for="name">Key name</label>
         <input type="text" id="name" name="name" maxlength="100" placeholder="e.g. grimoire" autocomplete="off" required>
       </div>
-      <div class="field">
-        <label for="group">Token group <span class="key-item__meta">(optional)</span></label>
-        <input type="text" id="group" name="group" maxlength="64" placeholder="blank = any channel" autocomplete="off">
-        <p class="hint">Restrict this key to channels in the same group. Blank = unrestricted.</p>
-      </div>
-      <div class="field">
-        <label for="quota">Spend cap <span class="key-item__meta">(µ$, optional)</span></label>
-        <input type="number" id="quota" name="quota" min="0" step="1" placeholder="blank = unlimited" autocomplete="off">
-        <p class="hint">Per-token lifetime cap in micro-USD (1 000 000 = $1). Blank = unlimited.</p>
-      </div>
-      <div class="field">
-        <label for="expires_days">Expires in <span class="key-item__meta">(days, optional)</span></label>
-        <input type="number" id="expires_days" name="expires_days" min="0" step="1" placeholder="blank = never" autocomplete="off">
-        <p class="hint">Auto-expire this key after N days. Blank = never expires.</p>
-      </div>
+      <details class="rl-adv">
+        <summary>Advanced scope</summary>
+        <div class="field">
+          <label for="group">Token group <span class="key-item__meta">(optional)</span></label>
+          <input type="text" id="group" name="group" maxlength="64" placeholder="blank = any channel" autocomplete="off">
+          <p class="hint">Restrict this key to channels in the same group. Blank = unrestricted.</p>
+        </div>
+        <div class="field">
+          <label for="quota">Spend cap <span class="key-item__meta">(µ$, optional)</span></label>
+          <input type="number" id="quota" name="quota" min="0" step="1" placeholder="blank = unlimited" autocomplete="off">
+          <p class="hint">Per-token lifetime cap in micro-USD (1 000 000 = $1). Blank = unlimited.</p>
+        </div>
+        <div class="field">
+          <label for="expires_days">Expires in <span class="key-item__meta">(days, optional)</span></label>
+          <input type="number" id="expires_days" name="expires_days" min="0" step="1" placeholder="blank = never" autocomplete="off">
+          <p class="hint">Auto-expire this key after N days. Blank = never expires.</p>
+        </div>
+      </details>
       <div class="actions"><button class="btn btn-primary" type="submit">Create key</button></div>
     </form>
   </div>
@@ -438,7 +442,7 @@ async fn build_dashboard(
 <section class="card">
   <div class="card__head"><h2>Upstream</h2></div>
   <div class="card__body">
-    <p class="upstream-line"><span class="upstream-line__label">Target</span> <code>{upstream}</code></p>
+    <p class="upstream-line"><span class="upstream-line__label">Target</span> {upstream_chip} <code>{upstream}</code></p>
     <p class="muted">{model_hint}</p>
   </div>
 </section>"##,
@@ -446,14 +450,21 @@ async fn build_dashboard(
         key_list = key_list,
         csrf = esc(csrf),
         upstream = upstream,
+        upstream_chip = if state.config.upstream.is_some() {
+            r#"<span class="chip chip--dot pill-ok">live</span>"#.to_string()
+        } else {
+            r#"<span class="chip chip--dot pill-neutral">stub</span>"#.to_string()
+        },
         model_hint = model_hint,
     ));
     let layout = odyssey::layout_split(main_col, side_col);
 
     format!(
-        r##"<div class="console__head">
-  <h1>Relay</h1>
-  <p class="sub">Sovereign OpenAI-compatible LLM gateway for {email}. Call <code>POST /v1/chat/completions</code> with one of your keys as <code>Authorization: Bearer …</code>.</p>
+        r##"<div class="masthead">
+  <p class="masthead__eyebrow">SOVEREIGN LLM GATEWAY</p>
+  <h1 class="masthead__title">Relay</h1>
+  <p class="masthead__tagline">Sovereign OpenAI-compatible LLM gateway for {email}. Call <code>POST /v1/chat/completions</code> with one of your keys as <code>Authorization: Bearer …</code>.</p>
+  <div class="masthead__actions"><a class="btn btn-primary" href="#name">Create key</a><button class="copy-btn" type="button" data-copy="curl -s https://relay.w33d.xyz/v1/chat/completions -H 'Authorization: Bearer relay_sk_...' -H 'Content-Type: application/json'">Copy curl</button></div>
 </div>
 		{banner}
 		{stat_grid}
@@ -511,7 +522,7 @@ fn key_rank_rows(usage: &[KeyUsage], keys: &[ApiKey]) -> Vec<RankRow> {
 fn render_wallet(credit: Option<&crate::model::UserCredit>, csrf: &str) -> String {
     let balance_line = match credit {
         Some(c) => format!(
-            r#"<p class="upstream-line"><span class="upstream-line__label">Balance</span> <code data-redeem-balance>${:.4}</code></p>"#,
+            r#"<div class="rl-kpi__val"><code data-redeem-balance>${:.4}</code></div>"#,
             c.balance_micro as f64 / 1_000_000.0
         ),
         None => {
@@ -523,7 +534,7 @@ fn render_wallet(credit: Option<&crate::model::UserCredit>, csrf: &str) -> Strin
   <div class="card__head"><h2>Credits</h2></div>
   <div class="card__body">
     {balance_line}
-    <form method="post" action="/redeem" data-relay-redeem>
+    <form class="budget-form" method="post" action="/redeem" data-relay-redeem>
       <input type="hidden" name="csrf_token" value="{csrf}">
       <div class="field">
         <label for="code">Redeem a code</label>
@@ -599,14 +610,27 @@ fn render_usage(usage: &[KeyUsage], keys: &[ApiKey]) -> String {
     )
 }
 
-fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
+fn render_keys(keys: &[ApiKey], usage: &[KeyUsage], csrf: &str) -> String {
     if keys.is_empty() {
         return "<li class=\"key-item key-item--empty\">No API keys yet. Create one to call the gateway.</li>".to_string();
     }
     let now = now_secs();
+    let max_requests = usage.iter().map(|u| u.requests).max().unwrap_or(0).max(1);
     keys.iter()
         .map(|k| {
             let state_badge = key_status_pill(k, now);
+            let row_usage = usage.iter().find(|u| u.api_key_id == k.id);
+            let used_requests = row_usage.map(|u| u.requests).unwrap_or(0);
+            let pct = (used_requests * 100 / max_requests).clamp(0, 100);
+            let usage_line = row_usage
+                .map(|u| {
+                    format!(
+                        r#"<div class="meter" title="{requests} requests"><span class="meter__fill" style="width:{pct}%"></span></div>"#,
+                        requests = u.requests,
+                        pct = pct,
+                    )
+                })
+                .unwrap_or_default();
             let playground = format!(
                 r#"<a class="btn btn-ghost btn-sm" href="/playground?key={id}">Playground</a>"#,
                 id = esc(&k.id)
@@ -626,18 +650,26 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
             } else {
                 (String::new(), String::new())
             };
+            let revoked = if k.is_active() { "" } else { " rl-key--revoked" };
+            let tile = odyssey::letter_tile(&k.name, &k.id);
             format!(
-                r##"<li class="key-item" data-key-row="{id}">
-  <div class="key-item__head">
-    <span class="key-item__name">{name}</span>
-    {state_badge}
-    {action}
-    {playground}
+                r##"<li class="rl-key{revoked}" data-key-row="{id}">
+  {tile}
+  <div class="rl-key__body">
+    <div class="key-item__head">
+      <span class="key-item__name">{name}</span>
+      {state_badge}
+      {action}
+      {playground}
+    </div>
+    <span class="rl-key__id"><span class="rl-copy"><code data-copy>{id}</code></span> · created {created}</span>
+    {scope}
+    {usage_line}
+    {budget}
   </div>
-  <span class="key-item__meta"><code data-copy>{id}</code> · created {created}</span>
-  {scope}
-  {budget}
 </li>"##,
+                revoked = revoked,
+                tile = tile,
                 name = esc(&k.name),
                 state_badge = state_badge,
                 action = action,
@@ -645,6 +677,7 @@ fn render_keys(keys: &[ApiKey], csrf: &str) -> String {
                 id = esc(&k.id),
                 created = esc(&fmt_ts(k.created_at)),
                 scope = render_key_scope(k),
+                usage_line = usage_line,
                 budget = budget,
             )
         })
@@ -669,21 +702,27 @@ fn key_status_pill(k: &ApiKey, now: i64) -> String {
 fn render_key_scope(k: &ApiKey) -> String {
     let mut parts: Vec<String> = Vec::new();
     if !k.group.is_empty() {
-        parts.push(format!("group {}", esc(&k.group)));
+        parts.push(format!(
+            r#"<span class="chip chip--outline">group {}</span>"#,
+            esc(&k.group)
+        ));
     }
     if k.has_token_quota() {
-        parts.push(format!("quota ${:.4}", k.token_quota as f64 / 1_000_000.0));
+        parts.push(format!(
+            r#"<span class="chip chip--outline">quota ${:.4}</span>"#,
+            k.token_quota as f64 / 1_000_000.0
+        ));
     }
     if k.expires_at != 0 {
-        parts.push(format!("expires {}", esc(&fmt_ts(k.expires_at))));
+        parts.push(format!(
+            r#"<span class="chip chip--outline">expires {}</span>"#,
+            esc(&fmt_ts(k.expires_at))
+        ));
     }
     if parts.is_empty() {
         String::new()
     } else {
-        format!(
-            r#"<span class="key-item__meta">{}</span>"#,
-            parts.join(" · ")
-        )
+        format!(r#"<div class="rl-key__scope">{}</div>"#, parts.join(""))
     }
 }
 
@@ -743,16 +782,18 @@ fn render_log(log: &[RequestLog]) -> String {
             } else {
                 "<span class=\"cache-badge cache-badge--miss\">live</span>"
             };
+            let cat = rl_cat_index(&r.model);
             format!(
                 r##"<tr>
   <td class="log__when">{when}</td>
-  <td class="log__model">{model}</td>
+  <td class="log__model"><span class="rl-modelchip rl-cat-{cat}">{model}</span></td>
   <td>{badge}</td>
   <td class="log__tokens">{ptok} / {ctok}</td>
   <td class="log__hash"><code>{hash}</code></td>
 </tr>"##,
                 when = esc(&fmt_ts(r.created_at)),
                 model = esc(&r.model),
+                cat = cat,
                 badge = badge,
                 ptok = r.prompt_tokens,
                 ctok = r.completion_tokens,
@@ -762,10 +803,12 @@ fn render_log(log: &[RequestLog]) -> String {
         .collect::<Vec<_>>()
         .join("");
     format!(
-        r##"<table class="log-table">
+        r##"<div class="rl-logwrap"><table class="log-table">
+  <caption>last {count} requests</caption>
   <thead><tr><th>Time</th><th>Model</th><th>Source</th><th>Tokens (p/c)</th><th>Prompt hash</th></tr></thead>
   <tbody>{rows}</tbody>
-</table>"##,
+</table></div>"##,
+        count = log.len(),
         rows = rows,
     )
 }

@@ -46,10 +46,15 @@ fn render_catalog(
             .collect::<Vec<_>>()
             .join("");
         format!(
-            r##"<div class="table-wrap"><table class="table catalog">
-  <thead><tr><th>Model</th><th>Format</th><th class="num">Prompt $/1M</th><th class="num">Completion $/1M</th><th>Availability</th></tr></thead>
-  <tbody>{body}</tbody>
-</table></div>"##
+            r##"<div class="filterbar rl-filterbar">
+  <input class="input" type="search" placeholder="Filter models" aria-label="Filter models" data-rl-model-filter>
+  <div class="filterbar__right" aria-label="Format filters">
+    <button class="chip chip--solid" type="button" data-rl-format-filter="all">All</button>
+    <button class="chip chip--outline" type="button" data-rl-format-filter="openai">OpenAI</button>
+    <button class="chip chip--outline" type="button" data-rl-format-filter="claude">Claude</button>
+    <button class="chip chip--outline" type="button" data-rl-format-filter="gemini">Gemini</button>
+  </div>
+</div><div class="rl-catalog" data-rl-catalog>{body}</div>"##
         )
     };
     format!(
@@ -58,7 +63,7 @@ fn render_catalog(
   <p class="sub">Enabled routing catalog, configured aliases, and model pricing for this relay.</p>
 </div>
 <section class="card">
-  <div class="card__head"><h2>Model catalog</h2><span class="muted">{count} models · from enabled channels</span></div>
+  <div class="card__head"><h2>Model catalog</h2><span class="muted" data-rl-catalog-count>{count} models · from enabled channels</span></div>
   {table}
 </section>
 {ratios}"##,
@@ -142,15 +147,15 @@ fn render_model_row(row: &CatalogRow, ratios: &[GroupRatio]) -> String {
     let alias_pills = row
         .alias_pills
         .iter()
-        .map(|pill| format!(r#"<span class="pill pill-info">{}</span>"#, esc(pill)))
+        .map(|pill| format!(r#"<span class="chip chip--dot">{}</span>"#, esc(pill)))
         .collect::<Vec<_>>()
         .join(" ");
     let formats = if row.formats.is_empty() {
-        r#"<span class="pill">unrouted</span>"#.to_string()
+        r#"<span class="chip chip--outline">unrouted</span>"#.to_string()
     } else {
         row.formats
             .iter()
-            .map(|f| format!(r#"<span class="pill">{}</span>"#, esc(f)))
+            .map(|f| format!(r#"<span class="chip chip--outline">{}</span>"#, esc(f)))
             .collect::<Vec<_>>()
             .join(" ")
     };
@@ -158,22 +163,29 @@ fn render_model_row(row: &CatalogRow, ratios: &[GroupRatio]) -> String {
     let completion = price_cell(row.completion_per_1k, row.enabled_price);
     let availability = if row.channels > 0 {
         format!(
-            r#"<span class="pill pill-ok">{} channels</span>"#,
+            r#"<span class="chip pill-ok">{} channels</span>"#,
             row.channels
         )
     } else {
-        r#"<span class="pill pill-warn">0 channels</span>"#.to_string()
+        r#"<span class="chip pill-warn">0 channels</span>"#.to_string()
     };
     let details = render_cost_details(row, ratios);
     let copy_icon = odyssey::icons::icon("copy");
+    let format_attr = if row.formats.is_empty() {
+        "unrouted".to_string()
+    } else {
+        row.formats.iter().cloned().collect::<Vec<_>>().join(" ")
+    };
     format!(
-        r##"<tr>
-  <td><code class="mono">{model}</code><button class="copy-btn" type="button" data-copy="{model_attr}" aria-label="Copy model id">{copy_icon}</button> {alias_pills}</td>
-  <td>{formats}</td><td class="num">{prompt}</td><td class="num">{completion}</td><td>{availability}</td>
-</tr>
-<tr class="catalog__detail"><td colspan="5">{details}</td></tr>"##,
+        r##"<article class="rl-modelcard" data-rl-model="{model_attr}" data-rl-format="{format_attr}">
+  <div class="rl-modelcard__id"><code class="mono">{model}</code><button class="copy-btn" type="button" data-copy="{model_attr}" aria-label="Copy model id">{copy_icon}</button></div>
+  <div class="rl-modelcard__chips">{formats} {alias_pills} {availability}</div>
+  <div class="rl-price"><span><span class="rl-price__k">Prompt $/1M</span><span class="rl-price__v">{prompt}</span></span><span><span class="rl-price__k">Completion $/1M</span><span class="rl-price__v">{completion}</span></span></div>
+  {details}
+</article>"##,
         model = esc(&row.model),
         model_attr = esc(&row.model),
+        format_attr = esc(&format_attr),
         copy_icon = copy_icon,
         alias_pills = alias_pills,
         formats = formats,

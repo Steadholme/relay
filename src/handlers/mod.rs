@@ -16,6 +16,7 @@ pub mod dashboard;
 pub mod health;
 pub mod models;
 pub mod playground;
+pub mod rl_chart;
 pub mod v1;
 
 use std::sync::OnceLock;
@@ -119,6 +120,7 @@ pub fn page(section: Section, title: &str, email: Option<&str>, body: &str) -> S
         .replace("{{NAV}}", &nav(section))
         .replace("{{USERBOX}}", &userbox(email))
         .replace("{{BODY}}", body)
+        .replace("{{DYNAMIC}}", odyssey::WIRE_JS)
         .replace("{{SCRIPT}}", APP_JS)
 }
 

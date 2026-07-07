@@ -338,6 +338,33 @@
     }
   }
 
+  // ---- model catalog filter ------------------------------------------------
+  function applyCatalogFilter(bar) {
+    if (!bar) return;
+    var card = bar.closest(".card") || document;
+    var input = bar.querySelector("[data-rl-model-filter]");
+    var query = input ? input.value.trim().toLowerCase() : "";
+    var format = bar.getAttribute("data-rl-format") || "all";
+    var cards = card.querySelectorAll(".rl-modelcard");
+    var shown = 0;
+    cards.forEach(function (item) {
+      var model = (item.getAttribute("data-rl-model") || "").toLowerCase();
+      var formats = (item.getAttribute("data-rl-format") || "").toLowerCase();
+      var okModel = !query || model.indexOf(query) !== -1;
+      var okFormat = format === "all" || formats.indexOf(format) !== -1;
+      var visible = okModel && okFormat;
+      item.hidden = !visible;
+      if (visible) shown += 1;
+    });
+    var count = card.querySelector("[data-rl-catalog-count]");
+    if (count) count.textContent = shown + " models · from enabled channels";
+    bar.querySelectorAll("[data-rl-format-filter]").forEach(function (btn) {
+      var active = (btn.getAttribute("data-rl-format-filter") || "all") === format;
+      btn.classList.toggle("chip--solid", active);
+      btn.classList.toggle("chip--outline", !active);
+    });
+  }
+
   // ---- wire-up (event delegation so restored nodes stay live) --------------
   function init() {
     // Drop inline confirm()s on JS-enhanced forms so we don't double-prompt.
@@ -351,7 +378,23 @@
       range.dataset.outputBound = "1";
       range.addEventListener("input", function () { out.textContent = range.value; });
     });
+    document.querySelectorAll(".rl-filterbar").forEach(applyCatalogFilter);
   }
+
+  document.addEventListener("input", function (e) {
+    var input = e.target && e.target.closest && e.target.closest("[data-rl-model-filter]");
+    if (!input) return;
+    applyCatalogFilter(input.closest(".rl-filterbar"));
+  });
+
+  document.addEventListener("click", function (e) {
+    var btn = e.target && e.target.closest && e.target.closest("[data-rl-format-filter]");
+    if (!btn) return;
+    var bar = btn.closest(".rl-filterbar");
+    if (!bar) return;
+    bar.setAttribute("data-rl-format", btn.getAttribute("data-rl-format-filter") || "all");
+    applyCatalogFilter(bar);
+  });
 
   document.addEventListener("submit", function (e) {
     var form = e.target;

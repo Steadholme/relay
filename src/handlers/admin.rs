@@ -902,6 +902,7 @@ async fn build_dashboard(
         .sum();
     metrics.cache_size = Some(cache_size);
 
+    let adminbar = render_adminbar(&channels, &metrics, now);
     let stat_grid = dashboard::render_stat_tiles(win_label, &spark_daily, &metrics, now);
     let channel_table = render_channels(&channels, csrf);
     let channel_create = render_channel_create(csrf);
@@ -929,17 +930,18 @@ async fn build_dashboard(
   <h1>Relay Admin</h1>
   <p class="sub">Estate-wide operator view for {email}. Credits, redemption codes, upstream channels, per-model pricing, usage &amp; cost rollups, every owner's keys, and the shared response cache. <a href="/">Back to your console</a> · <a href="/admin/logs">Request logs</a>.</p>
 </div>
+{adminbar}
 {stat_grid}
+<section class="card">
+  <div class="card__head"><h2>Channels</h2></div>
+  <div class="card__body--list">{channel_table}</div>
+</section>
 {usage_panel}
 {analytics}
 <div class="layout">
   {credits_admin}
   {redemptions_card}
 </div>
-<section class="card">
-  <div class="card__head"><h2>Channels</h2></div>
-  <div class="card__body--list">{channel_table}</div>
-</section>
 {pricing}
 {ratios_aliases}
 <div class="layout">
@@ -953,6 +955,7 @@ async fn build_dashboard(
   </div>
 </div>"##,
         email = esc(&who.email),
+        adminbar = adminbar,
         stat_grid = stat_grid,
         usage_panel = usage_panel,
         analytics = analytics,
@@ -991,6 +994,46 @@ fn owner_rank_rows(usage: &[OwnerUsage]) -> Vec<RankRow> {
             cost_micro: u.cost_micro,
         })
         .collect()
+}
+
+fn render_adminbar(
+    channels: &[Channel],
+    metrics: &dashboard::DashboardMetrics,
+    now: i64,
+) -> String {
+    let total = channels.len();
+    let healthy = channels
+        .iter()
+        .filter(|c| c.enabled && c.last_error.is_empty() && !c.is_auto_banned())
+        .count();
+    let failing = channels
+        .iter()
+        .filter(|c| c.is_auto_banned() || !c.last_error.is_empty())
+        .count();
+    let cooling = channels.iter().filter(|c| c.cooldown_until > now).count();
+    let err_rate = pct(metrics.errors, metrics.requests);
+    format!(
+        r#"<div class="rl-adminbar"><span class="chip">channels {total}</span><span class="chip pill-ok">healthy {healthy}</span><span class="chip pill-down">failing {failing}</span><span class="chip pill-warn">cooling {cooling}</span><span class="chip chip--outline">spend {spend}</span><span class="chip chip--outline">errors {err_rate}%</span></div>"#,
+        spend = dashboard::usd(metrics.cost_micro),
+    )
+}
+
+fn pct(part: i64, total: i64) -> i64 {
+    if total <= 0 {
+        0
+    } else {
+        (part.max(0) * 100 / total).clamp(0, 100)
+    }
+}
+
+fn latency_class(ms: i64) -> &'static str {
+    if ms <= 350 {
+        "rl-lat--fast"
+    } else if ms <= 1200 {
+        "rl-lat--mid"
+    } else {
+        "rl-lat--slow"
+    }
 }
 
 /// The channels table: routing facts (models, priority/weight), health (status pill, failure
@@ -1054,31 +1097,44 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
             } else {
                 esc(&c.group)
             };
+            let tile = odyssey::letter_tile(&c.name, &c.id);
+            let latency = if c.last_test_ms > 0 {
+                format!(
+                    r#"<span class="rl-lat {class}">{ms} ms</span>"#,
+                    class = latency_class(c.last_test_ms),
+                    ms = c.last_test_ms,
+                )
+            } else {
+                String::new()
+            };
             let toggle_label = if c.enabled { "Disable" } else { "Enable" };
             format!(
-                r##"<tr data-channel-row="{id}">
-  <td><span class="strong">{name}</span><br><span class="key-item__meta"><code>{id}</code></span></td>
+                r##"<tr class="quiet-host" data-channel-row="{id}">
+  <td><div class="rl-key">{tile}<div><span class="strong">{name}</span><br><span class="key-item__meta"><code>{id}</code></span></div></div></td>
   <td><code>{base_url}</code><br><span class="key-item__meta">key <code>{masked}</code></span></td>
-  <td>{models}<br><span class="key-item__meta">{fmt} · group {group_label}</span></td>
-  <td>{priority} / {weight}</td>
-  <td data-channel-status>{status}{cooldown}<br><span class="key-item__meta"><span data-channel-failures>{failures}</span> fails</span></td>
+  <td>{models}<br><span class="chip chip--outline">{fmt}</span> <span class="chip chip--outline">group {group_label}</span></td>
+  <td><span class="rl-tier"><b>{priority}</b> / {weight}</span></td>
+  <td data-channel-status>{status}{cooldown}{latency}<br><span class="key-item__meta"><span data-channel-failures>{failures}</span> fails</span></td>
   <td data-channel-health>{last_test}</td>
   <td>
-    <a class="btn btn-ghost btn-sm" href="/admin/channels/{id}">Edit</a>
-    <form class="inline-form" method="post" action="/admin/channels/{id}/test" data-relay-test>
-      <input type="hidden" name="csrf_token" value="{csrf}">
-      <button class="btn btn-ghost btn-sm" type="submit">Test</button>
-    </form>
-    <form class="inline-form" method="post" action="/admin/channels/{id}/toggle" data-relay-toggle>
-      <input type="hidden" name="csrf_token" value="{csrf}">
-      <button class="btn btn-ghost btn-sm" type="submit" data-toggle-btn>{toggle_label}</button>
-    </form>
-    <form class="inline-form" method="post" action="/admin/channels/{id}/delete" data-relay-delete onsubmit="return confirm('Delete this channel? Traffic will fail over to the remaining channels.');">
-      <input type="hidden" name="csrf_token" value="{csrf}">
-      <button class="btn btn-danger btn-sm" type="submit">Delete</button>
-    </form>
+    <div class="rowactions rowactions--quiet">
+      <a class="btn btn-ghost btn-sm" href="/admin/channels/{id}">Edit</a>
+      <form class="inline-form" method="post" action="/admin/channels/{id}/test" data-relay-test>
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <button class="btn btn-ghost btn-sm" type="submit">Test</button>
+      </form>
+      <form class="inline-form" method="post" action="/admin/channels/{id}/toggle" data-relay-toggle>
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <button class="btn btn-ghost btn-sm" type="submit" data-toggle-btn>{toggle_label}</button>
+      </form>
+      <form class="inline-form" method="post" action="/admin/channels/{id}/delete" data-relay-delete onsubmit="return confirm('Delete this channel? Traffic will fail over to the remaining channels.');">
+        <input type="hidden" name="csrf_token" value="{csrf}">
+        <button class="btn btn-danger btn-sm" type="submit">Delete</button>
+      </form>
+    </div>
   </td>
 </tr>"##,
+                tile = tile,
                 name = esc(&c.name),
                 id = esc(&c.id),
                 base_url = esc(&c.base_url),
@@ -1090,6 +1146,7 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
                 weight = c.weight,
                 status = status,
                 cooldown = cooldown,
+                latency = latency,
                 failures = c.consecutive_failures,
                 last_test = last_test,
                 toggle_label = toggle_label,
@@ -1301,15 +1358,14 @@ fn render_pricing(prices: &[ModelPrice], csrf: &str) -> String {
                 };
                 format!(
                     r##"<tr>
-  <td><span class="strong">{model}</span> {status}</td>
-  <td colspan="3">
-    <form class="budget-form" method="post" action="/admin/prices">
+  <td colspan="4">
+    <form class="rl-rate" method="post" action="/admin/prices">
       <input type="hidden" name="csrf_token" value="{csrf}">
       <input type="hidden" name="model" value="{model_attr}">
+      <span><span class="strong">{model}</span> {status}</span>
       <input class="budget-input" type="number" min="0" step="1" name="prompt_per_1k" value="{p1k}" aria-label="Prompt micro-USD per 1k" autocomplete="off">
       <input class="budget-input" type="number" min="0" step="1" name="completion_per_1k" value="{c1k}" aria-label="Completion micro-USD per 1k" autocomplete="off">
-      <label class="key-item__meta"><input type="checkbox" name="enabled"{checked}> enabled</label>
-      <button class="btn btn-ghost btn-sm" type="submit">Save</button>
+      <span class="rl-rate__actions"><label class="key-item__meta"><input type="checkbox" name="enabled"{checked}> enabled</label><button class="btn btn-ghost btn-sm" type="submit">Save</button></span>
     </form>
     <form class="inline-form" method="post" action="/admin/prices/delete" onsubmit="return confirm('Delete this price? The model falls back to the flat/env cost.');">
       <input type="hidden" name="csrf_token" value="{csrf}">

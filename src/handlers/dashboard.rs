@@ -2,6 +2,7 @@ use std::collections::HashMap;
 
 use crate::config::DAY_SECS;
 use crate::handlers::esc;
+use crate::handlers::rl_chart::{rl_bar_stack, rl_delta, rl_donut, rl_spark, ModelSeries, Slice};
 use crate::model::{DailyModelUsage, DailyUsage};
 
 #[derive(Clone, Debug, Default)]
@@ -100,7 +101,7 @@ pub fn render_stat_tiles(
 
     let tiles = [
         render_tile(
-            "tile--accent",
+            "rl-kpi--hero",
             ICON_REQUESTS,
             &format!("Requests · {window_label}"),
             &format_count(metrics.requests),
@@ -110,9 +111,10 @@ pub fn render_stat_tiles(
                 format_count(metrics.tpm)
             ),
             &request_values,
+            true,
         ),
         render_tile(
-            "tile--info",
+            "rl-kpi--tokens",
             ICON_TOKENS,
             "Tokens",
             &format_count(tokens),
@@ -122,42 +124,47 @@ pub fn render_stat_tiles(
                 format_count(metrics.completion_tokens)
             ),
             &token_values,
+            true,
         ),
         render_tile(
-            "tile--ok",
+            "rl-kpi--cost",
             ICON_COST,
             "Cost",
             &usd(metrics.cost_micro),
             "estimated spend",
             &cost_values,
+            false,
         ),
         render_tile(
-            "tile--ok",
+            "rl-kpi--cache",
             ICON_CACHE,
             "Cache hit",
             &format!("{cache_rate}%"),
             &cache_sub,
             &cache_values,
+            true,
         ),
         render_tile(
-            "tile--warn",
+            "rl-kpi--err",
             ICON_ERRORS,
             "Error rate",
             &format!("{error_rate}%"),
             &format!("{} errors", format_count(metrics.errors)),
             &error_values,
+            false,
         ),
         render_tile(
-            "tile--info",
+            "rl-kpi--lat",
             ICON_LATENCY,
             "Avg latency",
             &format!("{avg_latency} ms"),
             "approx, zero-history tolerant",
             &latency_values,
+            false,
         ),
     ]
     .join("");
-    format!(r#"<div class="tile-grid">{tiles}</div>"#)
+    format!(r#"<div class="tile-grid" id="rl-stats">{tiles}</div>"#)
 }
 
 pub fn render_analytics_panel(
@@ -174,12 +181,12 @@ pub fn render_analytics_panel(
     let window_tabs = render_window_tabs(base_path, window_label, chart);
     let body = match chart {
         "cost" => render_meter_list("Model cost", model_rows, MeterKind::Cost),
-        "share" => render_meter_list("Model share", model_rows, MeterKind::Share),
+        "share" => render_share_panel(model_rows),
         "top" => render_rankings(model_rows, consumer_rows),
         _ => render_stacked_chart(daily_model, now, window_label),
     };
     format!(
-        r##"<section class="card chartcard">
+        r##"<section class="card chartcard" id="rl-analytics">
   <div class="chartcard__head">
     <h2>Usage &amp; cost</h2>
     <nav class="tabs">{chart_tabs}</nav>
@@ -200,13 +207,23 @@ fn render_tile(
     value: &str,
     sub: &str,
     values: &[i64],
+    up_is_good: bool,
 ) -> String {
-    let spark = sparkline(values);
+    let prev: i64 = values.iter().take(7).sum();
+    let curr: i64 = values.iter().skip(7).sum();
+    let delta = rl_delta(prev, curr, up_is_good);
+    let spark = rl_spark(values);
+    let spark = if spark.is_empty() {
+        String::new()
+    } else {
+        format!(r#"<div class="rl-spark">{spark}</div>"#)
+    };
     format!(
-        r##"<div class="tile {class}">
-  <div class="tile__head"><span class="tile__icon">{icon}</span><span class="tile__label">{label}</span></div>
-  <div class="tile__value">{value}</div>
-  <div class="tile__sub">{sub}</div>
+        r##"<div class="rl-kpi {class}">
+  <div class="rl-kpi__head"><span class="rl-kpi__title"><span class="rl-kpi__ico">{icon}</span><span class="rl-kpi__label">{label}</span></span></div>
+  <div class="rl-kpi__val">{value}</div>
+  <div class="rl-kpi__sub">{sub}</div>
+  <div class="rl-kpi__delta">{delta}<span>vs prev</span></div>
   {spark}
 </div>"##,
         class = class,
@@ -214,6 +231,7 @@ fn render_tile(
         label = esc(label),
         value = esc(value),
         sub = esc(sub),
+        delta = delta,
         spark = spark,
     )
 }
@@ -235,30 +253,6 @@ where
         .collect()
 }
 
-fn sparkline(values: &[i64]) -> String {
-    if values.len() < 2 {
-        return String::new();
-    }
-    let max = values.iter().copied().max().unwrap_or(0);
-    if max <= 0 {
-        return String::new();
-    }
-    let denom = values.len() as i64 - 1;
-    let points = values
-        .iter()
-        .enumerate()
-        .map(|(i, v)| {
-            let x = i as i64 * 100 / denom;
-            let y = 26 - ((*v).max(0) * 24 / max);
-            format!("{x},{y}")
-        })
-        .collect::<Vec<_>>()
-        .join(" ");
-    format!(
-        r#"<svg class="tile__spark" viewBox="0 0 100 28" preserveAspectRatio="none" aria-hidden="true"><polyline points="{points}" fill="none"/></svg>"#
-    )
-}
-
 fn render_chart_tabs(base_path: &str, window_label: &str, chart: &str) -> String {
     [
         ("models", "By model"),
@@ -270,7 +264,7 @@ fn render_chart_tabs(base_path: &str, window_label: &str, chart: &str) -> String
     .map(|(id, label)| {
         let active = if *id == chart { " is-active" } else { "" };
         format!(
-            r#"<a class="tab{active}" href="{href}">{label}</a>"#,
+            r##"<a class="tab{active}" href="{href}" data-wire data-wire-target="#rl-analytics">{label}</a>"##,
             active = active,
             href = esc(&href(base_path, window_label, id)),
             label = esc(label),
@@ -290,7 +284,7 @@ fn render_window_tabs(base_path: &str, window_label: &str, chart: &str) -> Strin
                 ""
             };
             format!(
-                r#"<a class="tab{active}" href="{href}">{label}</a>"#,
+                r##"<a class="tab{active}" href="{href}" data-wire data-wire-target="#rl-stats,#rl-analytics" data-wire-push>{label}</a>"##,
                 active = active,
                 href = esc(&href(base_path, id, chart)),
                 label = esc(label),
@@ -343,102 +337,82 @@ fn render_stacked_chart(daily_model: &[DailyModelUsage], now: i64, window_label:
         return r#"<div class="chart chart--stacked"><h3 class="chart-title">Daily cost</h3><div class="empty"><p>No usage recorded in this window.</p></div></div>"#.to_string();
     }
 
-    let cols = days
+    let mut model_series: Vec<ModelSeries> = top
         .iter()
         .enumerate()
-        .map(|(idx, day)| {
-            let total = *day_totals.get(day).unwrap_or(&0);
-            let mut values: Vec<(String, i64, String)> = top
+        .map(|(i, model)| ModelSeries {
+            label: model.clone(),
+            idx: i + 1,
+            values: days
                 .iter()
-                .enumerate()
-                .map(|(i, model)| {
-                    (
-                        model.clone(),
-                        *by_day_model.get(&(*day, model.clone())).unwrap_or(&0),
-                        format!("chart__seg--{}", i + 1),
-                    )
-                })
-                .collect();
-            if has_other {
-                let top_sum: i64 = values.iter().map(|(_, cost, _)| *cost).sum();
-                values.push(("other".to_string(), (total - top_sum).max(0), "chart__seg--other".to_string()));
-            }
-            let bar_pct = if total > 0 { (total * 100 / max_day).clamp(2, 100) } else { 0 };
-            let heights = allocate_segments(&values, total, bar_pct);
-            let segs = values
-                .iter()
-                .zip(heights.iter())
-                .filter(|((_, cost, _), height)| *cost > 0 && **height > 0)
-                .map(|((label, cost, class), height)| {
-                    format!(
-                        r#"<span class="chart__seg {class}" style="height:{height}%" title="{label}: {cost}"></span>"#,
-                        class = esc(class),
-                        height = height,
-                        label = esc(label),
-                        cost = esc(&usd(*cost)),
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join("");
-            let label = if axis_days == 30 && idx % 5 != 0 { String::new() } else { day_label(*day) };
-            format!(
-                r##"<div class="chart__col" title="{title}"><div class="chart__bar">{segs}</div><div class="chart__x">{label}</div></div>"##,
-                title = esc(&format!("{} · {} total", day_label(*day), usd(total))),
-                segs = segs,
-                label = esc(&label),
-            )
+                .map(|day| *by_day_model.get(&(*day, model.clone())).unwrap_or(&0))
+                .collect(),
         })
-        .collect::<Vec<_>>()
-        .join("");
-    let mut legend_items: Vec<(String, String)> = top
-        .iter()
-        .enumerate()
-        .map(|(i, model)| (model.clone(), format!("legend__swatch--{}", i + 1)))
         .collect();
     if has_other {
-        legend_items.push(("other".to_string(), "legend__swatch--other".to_string()));
+        model_series.push(ModelSeries {
+            label: "other".to_string(),
+            idx: 0,
+            values: days
+                .iter()
+                .map(|day| {
+                    let total = *day_totals.get(day).unwrap_or(&0);
+                    let top_sum: i64 = top
+                        .iter()
+                        .map(|model| *by_day_model.get(&(*day, model.clone())).unwrap_or(&0))
+                        .sum();
+                    (total - top_sum).max(0)
+                })
+                .collect(),
+        });
     }
-    let legend = legend_items
+    let chart = rl_bar_stack(&days, &model_series, now);
+    let legend = model_series
         .iter()
-        .map(|(label, class)| {
+        .map(|series| {
+            let class = if (1..=6).contains(&series.idx) {
+                format!("rl-cat-{}", series.idx)
+            } else {
+                "rl-cat-other".to_string()
+            };
             format!(
-                r#"<span class="legend__item"><i class="legend__swatch {class}"></i>{label}</span>"#,
-                class = esc(class),
-                label = esc(label),
+                r#"<span class="chip chip--dot {class}">{label}</span>"#,
+                class = esc(&class),
+                label = esc(&series.label),
             )
         })
         .collect::<Vec<_>>()
         .join("");
     format!(
-        r#"<div class="chart chart--stacked"><h3 class="chart-title">Daily cost</h3><div class="chart__bars">{cols}</div><div class="chart-legend">{legend}</div></div>"#
+        r#"<div class="chart chart--stacked"><h3 class="chart-title">Daily cost</h3>{chart}<div class="chart-legend">{legend}</div></div>"#
     )
-}
-
-fn allocate_segments(values: &[(String, i64, String)], total: i64, bar_pct: i64) -> Vec<i64> {
-    if total <= 0 || bar_pct <= 0 {
-        return vec![0; values.len()];
-    }
-    let mut heights: Vec<i64> = values
-        .iter()
-        .map(|(_, cost, _)| (*cost).max(0) * bar_pct / total)
-        .collect();
-    let sum: i64 = heights.iter().sum();
-    let remainder = (bar_pct - sum).max(0);
-    if remainder > 0 {
-        if let Some((idx, _)) = values
-            .iter()
-            .enumerate()
-            .max_by_key(|(_, (_, cost, _))| *cost)
-        {
-            heights[idx] += remainder;
-        }
-    }
-    heights
 }
 
 enum MeterKind {
     Cost,
     Share,
+}
+
+fn render_share_panel(rows: &[RankRow]) -> String {
+    if rows.is_empty() {
+        return r#"<div class="empty"><p>No usage recorded in this window.</p></div>"#.to_string();
+    }
+    let total_cost: i64 = rows.iter().map(|r| r.cost_micro).sum();
+    let slices = rows
+        .iter()
+        .take(6)
+        .enumerate()
+        .map(|(idx, row)| Slice {
+            label: row.label.clone(),
+            idx: idx + 1,
+            value: row.cost_micro,
+        })
+        .collect::<Vec<_>>();
+    format!(
+        r#"<div class="layout">{}<div>{}</div></div>"#,
+        rl_donut(&slices, &usd(total_cost)),
+        render_meter_list("Model share", rows, MeterKind::Share),
+    )
 }
 
 fn render_meter_list(title: &str, rows: &[RankRow], kind: MeterKind) -> String {
@@ -553,13 +527,6 @@ pub fn format_count(n: i64) -> String {
     }
     let formatted: String = out.chars().rev().collect();
     format!("{sign}{formatted}")
-}
-
-fn day_label(day_index: i64) -> String {
-    match time::OffsetDateTime::from_unix_timestamp(day_index * DAY_SECS) {
-        Ok(dt) => format!("{}/{}", dt.month() as u8, dt.day()),
-        Err(_) => day_index.to_string(),
-    }
 }
 
 const ICON_REQUESTS: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M4 4h16v16H4z"/><path d="M8 9h8M8 15h5"/></svg>"##;

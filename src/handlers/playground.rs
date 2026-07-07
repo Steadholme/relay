@@ -552,12 +552,15 @@ fn render_playground(
   <input type="hidden" name="csrf_token" value="{csrf}">
   <input type="hidden" name="transcript" id="pg-transcript" value="{transcript}">
   <aside class="pg__params card">
-    {key_field}
-    {model_field}
-    {temperature_field}
-    {max_tokens_field}
-    {stream_field}
-    {system_field}
+    <div class="card__head"><h2>Parameters</h2></div>
+    <div class="card__body">
+      {key_field}
+      {model_field}
+      {temperature_field}
+      {max_tokens_field}
+      {stream_field}
+      {system_field}
+    </div>
   </aside>
   <section class="pg__main card">
     <div class="pg__msgs" id="pg-msgs">{messages}</div>

@@ -65,16 +65,35 @@
 [data-redeem-balance] { transition:background var(--dur) var(--ease), color var(--dur) var(--ease); }
 [data-redeem-balance].is-pulse { background:var(--ok-soft); color:var(--ok-ink); }
 
-/* Series scale shared by chart segments, legend swatches, and meter fills. */
-:root {
-  --series-1:var(--accent);
-  --series-2:var(--info);
-  --series-3:var(--ok);
-  --series-4:var(--warn);
-  --series-5:var(--down);
-  --series-6:color-mix(in srgb, var(--accent) 45%, var(--down) 55%);
-  --series-other:color-mix(in srgb, var(--unknown) 72%, var(--ink) 28%);
+/* Relay brand + categorical ramp. Keep scoped to the page body so --brand resolves to violet. */
+body.page-console {
+  --brand:#9420d3;
+  --brand-soft:#f4ebfc;
+  --brand-ink:#6b21a8;
+  --ring:color-mix(in srgb, var(--brand) 32%, transparent);
+  --rl-cat-1:var(--brand);
+  --rl-cat-2:var(--info);
+  --rl-cat-3:var(--ok);
+  --rl-cat-4:var(--warn);
+  --rl-cat-5:var(--down);
+  --rl-cat-6:var(--accent);
+  --rl-cat-other:var(--unknown);
+  --series-1:var(--rl-cat-1);
+  --series-2:var(--rl-cat-2);
+  --series-3:var(--rl-cat-3);
+  --series-4:var(--rl-cat-4);
+  --series-5:var(--rl-cat-5);
+  --series-6:var(--rl-cat-6);
+  --series-other:var(--rl-cat-other);
 }
+
+.rl-cat-1 { --tone:var(--rl-cat-1); }
+.rl-cat-2 { --tone:var(--rl-cat-2); }
+.rl-cat-3 { --tone:var(--rl-cat-3); }
+.rl-cat-4 { --tone:var(--rl-cat-4); }
+.rl-cat-5 { --tone:var(--rl-cat-5); }
+.rl-cat-6 { --tone:var(--rl-cat-6); }
+.rl-cat-other { --tone:var(--rl-cat-other); }
 
 /* KPI tiles and sparkline overlays. */
 .tile-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(220px,1fr)); gap:16px; margin-bottom:22px; }
@@ -223,6 +242,205 @@
 .pg__composer { position:sticky; bottom:0; display:grid; grid-template-columns:minmax(0,1fr) auto; gap:10px; align-items:end; margin-top:12px; padding-top:12px; background:var(--surface); border-top:1px solid var(--hairline); }
 .pg__composer textarea { min-height:44px; }
 
+/* Signal-violet retargets for Relay-owned holdouts. */
+.chart__fill { background:linear-gradient(180deg, color-mix(in srgb, var(--brand) 72%, var(--surface)), var(--brand)); }
+.quota-bar__fill { background:linear-gradient(90deg, var(--brand), color-mix(in srgb, var(--brand) 70%, var(--info))); }
+.msg--user { background:var(--brand-soft); border-color:var(--brand-border); }
+.msg--user .msg__meta { border-top-color:color-mix(in srgb, var(--brand) 16%, transparent); }
+.catalog__detail code { color:var(--brand-ink); }
+.chartcard__head .tab.is-active { background:var(--brand-soft); color:var(--brand-ink); }
+.tile__value { font-size:var(--fs-stat); font-weight:var(--fw-semibold); }
+
+/* Relay KPI cards and SVG sparklines. */
+.tile-grid,
+.rl-kpi-grid { display:grid; grid-template-columns:repeat(auto-fit, minmax(190px,1fr)); gap:var(--sp-4); margin-bottom:var(--sp-6); }
+.rl-kpi {
+  position:relative; overflow:hidden; background:var(--surface); border:1px solid var(--border);
+  border-radius:var(--r); box-shadow:var(--sh-sm); padding:var(--sp-4) var(--sp-5) var(--sp-6);
+}
+.rl-kpi:hover { box-shadow:var(--sh-md); }
+.rl-kpi--hero { background:var(--brand-soft); border-color:var(--brand-border); }
+.rl-kpi__head { display:flex; align-items:center; justify-content:space-between; gap:var(--sp-3); }
+.rl-kpi__title { display:flex; align-items:center; gap:9px; min-width:0; }
+.rl-kpi__ico {
+  width:30px; height:30px; flex:0 0 auto; border-radius:50%; display:grid; place-items:center;
+  background:var(--brand-soft); color:var(--brand-ink);
+}
+.rl-kpi__ico svg { width:15px; height:15px; }
+.rl-kpi__label {
+  font-size:var(--fs-micro); font-weight:var(--fw-semibold); letter-spacing:var(--track-eyebrow);
+  text-transform:uppercase; color:var(--ink-3);
+}
+.rl-kpi__val {
+  position:relative; z-index:1; margin-top:9px; font-size:var(--fs-stat); font-weight:var(--fw-semibold);
+  letter-spacing:0; line-height:1.1; color:var(--ink); font-variant-numeric:tabular-nums;
+}
+.rl-kpi__sub { position:relative; z-index:1; margin-top:3px; font-size:var(--fs-sm); color:var(--ink-3); }
+.rl-kpi__delta { display:flex; align-items:center; gap:var(--sp-2); margin-top:var(--sp-2); font-size:var(--fs-micro); color:var(--ink-3); }
+.rl-delta {
+  display:inline-flex; align-items:center; height:19px; padding:0 7px; border-radius:var(--r-pill);
+  font-size:var(--fs-micro); font-weight:var(--fw-semibold); font-variant-numeric:tabular-nums;
+}
+.rl-delta--good { background:var(--ok-soft); color:var(--ok-ink); }
+.rl-delta--bad { background:var(--down-soft); color:var(--down-ink); }
+.rl-delta--flat { background:var(--surface-3); color:var(--ink-3); }
+.rl-spark {
+  position:absolute; left:0; right:0; bottom:0; height:34px; pointer-events:none;
+  color:var(--rl-spark-tone, var(--brand));
+}
+.rl-spark__svg { display:block; width:100%; height:100%; }
+.rl-spark__area { fill:currentColor; opacity:.10; }
+.rl-spark__line {
+  fill:none; stroke:currentColor; stroke-width:1.75; stroke-linecap:round; stroke-linejoin:round;
+}
+.rl-kpi--hero { --rl-spark-tone:var(--brand); }
+.rl-kpi--cost { --rl-spark-tone:var(--ok); }
+.rl-kpi--err { --rl-spark-tone:var(--warn); }
+.rl-kpi--lat { --rl-spark-tone:var(--info); }
+
+/* Relay analytics SVG primitives. */
+.rl-chart { position:relative; margin-top:var(--sp-2); }
+.rl-chart__svg { width:100%; height:170px; display:block; overflow:visible; }
+.rl-chart__grid { stroke:var(--hairline); stroke-width:1; vector-effect:non-scaling-stroke; }
+.rl-chart__band { stroke:var(--surface); stroke-width:.5; }
+.rl-chart__band--1 { fill:var(--rl-cat-1); }
+.rl-chart__band--2 { fill:var(--rl-cat-2); }
+.rl-chart__band--3 { fill:var(--rl-cat-3); }
+.rl-chart__band--4 { fill:var(--rl-cat-4); }
+.rl-chart__band--5 { fill:var(--rl-cat-5); }
+.rl-chart__band--6 { fill:var(--rl-cat-6); }
+.rl-chart__band--other { fill:var(--rl-cat-other); }
+.rl-chart__ymax {
+  position:absolute; top:-2px; right:0; font-size:var(--fs-micro); color:var(--ink-4);
+  font-variant-numeric:tabular-nums;
+}
+.rl-chart__xaxis { display:flex; justify-content:space-between; margin-top:var(--sp-2); }
+.rl-modelchip {
+  display:inline-flex; align-items:center; gap:6px; height:22px; padding:0 9px; border-radius:var(--r-pill);
+  font-size:var(--fs-sm); font-weight:var(--fw-semibold); background:var(--surface-3); color:var(--ink);
+  border:1px solid var(--hairline);
+}
+.rl-modelchip::before {
+  content:""; width:7px; height:7px; border-radius:50%; background:var(--tone, var(--rl-cat-other)); flex:none;
+}
+.chart-legend .chip--dot { height:22px; font-size:var(--fs-micro); }
+
+/* Donut, inline bars, and rank badges. */
+.rl-donut { display:flex; align-items:center; gap:18px; flex-wrap:wrap; }
+.rl-donut__svg { width:132px; height:132px; transform:rotate(-90deg); }
+.rl-donut__track { fill:none; stroke:var(--bg-2); stroke-width:14; }
+.rl-donut__slice { fill:none; stroke-width:14; }
+.rl-donut__slice.rl-cat-1 { stroke:var(--rl-cat-1); }
+.rl-donut__slice.rl-cat-2 { stroke:var(--rl-cat-2); }
+.rl-donut__slice.rl-cat-3 { stroke:var(--rl-cat-3); }
+.rl-donut__slice.rl-cat-4 { stroke:var(--rl-cat-4); }
+.rl-donut__slice.rl-cat-5 { stroke:var(--rl-cat-5); }
+.rl-donut__slice.rl-cat-6 { stroke:var(--rl-cat-6); }
+.rl-donut__slice.rl-cat-other { stroke:var(--rl-cat-other); }
+.rl-ibar {
+  display:block; height:6px; min-width:34px; border-radius:var(--r-pill); background:var(--bg-2); overflow:hidden;
+}
+.rl-ibar__fill { display:block; height:100%; background:var(--tone, var(--rl-cat-1)); }
+.rl-rank {
+  display:inline-grid; place-items:center; width:22px; height:22px; border-radius:50%;
+  font-size:var(--fs-micro); font-weight:var(--fw-semibold); background:var(--surface-3);
+  color:var(--ink-2); border:1px solid var(--border); font-variant-numeric:tabular-nums;
+}
+.rl-rank--1 { background:var(--warn-soft); color:var(--warn-ink); }
+.rl-rank--2 { background:var(--surface-3); color:var(--ink); }
+.rl-rank--3 { background:var(--brand-soft); color:var(--brand-ink); }
+
+/* Redesigned console key cards and log table. */
+.rl-key {
+  display:grid; grid-template-columns:auto 1fr; gap:var(--sp-3); padding:var(--sp-4) 0;
+  border-top:1px solid var(--hairline); list-style:none;
+}
+.rl-key:first-child { border-top:0; padding-top:0; }
+.rl-key:last-child { padding-bottom:0; }
+.rl-key--revoked { opacity:.55; }
+.rl-key__body { min-width:0; }
+.rl-key__id {
+  display:inline-flex; align-items:center; gap:6px; font-family:var(--mono); font-size:var(--fs-sm);
+  color:var(--ink-2); flex-wrap:wrap;
+}
+.rl-key__scope { display:flex; flex-wrap:wrap; gap:var(--sp-2); margin-top:var(--sp-2); }
+.rl-key .meter { margin-top:var(--sp-3); max-width:280px; }
+/* Holds the mono key id + the JS-injected .copy-btn side by side (attachCopy inserts the
+   button afterend of the code, INSIDE this span) — must flow inline, never a fixed box. */
+.rl-copy { display:inline-flex; align-items:center; gap:6px; min-width:0; }
+.rl-copy code { overflow:hidden; text-overflow:ellipsis; }
+.rl-logwrap { max-height:420px; overflow-y:auto; }
+.rl-logwrap thead th {
+  position:sticky; top:0; background:var(--surface); z-index:1; box-shadow:0 1px 0 var(--hairline);
+}
+.rl-logwrap tbody tr:hover { background:var(--surface-2); }
+.rl-logwrap caption {
+  caption-side:top; text-align:left; padding:0 0 var(--sp-2); color:var(--ink-3); font-size:var(--fs-sm);
+}
+
+/* Admin health strip, channel details, and pricing rate cards. */
+.rl-adminbar {
+  display:flex; flex-wrap:wrap; align-items:center; gap:var(--sp-2) var(--sp-3);
+  padding:var(--sp-3) var(--sp-4); margin:0 0 var(--sp-5); background:var(--surface);
+  border:1px solid var(--border); border-radius:var(--r); box-shadow:var(--sh-xs);
+}
+.rl-tier {
+  display:inline-flex; gap:4px; font-size:var(--fs-sm); font-weight:var(--fw-semibold);
+  color:var(--ink-2); font-variant-numeric:tabular-nums;
+}
+.rl-tier b { color:var(--ink); }
+.rl-lat {
+  display:inline-flex; align-items:center; height:20px; padding:0 var(--sp-2); border-radius:var(--r-pill);
+  font-size:var(--fs-micro); font-weight:var(--fw-semibold); font-variant-numeric:tabular-nums;
+  background:var(--surface-3); color:var(--ink-2);
+}
+.rl-lat--fast { background:var(--ok-soft); color:var(--ok-ink); }
+.rl-lat--mid { background:var(--warn-soft); color:var(--warn-ink); }
+.rl-lat--slow { background:var(--down-soft); color:var(--down-ink); }
+.rl-rate {
+  display:grid; grid-template-columns:minmax(0,1fr) 132px 132px auto; gap:var(--sp-2) var(--sp-3);
+  align-items:center;
+}
+.rl-rate .budget-input { width:100%; text-align:right; }
+.rl-rate__actions { display:flex; align-items:center; justify-content:flex-end; gap:var(--sp-2); flex-wrap:wrap; }
+
+/* Model catalog and playground polish. */
+.rl-filterbar { display:flex; flex-wrap:wrap; align-items:center; gap:var(--sp-3); }
+.rl-filterbar .input { max-width:320px; }
+.rl-catalog { display:grid; grid-template-columns:repeat(auto-fill, minmax(300px,1fr)); gap:var(--sp-4); }
+.rl-modelcard {
+  display:flex; flex-direction:column; gap:var(--sp-3); padding:var(--sp-4) var(--sp-5);
+  background:var(--surface); border:1px solid var(--border); border-radius:var(--r); box-shadow:var(--sh-sm);
+}
+.rl-modelcard:hover { box-shadow:var(--sh-md); border-color:var(--brand-border); }
+.rl-modelcard[hidden] { display:none; }
+.rl-modelcard__id { display:flex; align-items:center; gap:var(--sp-2); min-width:0; }
+.rl-modelcard__id code {
+  font-family:var(--mono); font-weight:var(--fw-semibold); font-size:var(--fs-h3);
+  overflow:hidden; text-overflow:ellipsis;
+}
+.rl-modelcard__chips { display:flex; flex-wrap:wrap; gap:var(--sp-2); }
+.rl-price { display:flex; gap:var(--sp-6); margin-top:auto; padding-top:var(--sp-3); border-top:1px solid var(--hairline); }
+.rl-price__k {
+  display:block; font-size:var(--fs-micro); font-weight:var(--fw-semibold); letter-spacing:var(--track-eyebrow);
+  text-transform:uppercase; color:var(--ink-3);
+}
+.rl-price__v {
+  display:block; font-family:var(--mono); font-size:var(--fs-h2); font-weight:var(--fw-semibold);
+  font-variant-numeric:tabular-nums; color:var(--ink);
+}
+.msg__meta {
+  background:var(--surface-2); border:1px solid var(--hairline); border-radius:var(--r-sm);
+  padding:6px 8px; font-family:var(--mono);
+}
+.msg--assistant.is-streaming .msg__body::after {
+  content:""; display:inline-block; width:2px; height:1em; margin-left:2px;
+  background:var(--brand); animation:rl-caret 1s steps(1) infinite;
+}
+@keyframes rl-caret { 50% { opacity:0; } }
+.rl-examples { display:flex; flex-wrap:wrap; gap:var(--sp-2); justify-content:center; margin-top:var(--sp-3); }
+.rl-adv summary { cursor:pointer; font-size:var(--fs-sm); font-weight:var(--fw-semibold); color:var(--brand-ink); }
+
 @media (hover:none){
   .catalog .copy-btn { opacity:1; }
 }
@@ -235,6 +453,11 @@
   .meter-row { grid-template-columns:minmax(5em,7em) 1fr auto; gap:9px; }
   .chartcard .chart__bar { height:120px; }
   .tile__spark { width:76px; }
+  .rl-rate { grid-template-columns:1fr 1fr; }
+  .rl-rate__actions { justify-content:flex-start; }
+}
+@media (prefers-reduced-motion:reduce){
+  .msg--assistant.is-streaming .msg__body::after { animation:none; }
 }
 @media (max-width:640px){
   .log__hash { display:none; }

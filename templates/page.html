@@ -10,7 +10,7 @@
 <body class="page-console">
   <header class="appbar">
     <a class="appbar__brand" href="/" aria-label="HOLDFAST Relay">
-      <span class="app-tile" style="--app:#4f46e5;--app-soft:#eef0fe" aria-hidden="true">{{ICON}}</span>
+      <span class="app-tile" style="--app:var(--brand);--app-soft:var(--brand-soft)" aria-hidden="true">{{ICON}}</span>
       <span class="appbar__name"><b>Relay</b><span>ai.w33d.xyz</span></span>
     </a>
     <nav class="appbar__nav" aria-label="Relay sections">{{NAV}}</nav>
@@ -28,7 +28,8 @@
   </footer>
 
   <!-- Live region for optimistic-action feedback (progressive enhancement; empty without JS). -->
-  <div id="relay-toasts" class="toast-region" role="status" aria-live="polite" aria-atomic="false"></div>
+  <div id="relay-toasts" class="toast-region" role="status" aria-live="polite" aria-atomic="false" data-toast-host></div>
+  <script>{{DYNAMIC}}</script>
   <script>{{SCRIPT}}</script>
 </body>
 </html>
