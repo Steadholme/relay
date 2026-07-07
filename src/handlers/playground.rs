@@ -513,6 +513,7 @@ fn render_playground(
             "key_id",
             &key_option_refs,
             (!selected_key.is_empty()).then_some(selected_key),
+            &[],
         ),
     );
     let model_field = odyssey::field(
@@ -521,6 +522,7 @@ fn render_playground(
             "model",
             &model_option_refs,
             (!selected_model.is_empty()).then_some(selected_model),
+            &[],
         ),
     );
     let temperature_field = odyssey::range_field(
@@ -539,7 +541,7 @@ fn render_playground(
     let stream_field = odyssey::checkbox_field("stream", "Stream", view.stream);
     let system_field = odyssey::field(
         "System prompt",
-        odyssey::textarea("system", 3, &view.system),
+        odyssey::textarea("system", 3, &view.system, &[]),
     );
     format!(
         r##"<div class="console__head">
