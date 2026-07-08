@@ -111,17 +111,55 @@ pub fn short(s: &str, n: usize) -> String {
 }
 
 /// Render the shared HTML page shell with the app-bar. `title` is the app-bar page label, `email`
-/// the signed-in identity (shown when known), `body` the already-escaped main content HTML.
-pub fn page(section: Section, title: &str, email: Option<&str>, body: &str) -> String {
+/// the signed-in identity (shown when known), `theme` the resolved estate theme
+/// (`light`|`dark`|`auto`) that stamps `<html>` + the `color-scheme` meta and lights the app-bar
+/// switcher, `body` the already-escaped main content HTML.
+pub fn page(section: Section, title: &str, email: Option<&str>, theme: &str, body: &str) -> String {
     PAGE_HTML
         .replace("{{CSS}}", app_css())
         .replace("{{ICON}}", APP_ICON_SVG)
         .replace("{{TITLE}}", &esc(title))
         .replace("{{NAV}}", &nav(section))
-        .replace("{{USERBOX}}", &userbox(email))
+        .replace("{{USERBOX}}", &format!("{}{}", themeswitch(theme), userbox(email)))
+        .replace("{{THEME}}", odyssey::html_theme_attr(theme))
+        .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
         .replace("{{BODY}}", body)
         .replace("{{DYNAMIC}}", odyssey::WIRE_JS)
         .replace("{{SCRIPT}}", APP_JS)
+}
+
+/// The app-bar's three-state theme switcher, sitting at the head of `appbar__right` (before the
+/// "All apps" waffle + avatar). Pure SSR `<a href>` links to the gateway-owned `/_gw/theme` — no
+/// JS, no new route here. `__Secure-theme` is a DISPLAY-only cookie outside the gateway HMACs, so
+/// this never touches auth. `current` (`light`|`dark`|`auto`) marks the active option. The
+/// `.themeswitch` styles ship in Odyssey's canonical CSS (not the service sheet).
+fn themeswitch(current: &str) -> String {
+    let cls = |name: &str| if current == name { " is-active" } else { "" };
+    let cur = |name: &str| {
+        if current == name {
+            " aria-current=\"true\""
+        } else {
+            ""
+        }
+    };
+    format!(
+        concat!(
+            "<div class=\"themeswitch\" role=\"group\" aria-label=\"Theme\">",
+            "<a class=\"themeswitch__opt{l}\" href=\"/_gw/theme?to=light\" title=\"Light\" aria-label=\"Light\"{lc}>",
+            "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><circle cx=\"12\" cy=\"12\" r=\"4\"/><path d=\"M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4\"/></svg></a>",
+            "<a class=\"themeswitch__opt{d}\" href=\"/_gw/theme?to=dark\" title=\"Dark\" aria-label=\"Dark\"{dc}>",
+            "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><path d=\"M12 3a6.5 6.5 0 0 0 9 9 9 9 0 1 1-9-9Z\"/></svg></a>",
+            "<a class=\"themeswitch__opt{a}\" href=\"/_gw/theme?to=auto\" title=\"System\" aria-label=\"System\"{ac}>",
+            "<svg viewBox=\"0 0 24 24\" fill=\"none\" stroke=\"currentColor\" stroke-width=\"2\" stroke-linecap=\"round\" stroke-linejoin=\"round\" aria-hidden=\"true\"><rect x=\"2\" y=\"3\" width=\"20\" height=\"14\" rx=\"2\"/><path d=\"M8 21h8M12 17v4\"/></svg></a>",
+            "</div>",
+        ),
+        l = cls("light"),
+        lc = cur("light"),
+        d = cls("dark"),
+        dc = cur("dark"),
+        a = cls("auto"),
+        ac = cur("auto"),
+    )
 }
 
 /// Wrap a rendered page in an HTML response that also (re)sets the CSRF cookie.
@@ -258,11 +296,14 @@ pub fn render_error(
     message: &str,
     email: Option<&str>,
 ) -> (StatusCode, Html<String>) {
+    // Error pages render in the default LIGHT theme — byte-invariant `<html>`/meta, no cookie read.
     let body = ERROR_HTML
         .replace("{{CSS}}", app_css())
         .replace("{{ICON}}", APP_ICON_SVG)
         .replace("{{NAV}}", &nav(Section::Console))
-        .replace("{{USERBOX}}", &userbox(email))
+        .replace("{{USERBOX}}", &format!("{}{}", themeswitch("light"), userbox(email)))
+        .replace("{{THEME}}", odyssey::html_theme_attr("light"))
+        .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta("light"))
         .replace("{{STATUS}}", &status.as_u16().to_string())
         .replace("{{HEADING}}", &esc(heading))
         .replace("{{MESSAGE}}", &esc(message));

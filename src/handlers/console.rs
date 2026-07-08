@@ -37,8 +37,13 @@ pub async fn index(
     Query(q): Query<DashboardQuery>,
 ) -> Response {
     let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+    );
     let csrf = auth::new_csrf_token();
-    render_msg(&state, &who, &csrf, Reveal::None, &q.window, &q.chart).await
+    render_msg(&state, &who, theme, &csrf, Reveal::None, &q.window, &q.chart).await
 }
 
 #[derive(Debug, Deserialize)]
@@ -82,12 +87,18 @@ pub async fn create_key(
         ));
     }
     let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+    );
     let name = form.name.trim();
     let csrf = auth::new_csrf_token();
     if name.is_empty() {
         return Ok(render_msg(
             &state,
             &who,
+            theme,
             &csrf,
             Reveal::Error("Key name cannot be empty."),
             "",
@@ -131,7 +142,7 @@ pub async fn create_key(
         "api key minted",
     ));
 
-    Ok(render_msg(&state, &who, &csrf, Reveal::Secret(&secret), "", "").await)
+    Ok(render_msg(&state, &who, theme, &csrf, Reveal::Secret(&secret), "", "").await)
 }
 
 // ===========================================================================
@@ -275,6 +286,7 @@ enum Reveal<'a> {
 async fn render_msg(
     state: &AppState,
     who: &Identity,
+    theme: &str,
     csrf: &str,
     reveal: Reveal<'_>,
     window: &str,
@@ -287,7 +299,7 @@ async fn render_msg(
     let body = build_dashboard(state, who, csrf, &reveal, window, chart).await;
     html_with_csrf(
         status,
-        page(Section::Console, "Relay", Some(&who.email), &body),
+        page(Section::Console, "Relay", Some(&who.email), theme, &body),
         csrf,
     )
 }

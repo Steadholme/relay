@@ -179,6 +179,11 @@ pub async fn logs(
 ) -> Result<Response, AppError> {
     auth::require_admin(&headers)?;
     let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+    );
 
     let (win_label, win_secs) = window_secs(&q.window);
     let since = now_secs() - win_secs;
@@ -207,7 +212,7 @@ pub async fn logs(
     let csrf = auth::new_csrf_token();
     Ok(html_with_csrf(
         StatusCode::OK,
-        page(Section::Admin, "Relay Admin", Some(&who.email), &body),
+        page(Section::Admin, "Relay Admin", Some(&who.email), theme, &body),
         &csrf,
     ))
 }
@@ -297,6 +302,11 @@ pub async fn create_redemptions(
         return Err(csrf_error());
     }
     let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+    );
     let count = form
         .count
         .trim()
@@ -347,7 +357,7 @@ pub async fn create_redemptions(
     let body = render_codes_reveal(&codes, amount);
     Ok(html_with_csrf(
         StatusCode::OK,
-        page(Section::Admin, "Relay Admin", Some(&who.email), &body),
+        page(Section::Admin, "Relay Admin", Some(&who.email), theme, &body),
         &csrf,
     ))
 }

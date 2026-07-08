@@ -31,6 +31,11 @@ pub async fn playground(
     Query(q): Query<PlaygroundQuery>,
 ) -> Result<Response, AppError> {
     let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+    );
     let csrf = auth::new_csrf_token();
     let keys = usable_keys(&state, &who).await;
     let models = available_models(&state).await;
@@ -44,7 +49,7 @@ pub async fn playground(
     );
     Ok(html_with_csrf(
         StatusCode::OK,
-        page(Section::Playground, "Playground", Some(&who.email), &body),
+        page(Section::Playground, "Playground", Some(&who.email), theme, &body),
         &csrf,
     ))
 }
@@ -82,6 +87,11 @@ pub async fn run(
         ));
     }
     let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+    );
     let csrf = auth::new_csrf_token();
     let keys = usable_keys(&state, &who).await;
     let models = available_models(&state).await;
@@ -94,7 +104,7 @@ pub async fn run(
     let body = render_playground(&keys, &models, &selected, &csrf, &view, result.as_ref());
     Ok(html_with_csrf(
         status,
-        page(Section::Playground, "Playground", Some(&who.email), &body),
+        page(Section::Playground, "Playground", Some(&who.email), theme, &body),
         &csrf,
     ))
 }

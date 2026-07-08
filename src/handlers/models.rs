@@ -16,6 +16,11 @@ pub async fn catalog(
     headers: HeaderMap,
 ) -> Result<Response, AppError> {
     let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+    );
     let csrf = auth::new_csrf_token();
     let channels = state.store.list_channels().await.unwrap_or_default();
     let prices = state.store.list_model_prices().await.unwrap_or_default();
@@ -25,7 +30,7 @@ pub async fn catalog(
     let body = render_catalog(&channels, &prices, &aliases, &ratios);
     Ok(html_with_csrf(
         StatusCode::OK,
-        page(Section::Models, "Models", Some(&who.email), &body),
+        page(Section::Models, "Models", Some(&who.email), theme, &body),
         &csrf,
     ))
 }
