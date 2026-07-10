@@ -114,13 +114,29 @@ pub fn short(s: &str, n: usize) -> String {
 /// the signed-in identity (shown when known), `theme` the resolved estate theme
 /// (`light`|`dark`|`auto`) that stamps `<html>` + the `color-scheme` meta and lights the app-bar
 /// switcher, `body` the already-escaped main content HTML.
-pub fn page(section: Section, title: &str, email: Option<&str>, theme: &str, body: &str) -> String {
+pub fn page(
+    section: Section,
+    title: &str,
+    email: Option<&str>,
+    theme: &str,
+    locale: odyssey::Locale,
+    body: &str,
+) -> String {
     PAGE_HTML
         .replace("{{CSS}}", app_css())
         .replace("{{ICON}}", APP_ICON_SVG)
+        .replace("{{LANG}}", locale.bcp47())
         .replace("{{TITLE}}", &esc(title))
         .replace("{{NAV}}", &nav(section))
-        .replace("{{USERBOX}}", &format!("{}{}", themeswitch(theme), userbox(email)))
+        .replace(
+            "{{USERBOX}}",
+            &format!(
+                "{}{}{}",
+                odyssey::lang_switcher(locale),
+                themeswitch(theme),
+                userbox(email)
+            ),
+        )
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
         .replace("{{BODY}}", body)

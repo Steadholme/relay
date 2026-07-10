@@ -54,8 +54,16 @@ pub async fn index(
             .get(axum::http::header::COOKIE)
             .and_then(|v| v.to_str().ok()),
     );
+    let loc = odyssey::resolve_locale(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+        headers
+            .get(axum::http::header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+    );
     let csrf = auth::new_csrf_token();
-    Ok(render(&state, &who, theme, &csrf, &q.window, &q.chart).await)
+    Ok(render(&state, &who, theme, loc, &csrf, &q.window, &q.chart).await)
 }
 
 /// The `?window=` selector for the Usage panel (`24h` | `7d` | `30d`; default `30d`). Also drives
@@ -462,6 +470,14 @@ pub async fn edit_channel(
             .get(axum::http::header::COOKIE)
             .and_then(|v| v.to_str().ok()),
     );
+    let loc = odyssey::resolve_locale(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+        headers
+            .get(axum::http::header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+    );
     let channel = state
         .store
         .find_channel(&id)
@@ -471,7 +487,7 @@ pub async fn edit_channel(
     let body = render_channel_edit(&channel, &csrf);
     Ok(html_with_csrf(
         StatusCode::OK,
-        page(Section::Admin, "Relay Admin", Some(&who.email), theme, &body),
+        page(Section::Admin, "Relay Admin", Some(&who.email), theme, loc, &body),
         &csrf,
     ))
 }
@@ -831,6 +847,7 @@ async fn render(
     state: &AppState,
     who: &Identity,
     theme: &str,
+    locale: odyssey::Locale,
     csrf: &str,
     window: &str,
     chart: &str,
@@ -838,7 +855,7 @@ async fn render(
     let body = build_dashboard(state, who, csrf, window, chart).await;
     html_with_csrf(
         StatusCode::OK,
-        page(Section::Admin, "Relay Admin", Some(&who.email), theme, &body),
+        page(Section::Admin, "Relay Admin", Some(&who.email), theme, locale, &body),
         csrf,
     )
 }
