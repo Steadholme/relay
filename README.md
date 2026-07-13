@@ -17,6 +17,11 @@ Relay lives at `ai.w33d.xyz`, split at the Sluice gateway:
 - `/admin`, `/admin/providers`, `/admin/routing`, `/admin/logs` — **Operator Control Plane**
   (`auth=sso` plus `admins` or `infra-admins`). Provider health is based on recorded probes rather
   than a decorative “online” label. All mutations keep SSR forms, CSRF, authorization, and audit.
+- `/admin/providers/new` — guided Provider onboarding. The enhanced four-step flow keeps the
+  credential inside the browser form, performs a stateless preflight, and only enables Publish
+  after a pass. The final POST repeats the real one-token probe before writing a Provider row;
+  failed preflight never activates channel mode. No-JavaScript renders the same fields as one
+  ordinary form and relies on the same server-side publish gate.
 - `/v1/` — **OpenAI-compatible gateway** (`auth=public` at the gateway). Relay does its OWN bearer
   auth here: `Authorization: Bearer <relay key>`, verified by SHA-256 against `api_keys.key_hash`.
 
@@ -36,6 +41,8 @@ outside browser SSO; the former is a liveness probe and the latter authenticates
 | POST   | `/keys/{id}/revoke`      | sso + CSRF      | Revoke an own key. |
 | GET    | `/usage`                 | signed sso      | Owner-scoped usage, spend, latency, and request evidence. |
 | GET    | `/admin/providers`       | signed sso + admin | Provider inventory, health, and onboarding. |
+| GET    | `/admin/providers/new`   | signed sso + admin | Adapter → connection → policy → review workflow. |
+| POST   | `/admin/providers/preflight.json` | signed sso + admin + CSRF | Stateless Provider connectivity and credential check. |
 | GET    | `/admin/routing`         | signed sso + admin | Aliases, groups, and model pricing. |
 | GET    | `/admin/logs`            | signed sso + admin | Estate-wide request audit view. |
 | POST   | `/v1/chat/completions`   | relay bearer key| Audited + cached + rate-limited completion. |
@@ -62,6 +69,15 @@ model and makes `/v1/models` advertise the mapped client names.
 the highest-priority eligible pool, applies same-tier weights, respects routing groups and model
 mapping, and fails over across Providers. Channel mode deliberately disables the environment/stub
 fallback; the UI therefore surfaces enabled-but-unverified rows as a blocking readiness problem.
+Publishing the first Provider requires an explicit acknowledgement of this boundary. Provider
+URLs must be HTTP(S), cannot contain embedded credentials/query tokens/fragments, and preflight
+uses a 15-second, no-redirect client with DNS-resolved addresses pinned for the request. The same
+egress policy is rebuilt for live chat, embeddings, streams, health checks, and re-enable actions,
+so redirects and later DNS resolution cannot bypass onboarding. Connectivity-changing edits to an
+enabled Provider must pass a new probe before persistence; disabled edits clear prior verification
+evidence. Metadata, link-local, multicast, unspecified, and production loopback targets are
+rejected. Provider response bodies are never persisted or rendered as operational errors because
+an upstream can echo request credentials; logs, JSON, and HTML receive status/transport classes.
 
 **Usage & cost** — every served request logs prompt/completion token counts plus an estimated USD
 cost (per-model price table `RELAY_PRICE_MAP`, default `0`). The console shows per-key usage and
@@ -81,6 +97,7 @@ estimated cost.
 | `RELAY_RATE_CAPACITY` | `60` | Per-key token-bucket burst capacity. |
 | `RELAY_RATE_REFILL_PER_SEC` | `1.0` | Per-key refill rate (tokens/second). |
 | `GATEWAY_HMAC_KEY` | — | Enables signed browser identity verification; production startup refuses an empty value. |
+| `RELAY_PROVIDER_ALLOW_PRIVATE` | off in production | Allow RFC1918/ULA Provider targets after egress validation; loopback and metadata remain blocked. Dev/test allows private targets. |
 | `AUDIT_ENABLED` | off | Enable the non-blocking Watchtower audit emitter. |
 | `WATCHTOWER_URL` | — | e.g. `http://watchtower:8500`. |
 | `AUDIT_INGEST_TOKEN` | — | Bearer token for Watchtower ingest. |

@@ -18,6 +18,7 @@ use tower::ServiceExt;
 
 /// A base_url that refuses connections immediately (nothing listens on tcpmux).
 const DEAD_UPSTREAM: &str = "http://127.0.0.1:1";
+const ECHOED_PROVIDER_SECRET: &str = "sk-upstream-secret";
 
 /// Seed an active API key into the dev store and return its plaintext secret.
 async fn seed_key(state: &AppState) -> String {
@@ -155,11 +156,32 @@ async fn fake_chat_400() -> axum::response::Response {
     (StatusCode::BAD_REQUEST, "bad request per upstream").into_response()
 }
 
+/// A redirecting endpoint. Provider clients must surface this response and never follow it to the
+/// healthy handler, otherwise a post-preflight redirect could cross the egress boundary.
+async fn fake_chat_redirect() -> axum::response::Response {
+    (
+        StatusCode::TEMPORARY_REDIRECT,
+        [(header::LOCATION, "/v1/chat/completions")],
+    )
+        .into_response()
+}
+
+/// A hostile Provider that echoes the received credential marker in its error body.
+async fn fake_chat_echo_secret() -> axum::response::Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        format!("rejected credential {ECHOED_PROVIDER_SECRET}"),
+    )
+        .into_response()
+}
+
 /// Serve the fake upstream on an ephemeral local port. Routes:
 /// - `/v1/...` — the healthy recorder,
 /// - `/flaky/v1/chat/completions` — always 500,
 /// - `/throttled/v1/chat/completions` — always 429,
 /// - `/bad/v1/chat/completions` — always 400.
+/// - `/redirect/v1/chat/completions` — redirects toward the healthy handler.
+/// - `/echo/v1/chat/completions` — rejects while echoing a credential marker.
 async fn spawn_fake_upstream() -> (String, Seen) {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let router = Router::new()
@@ -168,6 +190,8 @@ async fn spawn_fake_upstream() -> (String, Seen) {
         .route("/flaky/v1/chat/completions", post(fake_chat_500))
         .route("/throttled/v1/chat/completions", post(fake_chat_429))
         .route("/bad/v1/chat/completions", post(fake_chat_400))
+        .route("/redirect/v1/chat/completions", post(fake_chat_redirect))
+        .route("/echo/v1/chat/completions", post(fake_chat_echo_secret))
         .with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -180,6 +204,115 @@ async fn spawn_fake_upstream() -> (String, Seen) {
 // ---------------------------------------------------------------------------
 // Routing: selection + model_mapping + cache + retry + auto-ban
 // ---------------------------------------------------------------------------
+
+#[tokio::test]
+async fn provider_runtime_never_follows_redirects() {
+    let state = build_dev_state();
+    let secret = seed_key(&state).await;
+    let (url, seen) = spawn_fake_upstream().await;
+    state
+        .store
+        .create_channel(&channel(
+            "ch_redirect",
+            &format!("{url}/redirect"),
+            "model-a",
+            "",
+            0,
+            100,
+            true,
+            true,
+        ))
+        .await
+        .unwrap();
+
+    let response = app(state)
+        .oneshot(chat_request(
+            &secret,
+            serde_json::json!({
+                "model": "model-a",
+                "messages": [{ "role": "user", "content": "ping" }]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the Provider client must not follow a redirect to the healthy handler"
+    );
+}
+
+#[tokio::test]
+async fn provider_error_body_never_reaches_store_json_or_html() {
+    let state = build_dev_state();
+    let secret = seed_key(&state).await;
+    let (url, _seen) = spawn_fake_upstream().await;
+    state
+        .store
+        .create_channel(&channel(
+            "ch_echo",
+            &format!("{url}/echo"),
+            "model-a",
+            "",
+            0,
+            100,
+            true,
+            true,
+        ))
+        .await
+        .unwrap();
+    let router = app(state.clone());
+
+    let response = router
+        .clone()
+        .oneshot(chat_request(
+            &secret,
+            serde_json::json!({
+                "model": "model-a",
+                "messages": [{ "role": "user", "content": "ping" }]
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_GATEWAY);
+    assert!(!body_string(response).await.contains(ECHOED_PROVIDER_SECRET));
+    let stored = state.store.find_channel("ch_echo").await.unwrap().unwrap();
+    assert!(!stored.last_error.contains(ECHOED_PROVIDER_SECRET));
+    assert!(stored.last_error.contains("auth_rejected"));
+
+    let (cookie, token) = csrf_pair();
+    let response = router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/channels/ch_echo/test.json",
+            &cookie,
+            format!("csrf_token={token}"),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let json = body_string(response).await;
+    assert!(!json.contains(ECHOED_PROVIDER_SECRET));
+    assert!(json.contains("auth_rejected"));
+
+    let response = router
+        .oneshot(
+            Request::get("/admin/providers")
+                .header("x-auth-subject", "u_admin")
+                .header("x-auth-email", "admin@w33d.xyz")
+                .header("x-auth-groups", "admins")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    let html = body_string(response).await;
+    assert!(!html.contains(ECHOED_PROVIDER_SECRET));
+    assert!(html.contains("auth_rejected"));
+}
 
 #[tokio::test]
 async fn channel_routes_rewrites_model_and_caches() {
@@ -760,6 +893,7 @@ fn admin_post(uri: &str, cookie: &str, form: String) -> Request<Body> {
 #[tokio::test]
 async fn admin_channel_crud_guards_and_lifecycle() {
     let state = build_dev_state();
+    let (url, _seen) = spawn_fake_upstream().await;
     let router = app(state.clone());
 
     // Non-admin cannot create: 403 even with a valid CSRF pair.
@@ -800,12 +934,26 @@ async fn admin_channel_crud_guards_and_lifecycle() {
         StatusCode::BAD_REQUEST
     );
 
+    // The first Provider explicitly acknowledges that publishing switches Relay into channel mode.
+    let (cookie, token) = csrf_pair();
+    let req = admin_post(
+        "/admin/channels",
+        &cookie,
+        format!("csrf_token={token}&name=unconfirmed&base_url={url}&models=gpt-4o&enabled=on"),
+    );
+    let response = router.clone().oneshot(req).await.unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    assert!(body_string(response)
+        .await
+        .contains("first Provider requires confirmation"));
+    assert!(state.store.list_channels().await.unwrap().is_empty());
+
     // Create.
     let (cookie, token) = csrf_pair();
     let form = format!(
-        "csrf_token={token}&name=openai-primary&base_url=https%3A%2F%2Fapi.openai.com&\
+        "csrf_token={token}&name=openai-primary&base_url={url}&\
          api_key=sk-supersecretvalue123&models=gpt-4o%2Cfast&model_mapping=fast%3Dgpt-4o-mini&\
-         priority=7&weight=42&enabled=on&auto_ban=on"
+         priority=7&weight=42&enabled=on&auto_ban=on&confirm_channel_mode=on"
     );
     let resp = router
         .clone()
@@ -818,12 +966,13 @@ async fn admin_channel_crud_guards_and_lifecycle() {
     assert_eq!(listed.len(), 1);
     let c = &listed[0];
     assert_eq!(c.name, "openai-primary");
-    assert_eq!(c.base_url, "https://api.openai.com");
+    assert_eq!(c.base_url, url);
     assert_eq!(c.models, "gpt-4o,fast");
     assert_eq!(c.model_mapping, "fast=gpt-4o-mini");
     assert_eq!(c.priority, 7);
     assert_eq!(c.weight, 42);
     assert!(c.enabled && c.auto_ban);
+    assert!(c.last_test_ms >= 1 && c.last_test_at > 0);
     let id = c.id.clone();
 
     // The dashboard lists the channel; the api_key plaintext NEVER renders.
@@ -858,13 +1007,13 @@ async fn admin_channel_crud_guards_and_lifecycle() {
     let resp = router.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let page = body_string(resp).await;
-    assert!(page.contains("https://api.openai.com"));
+    assert!(page.contains(&url));
     assert!(!page.contains("sk-supersecretvalue123"));
 
     // Update: rename + retier; a BLANK api_key keeps the stored secret.
     let (cookie, token) = csrf_pair();
     let form = format!(
-        "csrf_token={token}&name=renamed&base_url=https%3A%2F%2Fapi.openai.com&api_key=&\
+        "csrf_token={token}&name=renamed&base_url={url}&api_key=&\
          models=gpt-4o&model_mapping=&priority=1&weight=0&enabled=on&auto_ban=on"
     );
     let resp = router
@@ -881,6 +1030,22 @@ async fn admin_channel_crud_guards_and_lifecycle() {
         c.api_key, "sk-supersecretvalue123",
         "blank key on edit keeps the stored one"
     );
+
+    // Connectivity-affecting edits are verified before mutation; a failed endpoint remains out.
+    let (cookie, token) = csrf_pair();
+    let form = format!(
+        "csrf_token={token}&name=unverified-edit&base_url={DEAD_UPSTREAM}&api_key=&\
+         models=gpt-4o&model_mapping=&priority=1&weight=0&enabled=on&auto_ban=on"
+    );
+    let resp = router
+        .clone()
+        .oneshot(admin_post(&format!("/admin/channels/{id}"), &cookie, form))
+        .await
+        .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
+    let c = state.store.find_channel(&id).await.unwrap().unwrap();
+    assert_eq!(c.name, "renamed");
+    assert_eq!(c.base_url, url);
 
     // Toggle: disable, then re-enable (which resets the failure counter).
     state
@@ -953,6 +1118,84 @@ async fn admin_channel_crud_guards_and_lifecycle() {
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     assert_eq!(resp.headers()[header::LOCATION], "/admin/providers");
     assert!(state.store.list_channels().await.unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn provider_preflight_is_stateless_and_publish_repeats_the_probe() {
+    let state = build_dev_state();
+    let (url, _seen) = spawn_fake_upstream().await;
+    let router = app(state.clone());
+
+    let (passing_cookie, passing_token) = csrf_pair();
+    // Deliberately omit `enabled`: Publish must ignore a tampered checkbox payload and create an
+    // immediately eligible verified Provider, never a disabled row that strands channel mode.
+    let passing_form = format!(
+        "csrf_token={passing_token}&name=guided-provider&base_url={url}&api_key=sk-guided-secret&\
+         models=probe-model&priority=3&weight=100&auto_ban=on&format=openai&confirm_channel_mode=on"
+    );
+    let response = router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/providers/preflight.json",
+            &passing_cookie,
+            passing_form.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["ok"], true);
+    assert_eq!(body["passed"], true);
+    assert_eq!(body["code"], "verified");
+    assert!(body["ms"].as_i64().unwrap() >= 1);
+    assert!(
+        state.store.list_channels().await.unwrap().is_empty(),
+        "preflight must never activate channel mode"
+    );
+
+    let (failing_cookie, failing_token) = csrf_pair();
+    let rejected_secret = "sk-never-render-this";
+    let failing_form = format!(
+        "csrf_token={failing_token}&name=dead-provider&base_url={DEAD_UPSTREAM}&api_key={rejected_secret}&\
+         models=probe-model&priority=0&weight=100&enabled=on&auto_ban=on&format=openai&confirm_channel_mode=on"
+    );
+    let response = router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/providers/preflight.json",
+            &failing_cookie,
+            failing_form.clone(),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body: serde_json::Value = serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(body["passed"], false);
+    assert_eq!(body["code"], "connection_error");
+    assert!(!body.to_string().contains(rejected_secret));
+    assert!(state.store.list_channels().await.unwrap().is_empty());
+
+    let response = router
+        .clone()
+        .oneshot(admin_post("/admin/channels", &failing_cookie, failing_form))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let error_page = body_string(response).await;
+    assert!(error_page.contains("Nothing was published"));
+    assert!(!error_page.contains(rejected_secret));
+    assert!(state.store.list_channels().await.unwrap().is_empty());
+
+    let response = router
+        .clone()
+        .oneshot(admin_post("/admin/channels", &passing_cookie, passing_form))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::SEE_OTHER);
+    let channels = state.store.list_channels().await.unwrap();
+    assert_eq!(channels.len(), 1);
+    assert!(channels[0].enabled, "verified Publish is always immediately eligible");
+    assert!(channels[0].last_test_at > 0 && channels[0].last_test_ms >= 1);
 }
 
 #[tokio::test]

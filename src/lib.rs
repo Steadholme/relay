@@ -88,6 +88,11 @@ pub fn app(state: AppState) -> Router {
         // --- admin panel (gated by require_admin on every handler) ---
         .route("/admin", get(handlers::admin::index))
         .route("/admin/providers", get(handlers::admin::providers))
+        .route("/admin/providers/new", get(handlers::admin::new_provider))
+        .route(
+            "/admin/providers/preflight.json",
+            post(handlers::admin::preflight_channel_json),
+        )
         .route("/admin/routing", get(handlers::admin::routing))
         // --- admin: request-log query view (filters + keyset pagination) ---
         .route("/admin/logs", get(handlers::assets::logs))
@@ -363,6 +368,7 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
 /// upstream cannot hang a request indefinitely).
 fn build_http_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .connect_timeout(Duration::from_secs(10))
         .build()

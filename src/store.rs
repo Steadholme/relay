@@ -1252,6 +1252,9 @@ impl Store for InMemoryStore {
                 existing.priority = channel.priority;
                 existing.enabled = channel.enabled;
                 existing.auto_ban = channel.auto_ban;
+                existing.last_test_ms = channel.last_test_ms;
+                existing.last_error = channel.last_error.clone();
+                existing.last_test_at = channel.last_test_at;
                 existing.format = channel.format.clone();
                 existing.group = channel.group.clone();
                 Ok(true)
@@ -2832,8 +2835,9 @@ impl Store for PgStore {
         let result = sqlx::query(
             "UPDATE channels SET name = $1, base_url = $2, api_key = $3, models = $4, \
                  model_mapping = $5, weight = $6, priority = $7, enabled = $8, auto_ban = $9, \
-                 format = $10, group_name = $11 \
-             WHERE id = $12",
+                 format = $10, group_name = $11, last_test_ms = $12, last_error = $13, \
+                 last_test_at = $14 \
+             WHERE id = $15",
         )
         .bind(&channel.name)
         .bind(&channel.base_url)
@@ -2846,6 +2850,9 @@ impl Store for PgStore {
         .bind(channel.auto_ban)
         .bind(&channel.format)
         .bind(&channel.group)
+        .bind(channel.last_test_ms)
+        .bind(&channel.last_error)
+        .bind(channel.last_test_at)
         .bind(&channel.id)
         .execute(&self.pool)
         .await

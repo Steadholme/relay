@@ -48,6 +48,9 @@
   function toast(message, kind) {
     var region = document.getElementById("relay-toasts");
     if (!region) return;
+    // A newer result supersedes earlier transient feedback. Keeping a failed preflight toast
+    // beside a later passing result makes the control plane visually contradict itself.
+    while (region.firstChild) region.removeChild(region.firstChild);
     var el = document.createElement("div");
     el.className = "toast " + (kind === "err" ? "toast--err" : "toast--ok");
     var ico = document.createElement("span");
@@ -373,6 +376,191 @@
     });
   }
 
+  // ---- Provider onboarding -------------------------------------------------
+  // The server renders all four steps as one ordinary POST form. JavaScript only
+  // adds step navigation and preflight gating; without it every field and the
+  // Publish button remain available and the server performs the authoritative probe.
+  function onboardingField(form, name) {
+    if (!form || !form.elements) return null;
+    return form.elements.namedItem(name);
+  }
+  function onboardingValue(form, name) {
+    var field = onboardingField(form, name);
+    if (!field) return "";
+    if (typeof field.value === "string") return field.value.trim();
+    return "";
+  }
+  function setOnboardingField(form, name, value) {
+    var field = onboardingField(form, name);
+    if (!field || typeof field.value !== "string") return;
+    field.value = value || "";
+  }
+  function maskProviderCredential(value) {
+    var secret = (value || "").trim();
+    return secret ? "configured · hidden" : "not provided";
+  }
+  function setReviewValue(form, name, value) {
+    var target = form.querySelector('[data-review="' + name + '"]');
+    if (target) target.textContent = value || "—";
+  }
+  function updateProviderReview(form) {
+    setReviewValue(form, "name", onboardingValue(form, "name"));
+    setReviewValue(form, "format", onboardingValue(form, "format") || "openai");
+    setReviewValue(form, "base_url", onboardingValue(form, "base_url"));
+    setReviewValue(form, "models", onboardingValue(form, "models") || "Upstream default");
+    setReviewValue(form, "group", onboardingValue(form, "group") || "Default pool");
+    setReviewValue(form, "priority", onboardingValue(form, "priority") || "0");
+    setReviewValue(form, "weight", onboardingValue(form, "weight") || "0");
+    setReviewValue(form, "credential", maskProviderCredential(
+      onboardingValue(form, "credential") || onboardingValue(form, "api_key")
+    ));
+  }
+  function setPreflightStatus(form, state, message) {
+    var status = form.querySelector("[data-provider-preflight-status]");
+    if (!status) return;
+    status.dataset.state = state;
+    status.setAttribute("role", state === "error" ? "alert" : "status");
+    status.setAttribute("aria-live", state === "error" ? "assertive" : "polite");
+    status.textContent = message;
+  }
+  function setProviderPublishAllowed(form, allowed) {
+    var publish = form.querySelector('button[type="submit"][data-provider-publish]');
+    form.dataset.providerPreflightValid = allowed ? "true" : "false";
+    if (!publish) return;
+    publish.disabled = !allowed;
+    publish.setAttribute("aria-disabled", allowed ? "false" : "true");
+  }
+  function invalidateProviderPreflight(form, announce) {
+    form._providerPreflightRevision = (form._providerPreflightRevision || 0) + 1;
+    setProviderPublishAllowed(form, false);
+    var status = form.querySelector("[data-provider-preflight-status]");
+    var completedOrBusy = status && ["busy", "ok", "error"].indexOf(status.dataset.state) !== -1;
+    if (announce || completedOrBusy) {
+      setPreflightStatus(form, "idle", "Configuration changed. Run preflight again before publishing.");
+    }
+  }
+  function updateProviderTemplates(form) {
+    var format = onboardingValue(form, "format");
+    var baseUrl = onboardingValue(form, "base_url");
+    form.querySelectorAll("[data-provider-template]").forEach(function (button) {
+      var selected = button.getAttribute("data-format") === format &&
+        button.getAttribute("data-base-url") === baseUrl;
+      button.classList.toggle("is-selected", selected);
+      button.setAttribute("aria-pressed", selected ? "true" : "false");
+    });
+  }
+  function focusOnboardingStep(step) {
+    if (!step) return;
+    var target = step.querySelector("[data-onboarding-title],h2,h3,legend,input,select,textarea");
+    if (!target) return;
+    if (/^(H2|H3|LEGEND)$/.test(target.tagName)) target.setAttribute("tabindex", "-1");
+    try { target.focus({ preventScroll: true }); } catch (e) { target.focus(); }
+    var reduced = window.matchMedia && window.matchMedia("(prefers-reduced-motion: reduce)").matches;
+    if (target.scrollIntoView) target.scrollIntoView({ behavior: reduced ? "auto" : "smooth", block: "nearest" });
+  }
+  function showOnboardingStep(form, number, focus) {
+    var steps = Array.prototype.slice.call(form.querySelectorAll("[data-onboarding-step]"));
+    if (!steps.length) return;
+    var min = Number(steps[0].getAttribute("data-onboarding-step")) || 1;
+    var max = Number(steps[steps.length - 1].getAttribute("data-onboarding-step")) || steps.length;
+    var current = Math.max(min, Math.min(max, Number(number) || min));
+    form.dataset.onboardingCurrent = String(current);
+    steps.forEach(function (step) {
+      var active = Number(step.getAttribute("data-onboarding-step")) === current;
+      step.hidden = !active;
+      step.setAttribute("aria-hidden", active ? "false" : "true");
+      if (active) step.setAttribute("aria-current", "step");
+      else step.removeAttribute("aria-current");
+    });
+    var shell = form.closest(".rl-onboarding") || form;
+    shell.querySelectorAll("[data-onboarding-marker]").forEach(function (marker) {
+      var markerStep = Number(marker.getAttribute("data-onboarding-marker"));
+      marker.classList.toggle("is-complete", markerStep < current);
+      if (markerStep === current) marker.setAttribute("aria-current", "step");
+      else marker.removeAttribute("aria-current");
+    });
+    updateProviderReview(form);
+    if (focus) focusOnboardingStep(form.querySelector('[data-onboarding-step="' + current + '"]'));
+  }
+  function validateOnboardingStep(form) {
+    var current = form.querySelector('[data-onboarding-step="' + form.dataset.onboardingCurrent + '"]');
+    if (!current) return true;
+    var controls = current.querySelectorAll("input,select,textarea");
+    for (var i = 0; i < controls.length; i += 1) {
+      if (!controls[i].disabled && !controls[i].reportValidity()) return false;
+    }
+    return true;
+  }
+  function applyProviderTemplate(button) {
+    var form = button.closest("[data-provider-onboarding]");
+    if (!form) return;
+    setOnboardingField(form, "format", button.getAttribute("data-format") || "openai");
+    setOnboardingField(form, "base_url", button.getAttribute("data-base-url") || "");
+    invalidateProviderPreflight(form, false);
+    updateProviderTemplates(form);
+    updateProviderReview(form);
+  }
+  async function runProviderPreflight(form, button) {
+    if (!form.reportValidity()) return;
+    var endpoint = form.getAttribute("data-preflight") || "/admin/providers/preflight.json";
+    var revision = (form._providerPreflightRevision || 0) + 1;
+    form._providerPreflightRevision = revision;
+    setProviderPublishAllowed(form, false);
+    setBusy(button, true);
+    setPreflightStatus(form, "busy", "Testing credentials, endpoint, and model access…");
+    var data = {}, response;
+    try {
+      response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
+        body: new URLSearchParams(new FormData(form)).toString(),
+        credentials: "same-origin",
+      });
+      try { data = await response.json(); } catch (e) { data = {}; }
+    } catch (e) {
+      if (form._providerPreflightRevision !== revision) return;
+      setPreflightStatus(form, "error", "Preflight could not reach Relay. Check your connection and retry.");
+      toast("Provider preflight could not run.", "err");
+      return;
+    } finally {
+      setBusy(button, false);
+    }
+    if (form._providerPreflightRevision !== revision) return;
+    var passed = response.ok && data && data.ok === true && data.passed === true;
+    if (!passed) {
+      setProviderPublishAllowed(form, false);
+      var failure = data.detail || data.error || "Provider verification failed. Review the configuration and retry.";
+      if (data.code && data.detail) failure += " · " + data.code;
+      setPreflightStatus(form, "error", failure);
+      toast(data.detail || data.error || "Provider verification failed.", "err");
+      return;
+    }
+    var details = data.detail || "Provider verified. It is ready to publish.";
+    if (!data.detail && data.ms != null) details = "Provider verified · " + data.ms + " ms. It is ready to publish.";
+    var evidence = [];
+    if (data.endpoint) evidence.push(data.endpoint);
+    if (data.checked_at) evidence.push("checked " + data.checked_at);
+    if (evidence.length) details += " · " + evidence.join(" · ");
+    setProviderPublishAllowed(form, true);
+    setPreflightStatus(form, "ok", details);
+    updateProviderReview(form);
+    toast("Provider preflight passed.", "ok");
+  }
+  function initProviderOnboarding(form) {
+    if (form.dataset.onboardingBound) return;
+    form.dataset.onboardingBound = "1";
+    form.classList.add("is-enhanced");
+    form._providerPreflightRevision = 0;
+    setProviderPublishAllowed(form, false);
+    var status = form.querySelector("[data-provider-preflight-status]");
+    if (status && !status.textContent.trim()) {
+      setPreflightStatus(form, "idle", "Run preflight to verify credentials and model access before publishing.");
+    }
+    updateProviderTemplates(form);
+    updateProviderReview(form);
+    showOnboardingStep(form, 1, false);
+  }
+
   // ---- wire-up (event delegation so restored nodes stay live) --------------
   function init() {
     // Drop inline confirm()s on JS-enhanced forms so we don't double-prompt.
@@ -387,15 +575,59 @@
       range.addEventListener("input", function () { out.textContent = range.value; });
     });
     document.querySelectorAll(".rl-filterbar").forEach(applyCatalogFilter);
+    document.querySelectorAll("[data-provider-onboarding]").forEach(initProviderOnboarding);
   }
 
   document.addEventListener("input", function (e) {
+    var onboarding = e.target && e.target.closest && e.target.closest("[data-provider-onboarding]");
+    if (onboarding && e.target.name !== "csrf_token") {
+      invalidateProviderPreflight(onboarding, onboarding.dataset.providerPreflightValid === "true");
+      updateProviderTemplates(onboarding);
+      updateProviderReview(onboarding);
+    }
     var input = e.target && e.target.closest && e.target.closest("[data-rl-model-filter]");
     if (!input) return;
     applyCatalogFilter(input.closest(".rl-filterbar"));
   });
 
+  document.addEventListener("change", function (e) {
+    var onboarding = e.target && e.target.closest && e.target.closest("[data-provider-onboarding]");
+    if (!onboarding || e.target.name === "csrf_token") return;
+    invalidateProviderPreflight(onboarding, onboarding.dataset.providerPreflightValid === "true");
+    updateProviderTemplates(onboarding);
+    updateProviderReview(onboarding);
+  });
+
   document.addEventListener("click", function (e) {
+    var template = e.target && e.target.closest && e.target.closest("[data-provider-template]");
+    if (template) {
+      e.preventDefault();
+      applyProviderTemplate(template);
+      return;
+    }
+    var next = e.target && e.target.closest && e.target.closest("[data-onboarding-next]");
+    if (next) {
+      e.preventDefault();
+      var nextForm = next.closest("[data-provider-onboarding]");
+      if (nextForm && validateOnboardingStep(nextForm)) {
+        showOnboardingStep(nextForm, Number(nextForm.dataset.onboardingCurrent || 1) + 1, true);
+      }
+      return;
+    }
+    var back = e.target && e.target.closest && e.target.closest("[data-onboarding-back]");
+    if (back) {
+      e.preventDefault();
+      var backForm = back.closest("[data-provider-onboarding]");
+      if (backForm) showOnboardingStep(backForm, Number(backForm.dataset.onboardingCurrent || 1) - 1, true);
+      return;
+    }
+    var preflight = e.target && e.target.closest && e.target.closest("[data-provider-preflight]");
+    if (preflight) {
+      e.preventDefault();
+      var preflightForm = preflight.closest("[data-provider-onboarding]");
+      if (preflightForm) runProviderPreflight(preflightForm, preflight);
+      return;
+    }
     var btn = e.target && e.target.closest && e.target.closest("[data-rl-format-filter]");
     if (!btn) return;
     var bar = btn.closest(".rl-filterbar");
@@ -407,7 +639,20 @@
   document.addEventListener("submit", function (e) {
     var form = e.target;
     if (!form || !form.matches) return;
-    if (form.matches("[data-relay-toggle]")) { e.preventDefault(); handleToggle(form); }
+    if (form.matches("[data-provider-onboarding]")) {
+      if (form.dataset.providerPreflightValid !== "true") {
+        e.preventDefault();
+        setPreflightStatus(form, "error", "Run a successful preflight before publishing this Provider.");
+        toast("Provider preflight is required before publishing.", "err");
+        var preflight = form.querySelector("[data-provider-preflight]");
+        if (preflight) {
+          var step = preflight.closest("[data-onboarding-step]");
+          if (step) showOnboardingStep(form, step.getAttribute("data-onboarding-step"), false);
+          preflight.focus();
+        }
+      }
+    }
+    else if (form.matches("[data-relay-toggle]")) { e.preventDefault(); handleToggle(form); }
     else if (form.matches("[data-relay-test]")) { e.preventDefault(); handleTest(form); }
     else if (form.matches("[data-relay-delete]")) { e.preventDefault(); handleDeleteChannel(form); }
     else if (form.matches("[data-relay-revoke]")) { e.preventDefault(); handleRevoke(form); }

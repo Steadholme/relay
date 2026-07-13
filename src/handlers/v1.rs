@@ -239,7 +239,8 @@ pub(crate) async fn serve_completion(
             Some(upstream) => match gateway::forward_upstream(&state.http, upstream, req).await {
                 Ok(c) => c,
                 Err(e) => {
-                    tracing::warn!(error = %e, "upstream forward failed");
+                    let (code, _) = e.safe_diagnostic();
+                    tracing::warn!(code, "upstream forward failed");
                     state.audit.emit(AuditEvent::warning(
                         "relay.upstream_error",
                         &key.id,
@@ -388,7 +389,8 @@ pub async fn embeddings(
                 {
                     Ok(e) => e,
                     Err(e) => {
-                        tracing::warn!(error = %e, "upstream embeddings forward failed");
+                        let (code, _) = e.safe_diagnostic();
+                        tracing::warn!(code, "upstream embeddings forward failed");
                         state.audit.emit(AuditEvent::warning(
                             "relay.upstream_error",
                             &key.id,
@@ -559,7 +561,7 @@ async fn channel_completion(
         ) else {
             break;
         };
-        match gateway::forward_channel(&state.http, channel, req).await {
+        match gateway::forward_channel(channel, req).await {
             Ok(c) => {
                 channel_success(state, channel).await;
                 return Ok(c);
@@ -600,8 +602,7 @@ async fn channel_embeddings(
         };
         // Embeddings always use the OpenAI wire shape (Claude/Gemini embeddings differ); the
         // channel `format` governs only the chat path.
-        let upstream = channel.to_upstream();
-        match gateway::forward_upstream_embeddings(&state.http, &upstream, model, inputs).await {
+        match gateway::forward_channel_embeddings(channel, model, inputs).await {
             Ok(e) => {
                 channel_success(state, channel).await;
                 return Ok(e);
@@ -642,8 +643,13 @@ async fn channel_failure(state: &AppState, key: &ApiKey, channel: &Channel, err:
         ));
         return;
     }
-    tracing::warn!(error = %err, channel = %channel.id, "channel upstream failure");
-    let count = match state.store.record_channel_failure(&channel.id, &err.to_string()).await {
+    let (code, _) = err.safe_diagnostic();
+    tracing::warn!(code, channel = %channel.id, "channel upstream failure");
+    let count = match state
+        .store
+        .record_channel_failure(&channel.id, &err.safe_record())
+        .await
+    {
         Ok(n) => n,
         Err(e) => {
             tracing::warn!(error = %e, channel = %channel.id, "channel failure record failed");
@@ -1090,7 +1096,7 @@ pub(crate) async fn stream_completion(
             // through the SAME accounting tee). An OpenAI channel keeps the true unbuffered
             // pass-through, byte-identical to before.
             if channel.channel_format() != crate::model::ChannelFormat::OpenAI {
-                match gateway::forward_channel(&state.http, channel, req).await {
+                match gateway::forward_channel(channel, req).await {
                     Ok(completion) => {
                         channel_success(state, channel).await;
                         return synthesized_stream(state, key, &req.model, prompt_hash, prompt_estimate, completion);
@@ -1105,7 +1111,7 @@ pub(crate) async fn stream_completion(
                     }
                 }
             }
-            match gateway::forward_upstream_stream(&state.http, &channel.to_upstream(), req).await {
+            match gateway::forward_channel_stream(channel, req).await {
                 Ok(resp) => {
                     channel_success(state, channel).await;
                     let upstream_bytes =
@@ -1140,7 +1146,8 @@ pub(crate) async fn stream_completion(
                 stream_with_accounting(state, key, &req.model, prompt_hash, prompt_estimate, upstream_bytes)
             }
             Err(e) => {
-                tracing::warn!(error = %e, "upstream stream forward failed");
+                let (code, _) = e.safe_diagnostic();
+                tracing::warn!(code, "upstream stream forward failed");
                 state.audit.emit(AuditEvent::warning(
                     "relay.upstream_error",
                     &key.id,

@@ -58,7 +58,7 @@ fn channel(id: &str, base_url: &str, models: &str, enabled: bool) -> Channel {
 }
 
 #[tokio::test]
-async fn channel_toggle_json_guards_and_flips() {
+async fn channel_toggle_json_guards_disables_and_requires_verification_to_reenable() {
     let state = build_dev_state();
     state
         .store
@@ -121,7 +121,8 @@ async fn channel_toggle_json_guards_and_flips() {
             .enabled
     );
 
-    // Toggle again => re-enable, which resets the failure counter to 0.
+    // Toggle again tries to re-enable, but the dead Provider must remain disabled because the
+    // authority now requires a fresh passing probe before it can receive traffic.
     let (cookie, token) = csrf_pair();
     let resp = router
         .clone()
@@ -132,9 +133,12 @@ async fn channel_toggle_json_guards_and_flips() {
         ))
         .await
         .unwrap();
+    assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     let v = body_json(resp).await;
-    assert_eq!(v["enabled"], true);
-    assert_eq!(v["failures"], 0);
+    assert_eq!(v["ok"], false);
+    let channel = state.store.find_channel("ch_j").await.unwrap().unwrap();
+    assert!(!channel.enabled);
+    assert_eq!(channel.consecutive_failures, 1);
 }
 
 #[tokio::test]

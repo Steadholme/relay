@@ -7,6 +7,9 @@
 //! by synthesizing a deterministic answer EXTRACTIVELY from the conversation so the estate
 //! (Grimoire et al.) stays fully functional offline.
 
+use std::net::{IpAddr, SocketAddr};
+use std::time::Duration;
+
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -75,6 +78,68 @@ pub enum GatewayError {
 }
 
 impl GatewayError {
+    /// A credential-safe operational diagnosis. Upstream response bodies and transport strings
+    /// are intentionally excluded because a hostile Provider can echo request headers into them.
+    pub fn safe_diagnostic(&self) -> (&'static str, String) {
+        match self {
+            GatewayError::Status { status: 401, .. } => (
+                "auth_rejected",
+                "The Provider rejected the credential (HTTP 401).".to_string(),
+            ),
+            GatewayError::Status { status: 403, .. } => (
+                "permission_denied",
+                "The credential is valid but lacks permission for this model (HTTP 403)."
+                    .to_string(),
+            ),
+            GatewayError::Status { status: 404, .. } => (
+                "endpoint_mismatch",
+                "The derived inference endpoint or model was not found (HTTP 404).".to_string(),
+            ),
+            GatewayError::Status { status: 429, .. } => (
+                "rate_limited",
+                "The Provider is reachable but currently rate-limited (HTTP 429).".to_string(),
+            ),
+            GatewayError::Status { status, .. } if *status >= 500 => (
+                "upstream_error",
+                format!("The Provider returned a server error (HTTP {status})."),
+            ),
+            GatewayError::Status { status, .. } => (
+                "request_rejected",
+                format!("The Provider rejected the request (HTTP {status})."),
+            ),
+            GatewayError::Upstream(detail) => {
+                let lower = detail.to_ascii_lowercase();
+                if lower.contains("timed out") || lower.contains("timeout") {
+                    (
+                        "connection_timeout",
+                        "The Provider did not answer before the connection timeout.".to_string(),
+                    )
+                } else if lower.contains("certificate") || lower.contains("tls") {
+                    (
+                        "tls_error",
+                        "Relay could not establish a trusted TLS connection.".to_string(),
+                    )
+                } else if lower.contains("dns") || lower.contains("resolve") {
+                    (
+                        "dns_error",
+                        "Relay could not resolve the Provider hostname.".to_string(),
+                    )
+                } else {
+                    (
+                        "connection_error",
+                        "Relay could not connect to the Provider endpoint.".to_string(),
+                    )
+                }
+            }
+        }
+    }
+
+    /// Safe text for persistence and logs; never includes a Provider response body or secret.
+    pub fn safe_record(&self) -> String {
+        let (code, detail) = self.safe_diagnostic();
+        format!("{code}: {detail}")
+    }
+
     /// Whether this failure is a transient upstream throttle/timeout that should cool the channel
     /// briefly instead of counting toward a permanent auto-ban.
     pub fn is_throttle(&self) -> bool {
@@ -88,6 +153,159 @@ impl GatewayError {
         match self {
             GatewayError::Upstream(_) => true,
             GatewayError::Status { status, .. } => *status >= 500 || self.is_throttle(),
+        }
+    }
+}
+
+/// Build an egress-restricted HTTP client for a published Provider. The hostname is resolved,
+/// every answer is checked against the production policy, and the accepted addresses are pinned
+/// into the client. Redirects are disabled so a verified public endpoint cannot bounce a live
+/// request into an internal service.
+pub async fn build_provider_client(base_url: &str) -> Result<reqwest::Client, String> {
+    build_provider_client_with_timeouts(
+        base_url,
+        Duration::from_secs(60),
+        Duration::from_secs(10),
+    )
+    .await
+}
+
+/// The same Provider egress boundary with the shorter onboarding/test timeout.
+pub async fn build_provider_probe_client(base_url: &str) -> Result<reqwest::Client, String> {
+    build_provider_client_with_timeouts(
+        base_url,
+        Duration::from_secs(15),
+        Duration::from_secs(5),
+    )
+    .await
+}
+
+async fn build_provider_client_with_timeouts(
+    base_url: &str,
+    request_timeout: Duration,
+    connect_timeout: Duration,
+) -> Result<reqwest::Client, String> {
+    let url = reqwest::Url::parse(base_url)
+        .map_err(|_| "Provider base URL must be a valid HTTP(S) URL.".to_string())?;
+    if !matches!(url.scheme(), "http" | "https") {
+        return Err("Provider base URL must use http or https.".to_string());
+    }
+    if !url.username().is_empty() || url.password().is_some() {
+        return Err("Provider credentials belong in the credential field, not the URL.".to_string());
+    }
+    if url.query().is_some() || url.fragment().is_some() {
+        return Err("Provider base URL cannot contain a query string or fragment.".to_string());
+    }
+    let host = url
+        .host_str()
+        .ok_or_else(|| "Provider URL must include a host.".to_string())?;
+    let host_lower = host.to_ascii_lowercase();
+    if host_lower == "metadata.google.internal"
+        || host_lower == "metadata"
+        || host_lower.ends_with(".localhost")
+        || host_lower == "localhost"
+    {
+        return Err("This Provider target is reserved and cannot be reached.".to_string());
+    }
+    let port = url
+        .port_or_known_default()
+        .ok_or_else(|| "Provider URL must use a known or explicit port.".to_string())?;
+    let resolved = tokio::time::timeout(
+        Duration::from_secs(5),
+        tokio::net::lookup_host((host, port)),
+    )
+    .await
+    .map_err(|_| "Provider hostname resolution timed out.".to_string())?
+    .map_err(|_| "Provider hostname could not be resolved.".to_string())?
+    .collect::<Vec<_>>();
+    if resolved.is_empty() {
+        return Err("Provider hostname resolved to no addresses.".to_string());
+    }
+    let production = std::env::var("HOLDFAST_PROFILE")
+        .map(|value| value.trim().eq_ignore_ascii_case("prod"))
+        .unwrap_or(false);
+    let allow_private = !production
+        || matches!(
+            std::env::var("RELAY_PROVIDER_ALLOW_PRIVATE")
+                .unwrap_or_default()
+                .trim()
+                .to_ascii_lowercase()
+                .as_str(),
+            "1" | "true" | "yes" | "on"
+        );
+    for address in &resolved {
+        validate_provider_ip(address.ip(), production, allow_private)?;
+    }
+    let all_private = resolved
+        .iter()
+        .all(|address| is_private_address(address.ip()));
+    if url.scheme() == "http" && !all_private {
+        return Err("Public Provider endpoints must use HTTPS.".to_string());
+    }
+
+    let mut builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(request_timeout)
+        .connect_timeout(connect_timeout);
+    if host.parse::<IpAddr>().is_err() {
+        let pinned: Vec<SocketAddr> = resolved;
+        builder = builder.resolve_to_addrs(host, &pinned);
+    }
+    builder
+        .build()
+        .map_err(|_| "Relay could not build the Provider HTTP client.".to_string())
+}
+
+pub(crate) fn validate_provider_ip(
+    ip: IpAddr,
+    production: bool,
+    allow_private: bool,
+) -> Result<(), String> {
+    if let IpAddr::V6(address) = ip {
+        if let Some(mapped) = address.to_ipv4_mapped() {
+            return validate_provider_ip(IpAddr::V4(mapped), production, allow_private);
+        }
+    }
+    let blocked = match ip {
+        IpAddr::V4(address) => {
+            address.is_unspecified()
+                || address.is_multicast()
+                || address.is_link_local()
+                || address.is_broadcast()
+                || (production && address.is_loopback())
+                || address.octets() == [100, 100, 100, 200]
+        }
+        IpAddr::V6(address) => {
+            address.is_unspecified()
+                || address.is_multicast()
+                || address.is_unicast_link_local()
+                || (production && address.is_loopback())
+        }
+    };
+    if blocked {
+        return Err("This Provider target is not allowed by the egress policy.".to_string());
+    }
+    if is_private_address(ip) && !allow_private {
+        return Err("Private Provider targets require RELAY_PROVIDER_ALLOW_PRIVATE=on.".to_string());
+    }
+    Ok(())
+}
+
+fn is_private_address(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(address) => {
+            let octets = address.octets();
+            address.is_private()
+                || address.is_loopback()
+                || (octets[0] == 100 && (64..=127).contains(&octets[1]))
+                || (octets[0] == 198 && matches!(octets[1], 18 | 19))
+        }
+        IpAddr::V6(address) => {
+            address.is_unique_local()
+                || address.is_loopback()
+                || address.to_ipv4_mapped().is_some_and(|mapped| {
+                    is_private_address(IpAddr::V4(mapped))
+                })
         }
     }
 }
@@ -260,6 +478,19 @@ pub async fn forward_upstream(
 /// response back to OpenAI-chat (see [`crate::convert`]). Always returns an OpenAI-shaped
 /// [`Completion`], so the caller/client only ever speaks OpenAI.
 pub async fn forward_channel(
+    channel: &crate::model::Channel,
+    req: &ChatRequest,
+) -> Result<Completion, GatewayError> {
+    let client = build_provider_client(&channel.base_url)
+        .await
+        .map_err(GatewayError::Upstream)?;
+    forward_channel_with_client(&client, channel, req).await
+}
+
+/// Forward through a caller-supplied Provider client. Onboarding uses this seam with its shorter
+/// probe timeout; normal runtime traffic must use [`forward_channel`] so the egress policy cannot
+/// be bypassed.
+pub async fn forward_channel_with_client(
     client: &reqwest::Client,
     channel: &crate::model::Channel,
     req: &ChatRequest,
@@ -271,6 +502,29 @@ pub async fn forward_channel(
         crate::model::ChannelFormat::Claude => forward_claude(client, channel, req).await,
         crate::model::ChannelFormat::Gemini => forward_gemini(client, channel, req).await,
     }
+}
+
+/// Forward embeddings through the same pinned, no-redirect Provider client as chat traffic.
+pub async fn forward_channel_embeddings(
+    channel: &crate::model::Channel,
+    model: &str,
+    inputs: &[String],
+) -> Result<Embeddings, GatewayError> {
+    let client = build_provider_client(&channel.base_url)
+        .await
+        .map_err(GatewayError::Upstream)?;
+    forward_upstream_embeddings(&client, &channel.to_upstream(), model, inputs).await
+}
+
+/// Start an OpenAI-compatible Provider stream without permitting redirects or DNS rebinding.
+pub async fn forward_channel_stream(
+    channel: &crate::model::Channel,
+    req: &ChatRequest,
+) -> Result<reqwest::Response, GatewayError> {
+    let client = build_provider_client(&channel.base_url)
+        .await
+        .map_err(GatewayError::Upstream)?;
+    forward_upstream_stream(&client, &channel.to_upstream(), req).await
 }
 
 /// The channel-mapped upstream model name for `req` (the channel's `model_mapping`, verbatim

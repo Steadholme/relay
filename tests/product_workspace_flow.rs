@@ -172,6 +172,33 @@ async fn operator_control_plane_splits_providers_and_routing_without_weakening_a
     assert!(providers.contains("data-channel-row=\"ch_control\""));
     assert!(providers.contains("href=\"/admin/routing\""));
     assert!(providers.contains("href=\"/admin/logs\""));
+    assert!(providers.contains("href=\"/admin/providers/new\""));
+
+    let onboarding = router
+        .clone()
+        .oneshot(
+            Request::get("/admin/providers/new")
+                .header("x-auth-subject", "u_admin")
+                .header("x-auth-email", "admin@w33d.xyz")
+                .header("x-auth-groups", "admins")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(onboarding.status(), StatusCode::OK);
+    let onboarding = String::from_utf8(
+        to_bytes(onboarding.into_body(), usize::MAX)
+            .await
+            .unwrap()
+            .to_vec(),
+    )
+    .unwrap();
+    assert!(onboarding.contains("<h1>Connect a Provider</h1>"));
+    assert!(onboarding.contains("data-provider-onboarding"));
+    assert!(onboarding.contains("data-onboarding-step=\"4\""));
+    assert!(onboarding.contains("action=\"/admin/channels\""));
+    assert!(!onboarding.contains("name=\"api_key\" value="));
 
     let routing = router
         .oneshot(

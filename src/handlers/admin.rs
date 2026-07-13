@@ -16,7 +16,7 @@
 //! Every state-changing POST is double-submit CSRF protected and emits an [`AuditEvent`] (a
 //! `notice` for the destructive purge). All owner-supplied text is HTML-escaped on render.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -106,6 +106,45 @@ pub async fn providers(
         page(
             Section::Providers,
             "Providers",
+            Some(&who.email),
+            theme,
+            locale,
+            &body,
+        ),
+        &csrf,
+    ))
+}
+
+/// `GET /admin/providers/new` — guided, progressively enhanced Provider onboarding. JavaScript
+/// keeps the draft inside the form until Review/Publish; the no-JavaScript path shows every field
+/// at once. In both cases the POST authority performs a real preflight before persistence.
+pub async fn new_provider(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|value| value.to_str().ok()),
+    );
+    let locale = odyssey::resolve_locale(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|value| value.to_str().ok()),
+        headers
+            .get(axum::http::header::ACCEPT_LANGUAGE)
+            .and_then(|value| value.to_str().ok()),
+    );
+    let csrf = auth::new_csrf_token();
+    let first_provider = state.store.list_channels().await?.is_empty();
+    let body = render_provider_onboarding(&csrf, first_provider);
+    Ok(html_with_csrf(
+        StatusCode::OK,
+        page(
+            Section::Providers,
+            "Connect Provider",
             Some(&who.email),
             theme,
             locale,
@@ -455,7 +494,7 @@ pub struct ChannelForm {
     pub models: String,
     #[serde(default)]
     pub model_mapping: String,
-    /// Blank / unparseable degrade to `0` (the forgiving-form convention).
+    /// Blank defaults to `0`; malformed or out-of-range values are rejected.
     #[serde(default)]
     pub priority: String,
     #[serde(default)]
@@ -464,12 +503,16 @@ pub struct ChannelForm {
     pub enabled: String,
     #[serde(default)]
     pub auto_ban: String,
-    /// Outbound wire format (`openai` | `claude` | `gemini`); blank/unknown => `openai`.
+    /// Outbound wire format (`openai` | `claude` | `gemini`); blank defaults to `openai`.
     #[serde(default)]
     pub format: String,
     /// Optional token group (empty = default pool).
     #[serde(default)]
     pub group: String,
+    /// Required only when Publish would create the first formal Channel row and therefore switch
+    /// Relay out of environment/stub fallback mode.
+    #[serde(default)]
+    pub confirm_channel_mode: String,
 }
 
 /// The validated, normalized operator-edited channel fields (shared by create + update).
@@ -487,48 +530,141 @@ struct ChannelEdits {
 }
 
 impl ChannelForm {
-    /// Validate + normalize the operator-edited fields. `BadRequest` on a missing name/base_url.
+    /// Validate + normalize the operator-edited fields. Provider URLs stay explicit: Relay
+    /// accepts public or internal HTTP(S) endpoints, but never URL-embedded credentials, query
+    /// tokens, or fragments.
     fn validated(&self) -> Result<ChannelEdits, AppError> {
         let name = self.name.trim();
         let base_url = self.base_url.trim().trim_end_matches('/');
         if name.is_empty() || base_url.is_empty() {
             return Err(AppError::BadRequest(
-                "Channel name and base URL are required.".to_string(),
+                "Provider name and base URL are required.".to_string(),
             ));
         }
+        let mut seen_models = HashSet::new();
+        let models = self
+            .models
+            .split(',')
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+            .filter(|model| seen_models.insert((*model).to_string()))
+            .collect::<Vec<_>>()
+            .join(",");
+        if models.is_empty() {
+            return Err(AppError::BadRequest(
+                "At least one client-facing model is required for preflight.".to_string(),
+            ));
+        }
+        let parsed = reqwest::Url::parse(base_url).map_err(|_| {
+            AppError::BadRequest("Provider base URL must be a valid HTTP(S) URL.".to_string())
+        })?;
+        if !matches!(parsed.scheme(), "http" | "https") {
+            return Err(AppError::BadRequest(
+                "Provider base URL must use http or https.".to_string(),
+            ));
+        }
+        if !parsed.username().is_empty() || parsed.password().is_some() {
+            return Err(AppError::BadRequest(
+                "Provider credentials belong in the credential field, not the URL.".to_string(),
+            ));
+        }
+        if parsed.query().is_some() || parsed.fragment().is_some() {
+            return Err(AppError::BadRequest(
+                "Provider base URL cannot contain a query string or fragment.".to_string(),
+            ));
+        }
+        let mapping = self.model_mapping.trim();
+        for pair in mapping.split([',', '\n']).map(str::trim) {
+            if pair.is_empty() {
+                continue;
+            }
+            let Some((from, to)) = pair.split_once('=') else {
+                return Err(AppError::BadRequest(
+                    "Every model mapping must use client-model=provider-model.".to_string(),
+                ));
+            };
+            if from.trim().is_empty() || to.trim().is_empty() {
+                return Err(AppError::BadRequest(
+                    "Model mapping names cannot be empty.".to_string(),
+                ));
+            }
+        }
+        let priority = if self.priority.trim().is_empty() {
+            0
+        } else {
+            self.priority
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| AppError::BadRequest("Priority must be a whole number.".to_string()))?
+        };
+        if !(-1000..=1000).contains(&priority) {
+            return Err(AppError::BadRequest(
+                "Priority must be between -1000 and 1000.".to_string(),
+            ));
+        }
+        let weight = if self.weight.trim().is_empty() {
+            0
+        } else {
+            self.weight
+                .trim()
+                .parse::<i64>()
+                .map_err(|_| AppError::BadRequest("Weight must be a whole number.".to_string()))?
+        };
+        if !(0..=1_000_000).contains(&weight) {
+            return Err(AppError::BadRequest(
+                "Weight must be between 0 and 1000000.".to_string(),
+            ));
+        }
+        let format = match self.format.trim().to_ascii_lowercase().as_str() {
+            "" | "openai" => "openai",
+            "claude" => "claude",
+            "gemini" => "gemini",
+            _ => {
+                return Err(AppError::BadRequest(
+                    "Adapter must be openai, claude, or gemini.".to_string(),
+                ))
+            }
+        };
         Ok(ChannelEdits {
             name: name.chars().take(100).collect(),
             base_url: base_url.to_string(),
-            models: self.models.trim().to_string(),
-            model_mapping: self.model_mapping.trim().to_string(),
-            priority: self.priority.trim().parse::<i64>().unwrap_or(0),
-            weight: self.weight.trim().parse::<i64>().unwrap_or(0).max(0),
+            models,
+            model_mapping: mapping.to_string(),
+            priority,
+            weight,
             enabled: !self.enabled.is_empty(),
             auto_ban: !self.auto_ban.is_empty(),
-            // Normalize the format to the canonical label (blank/unknown => openai).
-            format: crate::model::ChannelFormat::parse(&self.format)
-                .as_str()
-                .to_string(),
+            format: format.to_string(),
             group: self.group.trim().chars().take(64).collect(),
         })
     }
 }
 
-/// `POST /admin/channels` — create a channel.
-pub async fn create_channel(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Form(form): Form<ChannelForm>,
-) -> Result<Response, AppError> {
-    auth::require_admin(&headers)?;
-    if !auth::verify_csrf(&headers, &form.csrf_token) {
-        return Err(AppError::BadRequest(
-            "Your session token expired. Reload the page and try again.".to_string(),
-        ));
+struct ProbeOutcome {
+    model: String,
+    endpoint: String,
+    ms: i64,
+    error: Option<gateway::GatewayError>,
+}
+
+impl ProbeOutcome {
+    fn passed(&self) -> bool {
+        self.error.is_none()
     }
-    let who = auth::identity(&headers);
-    let edits = form.validated()?;
-    let channel = Channel {
+
+    fn diagnostic(&self) -> (&'static str, String) {
+        let Some(error) = &self.error else {
+            return (
+                "verified",
+                format!("Provider answered a minimal request in {} ms.", self.ms),
+            );
+        };
+        error.safe_diagnostic()
+    }
+}
+
+fn channel_from_form(form: &ChannelForm, edits: ChannelEdits) -> Channel {
+    Channel {
         id: format!("ch_{}", random_alnum(CHANNEL_ID_LEN)),
         name: edits.name,
         base_url: edits.base_url,
@@ -547,16 +683,171 @@ pub async fn create_channel(
         format: edits.format,
         group: edits.group,
         created_at: now_secs(),
+    }
+}
+
+async fn probe_channel(_state: &AppState, channel: &Channel) -> Result<ProbeOutcome, AppError> {
+    let Some(model) = channel.model_list().into_iter().next() else {
+        return Err(AppError::BadRequest(
+            "This Provider serves no models — add one before preflight.".to_string(),
+        ));
     };
+    let endpoint = match channel.channel_format() {
+        crate::model::ChannelFormat::OpenAI => channel.chat_url(),
+        crate::model::ChannelFormat::Claude => channel.claude_url(),
+        crate::model::ChannelFormat::Gemini => channel.gemini_url(&model, false),
+    };
+    let probe = ChatRequest {
+        model: model.clone(),
+        messages: vec![ChatMessage {
+            role: "user".to_string(),
+            content: "ping".to_string(),
+        }],
+        temperature: None,
+        max_tokens: Some(1),
+        stream: None,
+        stream_options: None,
+        reasoning_effort: None,
+    };
+    let probe_client = gateway::build_provider_probe_client(&channel.base_url)
+        .await
+        .map_err(AppError::BadRequest)?;
+    let started = std::time::Instant::now();
+    let result = gateway::forward_channel_with_client(&probe_client, channel, &probe).await;
+    Ok(ProbeOutcome {
+        model,
+        endpoint,
+        ms: (started.elapsed().as_millis() as i64).max(1),
+        error: result.err(),
+    })
+}
+
+/// `POST /admin/channels` — publish a Provider only after a fresh real preflight. This is the
+/// authoritative no-JavaScript path too: client-side wizard state can never bypass verification.
+pub async fn create_channel(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ChannelForm>,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return Err(AppError::BadRequest(
+            "Your session token expired. Reload the page and try again.".to_string(),
+        ));
+    }
+    let who = auth::identity(&headers);
+    if state.store.list_channels().await?.is_empty() && form.confirm_channel_mode.is_empty() {
+        return Err(AppError::BadRequest(
+            "Publishing the first Provider requires confirmation that channel mode disables environment/stub fallback."
+                .to_string(),
+        ));
+    }
+    let edits = form.validated()?;
+    let mut channel = channel_from_form(&form, edits);
+    // Publish is an authority action, not a checkbox preference: a formal Provider row must be
+    // immediately eligible after its passing preflight. This prevents a tampered no-JS form from
+    // creating a disabled first row and stranding Relay in an empty channel mode.
+    channel.enabled = true;
+    let outcome = probe_channel(&state, &channel).await?;
+    let (code, detail) = outcome.diagnostic();
+    if !outcome.passed() {
+        state.audit.emit(AuditEvent::warning(
+            "relay.channel_preflight",
+            &who.email,
+            &channel.id,
+            &format!("provider preflight failed code={code}"),
+        ));
+        return Err(AppError::BadRequest(format!(
+            "Provider preflight failed ({code}): {detail} Nothing was published."
+        )));
+    }
+    if state.store.list_channels().await?.is_empty() && form.confirm_channel_mode.is_empty() {
+        return Err(AppError::BadRequest(
+            "Provider topology changed during preflight. Confirm the first-Provider channel-mode boundary and try again."
+                .to_string(),
+        ));
+    }
+    channel.last_test_ms = outcome.ms;
+    channel.last_test_at = now_secs();
     state.store.create_channel(&channel).await?;
-    tracing::info!(admin = who.email, channel = channel.id, "channel created");
+    tracing::info!(
+        admin = who.email,
+        channel = channel.id,
+        "verified provider published"
+    );
     state.audit.emit(AuditEvent::notice(
         "relay.channel_create",
         &who.email,
         &channel.id,
-        "admin created upstream channel",
+        &format!(
+            "admin published verified provider model={} latency_ms={}",
+            outcome.model, outcome.ms
+        ),
     ));
     Ok(redirect("/admin/providers"))
+}
+
+/// `POST /admin/providers/preflight.json` — stateless connection validation for the enhanced
+/// wizard. It never writes a Provider or credential; final Publish repeats this probe server-side.
+pub async fn preflight_channel_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ChannelForm>,
+) -> Response {
+    if auth::require_admin(&headers).is_err() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "The Provider control plane requires an admin group.",
+        );
+    }
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Your session token expired. Reload the page.",
+        );
+    }
+    let edits = match form.validated() {
+        Ok(edits) => edits,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let who = auth::identity(&headers);
+    let channel = channel_from_form(&form, edits);
+    let outcome = match probe_channel(&state, &channel).await {
+        Ok(outcome) => outcome,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let (code, detail) = outcome.diagnostic();
+    let event_detail = if outcome.passed() {
+        format!("provider preflight passed latency_ms={}", outcome.ms)
+    } else {
+        format!("provider preflight failed code={code}")
+    };
+    state.audit.emit(if outcome.passed() {
+        AuditEvent::info(
+            "relay.channel_preflight",
+            &who.email,
+            &channel.id,
+            &event_detail,
+        )
+    } else {
+        AuditEvent::warning(
+            "relay.channel_preflight",
+            &who.email,
+            &channel.id,
+            &event_detail,
+        )
+    });
+    json_ok(serde_json::json!({
+        "ok": true,
+        "passed": outcome.passed(),
+        "code": code,
+        "detail": detail,
+        "ms": outcome.ms,
+        "model": outcome.model,
+        "endpoint": outcome.endpoint,
+        "format": channel.channel_format().as_str(),
+        "checked_at": fmt_ts(now_secs()),
+    }))
 }
 
 /// `GET /admin/channels/{id}` — the edit form for one channel.
@@ -621,6 +912,7 @@ pub async fn update_channel(
         .find_channel(&id)
         .await?
         .ok_or_else(|| AppError::NotFound("no such channel".to_string()))?;
+    let previous = channel.clone();
     let edits = form.validated()?;
     channel.name = edits.name;
     channel.base_url = edits.base_url;
@@ -635,6 +927,27 @@ pub async fn update_channel(
     let submitted_key = form.api_key.trim();
     if !submitted_key.is_empty() {
         channel.api_key = submitted_key.to_string();
+    }
+    let connection_changed = previous.base_url != channel.base_url
+        || previous.api_key != channel.api_key
+        || previous.models != channel.models
+        || previous.model_mapping != channel.model_mapping
+        || previous.format != channel.format;
+    if channel.enabled && (connection_changed || !previous.enabled) {
+        let outcome = probe_channel(&state, &channel).await?;
+        let (code, detail) = outcome.diagnostic();
+        if !outcome.passed() {
+            return Err(AppError::BadRequest(format!(
+                "Provider verification failed ({code}): {detail} Nothing was updated."
+            )));
+        }
+        channel.last_test_ms = outcome.ms;
+        channel.last_test_at = now_secs();
+        channel.last_error.clear();
+    } else if connection_changed {
+        channel.last_test_ms = 0;
+        channel.last_test_at = now_secs();
+        channel.last_error = "configuration changed; verification required".to_string();
     }
     let changed = state.store.update_channel(&channel).await?;
     if changed {
@@ -674,8 +987,8 @@ pub async fn delete_channel(
     Ok(redirect("/admin/providers"))
 }
 
-/// `POST /admin/channels/{id}/toggle` — flip enabled/disabled. Re-enabling resets the
-/// consecutive-failure counter (clears an auto-ban).
+/// `POST /admin/channels/{id}/toggle` — flip enabled/disabled. Re-enabling requires a fresh
+/// Provider probe, then resets the consecutive-failure counter (clears an auto-ban).
 pub async fn toggle_channel(
     State(state): State<AppState>,
     headers: HeaderMap,
@@ -695,6 +1008,19 @@ pub async fn toggle_channel(
         .await?
         .ok_or_else(|| AppError::NotFound("no such channel".to_string()))?;
     let enable = !channel.enabled;
+    if enable {
+        let outcome = probe_channel(&state, &channel).await?;
+        let (code, detail) = outcome.diagnostic();
+        if !outcome.passed() {
+            return Err(AppError::BadRequest(format!(
+                "Provider verification failed ({code}): {detail} The Provider remains disabled."
+            )));
+        }
+        state
+            .store
+            .record_channel_test(&id, outcome.ms, "")
+            .await?;
+    }
     let changed = state.store.set_channel_enabled(&id, enable).await?;
     if changed {
         let detail = if enable {
@@ -733,32 +1059,22 @@ pub async fn test_channel(
         .find_channel(&id)
         .await?
         .ok_or_else(|| AppError::NotFound("no such channel".to_string()))?;
-    let Some(model) = channel.model_list().into_iter().next() else {
-        return Err(AppError::BadRequest(
-            "This channel serves no models — add one before testing.".to_string(),
-        ));
+    let outcome = probe_channel(&state, &channel).await?;
+    let safe_error = outcome
+        .error
+        .as_ref()
+        .map(gateway::GatewayError::safe_record)
+        .unwrap_or_default();
+    let (code, _) = outcome.diagnostic();
+    let detail = if outcome.passed() {
+        format!("channel test ok in {}ms", outcome.ms)
+    } else {
+        format!("channel test failed in {}ms code={code}", outcome.ms)
     };
-    let probe = ChatRequest {
-        model,
-        messages: vec![ChatMessage {
-            role: "user".to_string(),
-            content: "hi".to_string(),
-        }],
-        temperature: None,
-        max_tokens: Some(1),
-        stream: None,
-        stream_options: None,
-        reasoning_effort: None,
-    };
-    let started = std::time::Instant::now();
-    let result = gateway::forward_channel(&state.http, &channel, &probe).await;
-    // Clamp to >= 1ms so `last_test_ms > 0` reliably means "has been tested".
-    let ms = (started.elapsed().as_millis() as i64).max(1);
-    let (error, detail) = match &result {
-        Ok(_) => (String::new(), format!("channel test ok in {ms}ms")),
-        Err(e) => (e.to_string(), format!("channel test failed in {ms}ms")),
-    };
-    state.store.record_channel_test(&id, ms, &error).await?;
+    state
+        .store
+        .record_channel_test(&id, outcome.ms, &safe_error)
+        .await?;
     state.audit.emit(AuditEvent::info(
         "relay.channel_test",
         &who.email,
@@ -808,6 +1124,28 @@ pub async fn toggle_channel_json(
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
     let enable = !channel.enabled;
+    if enable {
+        let outcome = match probe_channel(&state, &channel).await {
+            Ok(outcome) => outcome,
+            Err(error) => return json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+        };
+        let (code, detail) = outcome.diagnostic();
+        if !outcome.passed() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                &format!(
+                    "Provider verification failed ({code}): {detail} The Provider remains disabled."
+                ),
+            );
+        }
+        if let Err(error) = state
+            .store
+            .record_channel_test(&id, outcome.ms, "")
+            .await
+        {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, &error.to_string());
+        }
+    }
     match state.store.set_channel_enabled(&id, enable).await {
         Ok(changed) => {
             if changed {
@@ -901,49 +1239,41 @@ pub async fn test_channel_json(
         Ok(None) => return json_error(StatusCode::NOT_FOUND, "No such channel."),
         Err(e) => return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string()),
     };
-    let Some(model) = channel.model_list().into_iter().next() else {
-        return json_error(
-            StatusCode::BAD_REQUEST,
-            "This channel serves no models — add one before testing.",
-        );
+    let outcome = match probe_channel(&state, &channel).await {
+        Ok(outcome) => outcome,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, &error.to_string()),
     };
-    let probe = ChatRequest {
-        model,
-        messages: vec![ChatMessage {
-            role: "user".to_string(),
-            content: "hi".to_string(),
-        }],
-        temperature: None,
-        max_tokens: Some(1),
-        stream: None,
-        stream_options: None,
-        reasoning_effort: None,
+    let safe_error = outcome
+        .error
+        .as_ref()
+        .map(gateway::GatewayError::safe_record)
+        .unwrap_or_default();
+    let (code, detail) = outcome.diagnostic();
+    let event_detail = if outcome.passed() {
+        format!("channel test ok in {}ms", outcome.ms)
+    } else {
+        format!("channel test failed in {}ms code={code}", outcome.ms)
     };
-    let started = std::time::Instant::now();
-    let result = gateway::forward_channel(&state.http, &channel, &probe).await;
-    let ms = (started.elapsed().as_millis() as i64).max(1);
-    let (error, detail, passed) = match &result {
-        Ok(_) => (String::new(), format!("channel test ok in {ms}ms"), true),
-        Err(e) => (
-            e.to_string(),
-            format!("channel test failed in {ms}ms"),
-            false,
-        ),
-    };
-    if let Err(e) = state.store.record_channel_test(&id, ms, &error).await {
+    if let Err(e) = state
+        .store
+        .record_channel_test(&id, outcome.ms, &safe_error)
+        .await
+    {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, &e.to_string());
     }
     state.audit.emit(AuditEvent::info(
         "relay.channel_test",
         &who.email,
         &id,
-        &detail,
+        &event_detail,
     ));
     json_ok(serde_json::json!({
         "ok": true,
-        "passed": passed,
-        "ms": ms,
-        "error": error,
+        "passed": outcome.passed(),
+        "ms": outcome.ms,
+        "code": code,
+        "detail": detail,
+        "error": safe_error,
         "checked_at": fmt_ts(now_secs()),
     }))
 }
@@ -1257,7 +1587,7 @@ fn render_providers_workspace(channels: &[Channel], csrf: &str) -> String {
         r##"<header class="rl-pagehead">
   <div><span class="eyebrow">OPERATOR CONTROL PLANE</span><h1>Providers</h1><p>Connect upstream model services, verify credentials and latency, then publish them into priority and weighted failover pools.</p></div>
   <div class="rl-pagehead__meta"><span><b>{enabled}</b> enabled</span><span><b>{verified}</b> verified</span><span><b>{models}</b> routed models</span></div>
-  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin/routing">Routing policies</a><a class="btn btn-primary" href="#ch_name">Add Provider</a></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin/routing">Routing policies</a><a class="btn btn-primary" href="/admin/providers/new">Connect Provider</a></div>
 </header>
 <section class="rl-health-banner {health_class}" role="status"><span class="rl-health-banner__pulse" aria-hidden="true"></span><div><strong>{health_title}</strong><span>{health_detail}</span></div><div class="rl-health-banner__metric"><b>{verified}/{enabled}</b><small>verified / enabled</small></div></section>
 <div class="rl-kpi-grid rl-provider-summary">
@@ -1266,8 +1596,7 @@ fn render_providers_workspace(channels: &[Channel], csrf: &str) -> String {
   <div class="rl-kpi"><span class="rl-kpi__label">Unready</span><strong class="rl-kpi__val">{unready}</strong><span class="rl-kpi__sub">stale, unchecked, or failing</span></div>
   <div class="rl-kpi"><span class="rl-kpi__label">Models</span><strong class="rl-kpi__val">{models}</strong><span class="rl-kpi__sub">unique client names</span></div>
 </div>
-<section class="card"><div class="card__head"><h2>Provider inventory</h2><span class="muted">Test results are operational evidence, not decorative status.</span></div><div class="card__body">{providers}</div></section>
-{create}"##,
+<section class="card"><div class="card__head"><h2>Provider inventory</h2><span class="muted">Test results are operational evidence, not decorative status.</span></div><div class="card__body">{providers}</div></section>"##,
         enabled = enabled,
         verified = verified,
         models = models,
@@ -1277,7 +1606,6 @@ fn render_providers_workspace(channels: &[Channel], csrf: &str) -> String {
         configured = channels.len(),
         unready = unready,
         providers = render_channels(channels, csrf),
-        create = render_channel_create(csrf),
     )
 }
 
@@ -1290,7 +1618,7 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
   <div class="empty__ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h4l3 8 4-16 3 8h2"/></svg></div>
   <h3>No channels yet</h3>
   <p>Requests are served by the env-configured upstream (or the offline stub). Create a channel to route per model with priority tiers, weighted random balancing, retry, and auto-ban.</p>
-  <a class="btn btn-primary" href="#ch_name">Create your first channel</a>
+  <a class="btn btn-primary" href="/admin/providers/new">Connect your first Provider</a>
 </div>"##
             .to_string();
     }
@@ -1416,21 +1744,83 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
     format!(r#"<div class="rl-provider-grid">{rows}</div>"#)
 }
 
-/// The "create channel" card (CSRF-protected).
-fn render_channel_create(csrf: &str) -> String {
+/// Guided Provider onboarding. The secret remains only in the password input and request body;
+/// Review exposes a masked marker, never a value. Without JavaScript every section remains visible
+/// and the final POST still performs the authoritative server-side preflight.
+fn render_provider_onboarding(csrf: &str, first_provider: bool) -> String {
+    let publish_boundary = if first_provider {
+        r#"<label class="check rl-onboarding__confirm"><input type="checkbox" name="confirm_channel_mode" value="on" required> I understand that publishing the first Provider activates channel mode and disables environment/stub fallback.</label>"#.to_string()
+    } else {
+        r#"<p>Existing channel mode remains active. This Provider joins the eligible pool only after both preflights pass.</p>"#.to_string()
+    };
     format!(
-        r##"<section class="card">
-  <div class="card__head"><h2>Add Provider</h2></div>
-  <div class="card__body">
-    <form method="post" action="/admin/channels">
-      <input type="hidden" name="csrf_token" value="{csrf}">
-      {fields}
-      <div class="actions"><button class="btn btn-primary" type="submit">Add Provider</button></div>
-    </form>
+        r##"<header class="rl-pagehead">
+  <div><span class="eyebrow">PROVIDER ONBOARDING</span><h1>Connect a Provider</h1><p>Configure the adapter, validate one allowlisted model, review the routing impact, then publish.</p></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin/providers">Cancel</a></div>
+</header>
+<section class="rl-onboarding" aria-labelledby="provider-onboarding-title">
+  <div class="rl-onboarding__rail">
+    <span class="eyebrow">PUBLISH GATE</span>
+    <h2 id="provider-onboarding-title">Verified before routed</h2>
+    <p>Preflight is stateless. A failed test never creates a Provider row or changes channel mode.</p>
+    <ol class="rl-onboarding__steps" aria-label="Provider onboarding progress">
+      <li data-onboarding-marker="1" aria-current="step"><span>01</span><b>Adapter</b><small>Choose protocol</small></li>
+      <li data-onboarding-marker="2"><span>02</span><b>Connection</b><small>Endpoint and credential</small></li>
+      <li data-onboarding-marker="3"><span>03</span><b>Models &amp; policy</b><small>Allowlist and route</small></li>
+      <li data-onboarding-marker="4"><span>04</span><b>Review</b><small>Preflight and publish</small></li>
+    </ol>
+    <div class="rl-onboarding__assurance"><b>Secret boundary</b><span>The credential is never rendered into Review, logs, or audit detail.</span></div>
   </div>
+  <form class="rl-onboarding__form" method="post" action="/admin/channels" data-provider-onboarding data-preflight="/admin/providers/preflight.json">
+    <input type="hidden" name="csrf_token" value="{csrf}">
+    <section class="rl-onboarding__panel" data-onboarding-step="1" aria-labelledby="step-adapter-title">
+      <span class="eyebrow">STEP 01</span><h2 id="step-adapter-title">Choose an adapter</h2><p class="muted">Relay translates one client contract into the Provider's native wire format.</p>
+      <div class="rl-provider-templates">
+        <button type="button" class="rl-provider-template" data-provider-template data-format="openai" data-base-url="https://api.openai.com"><span class="rl-provider-template__mark">O</span><b>OpenAI</b><small>OpenAI Chat Completions</small></button>
+        <button type="button" class="rl-provider-template" data-provider-template data-format="claude" data-base-url="https://api.anthropic.com"><span class="rl-provider-template__mark">A</span><b>Anthropic</b><small>Claude Messages</small></button>
+        <button type="button" class="rl-provider-template" data-provider-template data-format="gemini" data-base-url="https://generativelanguage.googleapis.com"><span class="rl-provider-template__mark">G</span><b>Gemini</b><small>Google generateContent</small></button>
+        <button type="button" class="rl-provider-template" data-provider-template data-format="openai" data-base-url=""><span class="rl-provider-template__mark">↗</span><b>Custom</b><small>OpenAI-compatible or internal</small></button>
+      </div>
+      <div class="rl-onboarding__actions"><span></span><button class="btn btn-primary" type="button" data-onboarding-next>Continue</button></div>
+    </section>
+    <section class="rl-onboarding__panel" data-onboarding-step="2" aria-labelledby="step-connection-title">
+      <span class="eyebrow">STEP 02</span><h2 id="step-connection-title">Connection and credential</h2>
+      <div class="rl-onboarding__fields">
+        <div class="field"><label for="ch_name">Provider name</label><input type="text" id="ch_name" name="name" maxlength="100" placeholder="e.g. openai-production" autocomplete="off" required><p class="hint">A durable operator-facing identity, not a model name.</p></div>
+        <div class="field"><label for="ch_format">Adapter</label><select id="ch_format" name="format" required><option value="openai">OpenAI-compatible</option><option value="claude">Anthropic Claude</option><option value="gemini">Google Gemini</option></select></div>
+        <div class="field rl-onboarding__wide"><label for="ch_base_url">Base URL</label><input type="url" id="ch_base_url" name="base_url" placeholder="https://api.example.com" autocomplete="url" required><p class="hint">Public targets require HTTPS. Private targets require an explicit production allow-policy.</p></div>
+        <div class="field rl-onboarding__wide"><label for="ch_api_key">Credential</label><input type="password" id="ch_api_key" name="api_key" placeholder="API key or leave blank for an unauthenticated internal endpoint" autocomplete="new-password"><p class="hint">Stored only after Publish repeats a passing preflight. Existing storage remains compatibility plaintext until the credential-encryption release.</p></div>
+      </div>
+      <div class="rl-onboarding__actions"><button class="btn btn-secondary" type="button" data-onboarding-back>Back</button><button class="btn btn-primary" type="button" data-onboarding-next>Continue</button></div>
+    </section>
+    <section class="rl-onboarding__panel" data-onboarding-step="3" aria-labelledby="step-policy-title">
+      <span class="eyebrow">STEP 03</span><h2 id="step-policy-title">Models and routing policy</h2>
+      <div class="rl-onboarding__fields">
+        <div class="field rl-onboarding__wide"><label for="ch_models">Client model allowlist</label><input type="text" id="ch_models" name="models" placeholder="model-a, model-b" autocomplete="off" required><p class="hint">Preflight uses the first model. Newly discovered models are never enabled automatically.</p></div>
+        <div class="field rl-onboarding__wide"><label for="ch_mapping">Model mapping <span class="key-item__meta">(optional)</span></label><textarea id="ch_mapping" name="model_mapping" rows="3" placeholder="client-model=provider-model"></textarea></div>
+        <div class="field"><label for="ch_group">Routing group</label><input type="text" id="ch_group" name="group" maxlength="64" placeholder="blank = default pool" autocomplete="off"></div>
+        <div class="field"><label for="ch_priority">Priority tier</label><input type="number" id="ch_priority" name="priority" value="0" step="1"></div>
+        <div class="field"><label for="ch_weight">Weight</label><input type="number" id="ch_weight" name="weight" value="100" min="0" step="1"></div>
+        <input type="hidden" name="enabled" value="on"><div class="field rl-onboarding__checks"><label class="check"><input type="checkbox" name="auto_ban" checked> Auto-disable after repeated failures</label><p class="hint">Publish means eligible immediately; use the inventory toggle to disable a published Provider later.</p></div>
+      </div>
+      <div class="rl-onboarding__actions"><button class="btn btn-secondary" type="button" data-onboarding-back>Back</button><button class="btn btn-primary" type="button" data-onboarding-next>Review</button></div>
+    </section>
+    <section class="rl-onboarding__panel" data-onboarding-step="4" aria-labelledby="step-review-title">
+      <span class="eyebrow">STEP 04</span><h2 id="step-review-title">Review, preflight, publish</h2><p class="muted">Preflight sends a fixed one-token request. Publish repeats it so stale browser state cannot enter the routing pool.</p>
+      <dl class="rl-onboarding__review">
+        <div><dt>Name</dt><dd data-review="name">—</dd></div><div><dt>Adapter</dt><dd data-review="format">—</dd></div>
+        <div class="rl-onboarding__wide"><dt>Base URL</dt><dd><code data-review="base_url">—</code></dd></div>
+        <div><dt>Models</dt><dd data-review="models">—</dd></div><div><dt>Credential</dt><dd data-review="credential">not provided</dd></div>
+        <div><dt>Routing group</dt><dd data-review="group">default</dd></div><div><dt>Priority / weight</dt><dd><span data-review="priority">0</span> / <span data-review="weight">100</span></dd></div>
+      </dl>
+      <div class="rl-preflight" data-provider-preflight-status role="status" aria-live="polite"><span class="rl-preflight__dot" aria-hidden="true"></span><div><b>Not tested</b><span>Run preflight before publishing this Provider.</span></div></div>
+      <div class="rl-onboarding__impact"><b>Routing impact</b>{publish_boundary}</div>
+      <div class="rl-onboarding__actions"><button class="btn btn-secondary" type="button" data-onboarding-back>Back</button><span><button class="btn btn-secondary" type="button" data-provider-preflight>Run preflight</button> <button class="btn btn-primary" type="submit" data-provider-publish>Publish Provider</button></span></div>
+    </section>
+  </form>
 </section>"##,
         csrf = esc(csrf),
-        fields = channel_form_fields(None),
+        publish_boundary = publish_boundary,
     )
 }
 
@@ -1829,4 +2219,71 @@ fn render_cache_admin(csrf: &str) -> String {
 </section>"##,
         csrf = esc(csrf),
     )
+}
+
+#[cfg(test)]
+mod onboarding_tests {
+    use std::net::{IpAddr, Ipv4Addr};
+
+    use super::ChannelForm;
+    use crate::gateway::validate_provider_ip;
+
+    fn form() -> ChannelForm {
+        ChannelForm {
+            csrf_token: "csrf".to_string(),
+            name: "provider".to_string(),
+            base_url: "https://api.example.com".to_string(),
+            api_key: "secret".to_string(),
+            models: "model-a, model-a, model-b".to_string(),
+            model_mapping: "model-a=upstream-a".to_string(),
+            priority: "10".to_string(),
+            weight: "100".to_string(),
+            enabled: "on".to_string(),
+            auto_ban: "on".to_string(),
+            format: "openai".to_string(),
+            group: "default".to_string(),
+            confirm_channel_mode: "on".to_string(),
+        }
+    }
+
+    #[test]
+    fn preflight_egress_policy_blocks_metadata_loopback_and_unapproved_private_targets() {
+        let metadata = IpAddr::V4(Ipv4Addr::new(169, 254, 169, 254));
+        let loopback = IpAddr::V4(Ipv4Addr::LOCALHOST);
+        let private = IpAddr::V4(Ipv4Addr::new(10, 77, 0, 20));
+        let public = IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8));
+
+        assert!(validate_provider_ip(metadata, false, true).is_err());
+        assert!(validate_provider_ip(loopback, true, true).is_err());
+        assert!(validate_provider_ip(private, true, false).is_err());
+        assert!(validate_provider_ip(private, true, true).is_ok());
+        assert!(validate_provider_ip(loopback, false, true).is_ok());
+        assert!(validate_provider_ip(public, true, false).is_ok());
+    }
+
+    #[test]
+    fn onboarding_validation_is_strict_and_normalizes_the_model_allowlist() {
+        let edits = form().validated().unwrap();
+        assert_eq!(edits.models, "model-a,model-b");
+
+        let mut invalid = form();
+        invalid.base_url = "https://user:password@api.example.com".to_string();
+        assert!(invalid.validated().is_err());
+
+        let mut invalid = form();
+        invalid.base_url = "https://api.example.com?key=secret".to_string();
+        assert!(invalid.validated().is_err());
+
+        let mut invalid = form();
+        invalid.model_mapping = "not-a-pair".to_string();
+        assert!(invalid.validated().is_err());
+
+        let mut invalid = form();
+        invalid.priority = "high".to_string();
+        assert!(invalid.validated().is_err());
+
+        let mut invalid = form();
+        invalid.format = "guessed-adapter".to_string();
+        assert!(invalid.validated().is_err());
+    }
 }

@@ -90,11 +90,11 @@ pub async fn run_cycle(state: &AppState, reenable: bool) {
             reasoning_effort: None,
         };
         let started = Instant::now();
-        let result = gateway::forward_channel(&state.http, &channel, &probe).await;
+        let result = gateway::forward_channel(&channel, &probe).await;
         let ms = (started.elapsed().as_millis() as i64).max(1);
         let (error, ok) = match &result {
             Ok(_) => (String::new(), true),
-            Err(e) => (e.to_string(), false),
+            Err(e) => (e.safe_record(), false),
         };
         if let Err(e) = state.store.record_channel_test(&channel.id, ms, &error).await {
             tracing::warn!(error = %e, channel = %channel.id, "health monitor: record test failed");
