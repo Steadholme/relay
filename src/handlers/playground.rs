@@ -570,10 +570,10 @@ fn render_playground(
         odyssey::textarea("system", 3, &view.system, &[]),
     );
     format!(
-        r##"<div class="console__head">
-  <h1>Playground</h1>
-  <p class="sub">Run a chat completion through the same Relay metering, cache, routing, and limits as <code>/v1/chat/completions</code>.</p>
-</div>
+        r##"<header class="rl-pagehead">
+  <div class="rl-pagehead__lead"><span class="eyebrow">Developer workspace</span><h1>Playground</h1><p>Test a chat request through the same routing, limits, and metering as <code>/v1/chat/completions</code>.</p></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/models">Browse models</a></div>
+</header>
 <div class="pg"><form class="pg__layout" method="post" action="/playground/run" id="pg-form">
   <input type="hidden" name="csrf_token" value="{csrf}">
   <input type="hidden" name="transcript" id="pg-transcript" value="{transcript}">
@@ -673,7 +673,7 @@ fn render_messages(view: &PlaygroundView, result: Option<&RunResult>) -> String 
         }
     }
     if out.is_empty() {
-        r#"<div class="empty"><p>No messages yet.</p></div>"#.to_string()
+        r#"<div class="empty"><p>Choose an API key and model, then send your first message.</p></div>"#.to_string()
     } else {
         out
     }

@@ -51,7 +51,7 @@ fn render_catalog(
 ) -> String {
     let rows = catalog_rows(channels, prices, aliases);
     let table = if rows.is_empty() {
-        r#"<div class="empty"><p>No models are configured yet.</p></div>"#.to_string()
+        r#"<div class="empty"><h3>No models available</h3><p>A provider must be enabled before models can be routed.</p></div>"#.to_string()
     } else {
         let body = rows
             .iter()
@@ -71,12 +71,12 @@ fn render_catalog(
         )
     };
     format!(
-        r##"<div class="console__head">
-  <h1>Models</h1>
-  <p class="sub">Enabled routing catalog, configured aliases, and model pricing for this relay.</p>
-</div>
+        r##"<header class="rl-pagehead">
+  <div class="rl-pagehead__lead"><span class="eyebrow">Developer workspace</span><h1>Models</h1><p>Browse available model IDs, aliases, API formats, and pricing.</p></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-primary" href="/playground">Open Playground</a></div>
+</header>
 <section class="card">
-  <div class="card__head"><h2>Model catalog</h2><span class="muted" data-rl-catalog-count>{count} models · from enabled channels</span></div>
+  <div class="card__head"><h2>Model catalog</h2><span class="muted" data-rl-catalog-count>{count} models · from enabled providers</span></div>
   {table}
 </section>
 {ratios}"##,

@@ -415,7 +415,7 @@ fn render_keys_page(
     let create = render_key_create(csrf);
     let quickstart = if keys.is_empty() {
         r##"<section class="rl-quickstart" aria-labelledby="first-call-title">
-  <div class="rl-quickstart__head"><span class="eyebrow">FIRST API CALL</span><h2 id="first-call-title">From zero to a metered request</h2><p>Create a scoped credential, copy it once, then verify it against the real Relay data plane.</p></div>
+  <div class="rl-quickstart__head"><span class="eyebrow">First API call</span><h2 id="first-call-title">From zero to a metered request</h2><p>Create a scoped credential, copy it once, then verify it against the Relay API.</p></div>
   <ol>
     <li class="rl-quickstart__step"><span>01</span><div><b>Create a key</b><small>Choose its group, spend cap, and expiry before the secret exists.</small></div></li>
     <li class="rl-quickstart__step"><span>02</span><div><b>Store the secret</b><small>Relay keeps only its SHA-256 hash and will not show the plaintext again.</small></div></li>
@@ -428,7 +428,7 @@ fn render_keys_page(
     };
     format!(
         r##"<header class="rl-pagehead">
-  <div><span class="eyebrow">DEVELOPER WORKSPACE</span><h1>API Keys</h1><p>Issue least-privilege credentials for applications and people. Secrets are revealed exactly once.</p></div>
+  <div class="rl-pagehead__lead"><span class="eyebrow">Developer workspace</span><h1>API Keys</h1><p>Create scoped credentials for apps and teammates. Each secret is shown once.</p></div>
   <div class="rl-pagehead__meta"><span><b>{active}</b> active</span><span><b>{total}</b> total</span></div>
   <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/playground">Open Playground</a><a class="btn btn-primary" href="#create-key">Create key</a></div>
 </header>
@@ -530,7 +530,7 @@ async fn build_usage(state: &AppState, who: &Identity, window: &str, chart: &str
     let per_key = render_usage(&usage, &keys);
     format!(
         r##"<header class="rl-pagehead">
-  <div><span class="eyebrow">USAGE EXPLORER</span><h1>Traffic, cost, and failures</h1><p>Owner-scoped telemetry without prompt or completion content. Relay stores hashes, tokens, latency, outcome, and cost metadata only.</p></div>
+  <div class="rl-pagehead__lead"><span class="eyebrow">Developer workspace</span><h1>Traffic, cost, and failures</h1><p>Review your traffic, cost, latency, and failures. Request content is never stored.</p></div>
   <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/models">Review model pricing</a><a class="btn btn-primary" href="/playground">Run a request</a></div>
 </header>
 {stats}{analytics}
@@ -698,7 +698,7 @@ async fn build_dashboard(
 
     format!(
         r##"<header class="rl-pagehead rl-pagehead--overview">
-  <div><span class="eyebrow">AI TRAFFIC CONTROL</span><h1>Gateway overview</h1><p>One OpenAI-compatible edge for models, credentials, policy, metering, and provider failover.</p><span class="rl-pagehead__identity">Workspace · {email}</span></div>
+  <div class="rl-pagehead__lead"><span class="eyebrow">Developer workspace</span><h1>Gateway overview</h1><p>Manage models, credentials, usage, and provider failover from one OpenAI-compatible gateway.</p><span class="rl-pagehead__identity">Workspace · {email}</span></div>
   <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/usage">Explore usage</a><a class="btn btn-primary" href="/keys#create-key">Create key</a></div>
 </header>
 {banner}{readiness}{quickstart}{gateway_map}{stat_grid}{layout}"##,
@@ -805,7 +805,7 @@ fn render_gateway_map(
         };
     format!(
         r##"<section class="rl-route-map" aria-labelledby="traffic-map-title">
-  <div class="rl-route-map__head"><div><span class="eyebrow">LIVE ROUTING CONTRACT</span><h2 id="traffic-map-title">Request → model → Provider</h2></div><a href="/models">Inspect model catalog</a></div>
+  <div class="rl-route-map__head"><div><span class="eyebrow">Routing contract</span><h2 id="traffic-map-title">Request → model → Provider</h2></div><a href="/models">Inspect model catalog</a></div>
   <div class="rl-route-map__flow">
     <a class="rl-route-map__node" href="/keys"><small>Credentials</small><b>{keys}</b><span>active keys</span></a>
     <span class="rl-route-map__edge" aria-hidden="true">→</span>
@@ -842,7 +842,7 @@ fn render_overview_quickstart(no_keys: bool, no_requests: bool) -> String {
     };
     format!(
         r##"<section class="rl-quickstart rl-quickstart--compact">
-  <div class="rl-quickstart__head"><span class="eyebrow">GET STARTED</span><h2>{title}</h2><p>{detail}</p></div>
+  <div class="rl-quickstart__head"><span class="eyebrow">Get started</span><h2>{title}</h2><p>{detail}</p></div>
   <ol>
     <li class="rl-quickstart__step"><span>01</span><div><b>Issue</b><small><a href="/keys#create-key">Create a scoped API key</a></small></div></li>
     <li class="rl-quickstart__step"><span>02</span><div><b>Select</b><small><a href="/models">Choose a routed model</a></small></div></li>

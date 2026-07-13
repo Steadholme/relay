@@ -404,7 +404,7 @@ fn render_stacked_chart(daily_model: &[DailyModelUsage], now: i64, window_label:
         .max()
         .unwrap_or(0);
     if max_day <= 0 {
-        return r#"<div class="chart chart--stacked"><h3 class="chart-title">Daily cost</h3><div class="empty"><p>No usage recorded in this window.</p></div></div>"#.to_string();
+        return r#"<div class="chart chart--stacked"><h3 class="chart-title">Daily cost</h3><div class="empty"><p>No traffic in this period.</p></div></div>"#.to_string();
     }
 
     let mut model_series: Vec<ModelSeries> = top
@@ -465,7 +465,7 @@ enum MeterKind {
 
 fn render_share_panel(rows: &[RankRow]) -> String {
     if rows.is_empty() {
-        return r#"<div class="empty"><p>No usage recorded in this window.</p></div>"#.to_string();
+        return r#"<div class="empty"><p>No traffic in this period.</p></div>"#.to_string();
     }
     let total_cost: i64 = rows.iter().map(|r| r.cost_micro).sum();
     let slices = rows
@@ -487,7 +487,7 @@ fn render_share_panel(rows: &[RankRow]) -> String {
 
 fn render_meter_list(title: &str, rows: &[RankRow], kind: MeterKind) -> String {
     if rows.is_empty() {
-        return r#"<div class="empty"><p>No usage recorded in this window.</p></div>"#.to_string();
+        return r#"<div class="empty"><p>No traffic in this period.</p></div>"#.to_string();
     }
     let total_cost: i64 = rows.iter().map(|r| r.cost_micro).sum();
     let max_cost = rows.iter().map(|r| r.cost_micro).max().unwrap_or(0).max(1);
@@ -531,7 +531,7 @@ fn render_rankings(model_rows: &[RankRow], consumer_rows: &[RankRow]) -> String 
 fn render_rank_group(title: &str, rows: &[RankRow]) -> String {
     if rows.is_empty() {
         return format!(
-            r#"<div class="meter-list"><h3>{}</h3><div class="empty"><p>No usage recorded in this window.</p></div></div>"#,
+            r#"<div class="meter-list"><h3>{}</h3><div class="empty"><p>No traffic in this period.</p></div></div>"#,
             esc(title)
         );
     }

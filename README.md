@@ -19,9 +19,9 @@ Relay lives at `ai.w33d.xyz`, split at the Sluice gateway:
   than a decorative “online” label. All mutations keep SSR forms, CSRF, authorization, and audit.
 - `/admin/providers/new` — guided Provider onboarding. The enhanced four-step flow keeps the
   credential inside the browser form, discovers a bounded upstream model catalog with an explicit
-  Added / Configured / Missing preview, performs a stateless preflight, and only enables Publish
-  after a pass. Discovery only changes the browser draft after an operator applies a selection;
-  partial catalogs preserve unobserved configured models, and missing models are never
+  Available to add / Configured / Not returned preview, performs a stateless preflight, and only
+  enables Publish after a pass. Discovery only changes the browser draft after an operator applies
+  a selection; partial catalogs preserve unobserved configured models, and missing models are never
   auto-deleted. The final POST repeats the real one-token probe before
   writing a Provider row; failed discovery/preflight never activates channel mode. No-JavaScript
   keeps manual model entry as one ordinary form and relies on the same server-side publish gate.
@@ -30,6 +30,20 @@ Relay lives at `ai.w33d.xyz`, split at the Sluice gateway:
 
 Ordinary Developer pages do not emit Operator links. `/healthz` and `/v1/*` intentionally remain
 outside browser SSO; the former is a liveness probe and the latter authenticates with Relay keys.
+
+## UI contract
+
+Relay is a calm operations console built on the Odyssey foundation. Odyssey supplies tokens,
+focus behavior, reduced-motion support, and accessibility defaults; Relay owns its information
+architecture, page composition, and product-specific components.
+
+- Navigation communicates workspace and current location without decorative traffic animation.
+- Page headers use a stable lead/action layout, readable line lengths, and sentence-case labels.
+- Color identifies status, selection, focus, and primary actions instead of decorating every card.
+- Provider onboarding follows API format → connection → models and policy → review, with explicit
+  draft, preflight, and publish states.
+- Mobile keeps the current page visible, moves preferences into the account menu, and uses concise
+  bottom-navigation labels that remain legible at 320 px.
 
 ## Endpoints
 
@@ -44,7 +58,7 @@ outside browser SSO; the former is a liveness probe and the latter authenticates
 | POST   | `/keys/{id}/revoke`      | sso + CSRF      | Revoke an own key. |
 | GET    | `/usage`                 | signed sso      | Owner-scoped usage, spend, latency, and request evidence. |
 | GET    | `/admin/providers`       | signed sso + admin | Provider inventory, health, and onboarding. |
-| GET    | `/admin/providers/new`   | signed sso + admin | Adapter → connection → policy → review workflow. |
+| GET    | `/admin/providers/new`   | signed sso + admin | API format → connection → models and policy → review workflow. |
 | POST   | `/admin/providers/preflight.json` | signed sso + admin + CSRF | Stateless Provider connectivity and credential check. |
 | POST   | `/admin/providers/discover.json` | signed sso + admin + CSRF | Stateless, bounded upstream model catalog and draft diff. |
 | GET    | `/admin/routing`         | signed sso + admin | Aliases, groups, and model pricing. |

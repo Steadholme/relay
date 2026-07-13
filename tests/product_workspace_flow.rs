@@ -56,6 +56,10 @@ async fn developer_workspace_splits_overview_keys_and_usage() {
     assert!(!overview.contains("https://relay.w33d.xyz"));
     assert!(overview.contains("class=\"relay-rail\""));
     assert!(overview.contains("class=\"relay-bottomnav\""));
+    assert!(overview.contains("page-console relay-ui-v4"));
+    assert!(overview.contains("aria-label=\"Current location\""));
+    assert!(!overview.contains("Traffic path"));
+    assert!(!overview.contains("Data plane path"));
     assert!(overview.contains("href=\"/keys\""));
     assert!(overview.contains("href=\"/usage\""));
     assert!(
@@ -203,6 +207,9 @@ async fn operator_control_plane_splits_providers_and_routing_without_weakening_a
     assert!(onboarding.contains("data-provider-discovery-list=\"configured\""));
     assert!(onboarding.contains("data-provider-discovery-list=\"missing\""));
     assert!(onboarding.contains("action=\"/admin/channels\""));
+    assert!(onboarding.contains("<textarea id=\"ch_models\""));
+    assert!(onboarding.contains("data-provider-preflight-title"));
+    assert!(onboarding.contains("data-provider-preflight-detail"));
     assert!(!onboarding.contains("name=\"api_key\" value="));
 
     let routing = router

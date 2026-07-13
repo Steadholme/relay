@@ -136,9 +136,9 @@ impl Section {
 
     fn workspace(self) -> &'static str {
         if self.is_operator() {
-            "Operator Control Plane"
+            "Operations"
         } else {
-            "Developer Workspace"
+            "Developer"
         }
     }
 
@@ -183,6 +183,7 @@ pub fn page(
     locale: odyssey::Locale,
     body: &str,
 ) -> String {
+    let preferences = format!("{}{}", odyssey::lang_switcher(locale), themeswitch(theme));
     PAGE_HTML
         .replace("{{CSS}}", app_css())
         .replace("{{ICON}}", APP_ICON_SVG)
@@ -192,14 +193,10 @@ pub fn page(
         .replace("{{MOBILE_NAV}}", &mobile_nav(section))
         .replace("{{CONTEXT}}", section.label())
         .replace("{{WORKSPACE}}", section.workspace())
+        .replace("{{PREFERENCES}}", &preferences)
         .replace(
             "{{USERBOX}}",
-            &format!(
-                "{}{}{}",
-                odyssey::lang_switcher(locale),
-                themeswitch(theme),
-                userbox(email)
-            ),
+            &userbox_with_mobile_preferences(email, &preferences),
         )
         .replace("{{THEME}}", odyssey::html_theme_attr(theme))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta(theme))
@@ -302,20 +299,20 @@ pub fn nav(section: Section) -> String {
         ]
         .join("");
         format!(
-            r#"<div class="relay-rail__group relay-rail__group--operator"><p class="relay-rail__label">Operator Control Plane</p>{}</div>"#,
+            r#"<div class="relay-rail__group relay-rail__group--operator"><p class="relay-rail__label">Operate</p>{}</div>"#,
             items,
         )
     } else {
         String::new()
     };
     format!(
-        r#"<div class="relay-rail__group"><p class="relay-rail__label">Developer Workspace</p>{developer}</div>{operator}"#
+        r#"<div class="relay-rail__group"><p class="relay-rail__label">Build</p>{developer}</div>{operator}"#
     )
 }
 
 fn nav_item(href: &str, label: &str, icon: &str, active: bool) -> String {
     format!(
-        r#"<a class="appnav relay-nav{active}" href="{href}"{current}>{icon}<span>{label}</span></a>"#,
+        r#"<a class="appnav relay-nav{active}" href="{href}" title="{label}"{current}>{icon}<span>{label}</span></a>"#,
         active = if active { " is-active" } else { "" },
         current = if active { " aria-current=\"page\"" } else { "" },
     )
@@ -324,11 +321,11 @@ fn nav_item(href: &str, label: &str, icon: &str, active: bool) -> String {
 fn mobile_nav(section: Section) -> String {
     if section.is_operator() {
         return [
-            nav_item("/", "Workspace", ICON_CONSOLE, false),
-            nav_item("/admin", "Overview", ICON_ADMIN, section == Section::Admin),
+            nav_item("/", "Build", ICON_CONSOLE, false),
+            nav_item("/admin", "Ops", ICON_ADMIN, section == Section::Admin),
             nav_item(
                 "/admin/providers",
-                "Providers",
+                "Provider",
                 ICON_GRID,
                 section == Section::Providers,
             ),
@@ -348,10 +345,10 @@ fn mobile_nav(section: Section) -> String {
         .join("");
     }
     [
-        nav_item("/", "Overview", ICON_CONSOLE, section == Section::Overview),
+        nav_item("/", "Home", ICON_CONSOLE, section == Section::Overview),
         nav_item(
             "/playground",
-            "Playground",
+            "Test",
             ICON_PLAY,
             section == Section::Playground,
         ),
@@ -377,6 +374,10 @@ fn error_nav() -> String {
 /// PRESERVED as the same cross-subdomain GET link to [`LOGOUT_URL`]. When no identity is known
 /// the avatar falls back to a static glyph so the chrome never fails to render.
 pub fn userbox(email: Option<&str>) -> String {
+    userbox_with_mobile_preferences(email, "")
+}
+
+fn userbox_with_mobile_preferences(email: Option<&str>, preferences: &str) -> String {
     // `avatar` is either escaped initials (identity known) or an inline SVG glyph (unknown).
     let (avatar, name, sub) = match email {
         Some(e) if !e.is_empty() => (esc(&initials(e)), esc(&local_part(e)), esc(e)),
@@ -390,16 +391,17 @@ pub fn userbox(email: Option<&str>) -> String {
         concat!(
             "<a class=\"iconbtn\" href=\"https://w33d.xyz\" title=\"All apps\" aria-label=\"All apps\">{grid}</a>",
             "<div class=\"usermenu\">",
-            "<button class=\"usermenu__btn\" type=\"button\" aria-haspopup=\"true\" aria-expanded=\"false\">",
+            "<button class=\"usermenu__btn\" type=\"button\" aria-label=\"Account and display options\">",
             "<span class=\"avatar\" aria-hidden=\"true\">{avatar}</span>",
             "<span class=\"usermenu__name\">{name}</span>{caret}",
             "</button>",
-            "<div class=\"usermenu__pop\" role=\"menu\">",
+            "<div class=\"usermenu__pop\">",
             "<div class=\"usermenu__head\"><span class=\"avatar avatar--lg\" aria-hidden=\"true\">{avatar}</span>",
             "<div><b>{name}</b><span>{sub}</span></div></div>",
-            "<a class=\"menuitem\" role=\"menuitem\" href=\"https://account.w33d.xyz\">{account}<span>Account</span></a>",
-            "<a class=\"menuitem\" role=\"menuitem\" href=\"https://w33d.xyz\">{grid}<span>All apps</span></a>",
-            "<a class=\"menuitem menuitem--danger\" role=\"menuitem\" href=\"{logout}\">{logout_ico}<span>Log out</span></a>",
+            "<div class=\"relay-usermenu__preferences\"><span>Display</span>{preferences}</div>",
+            "<a class=\"menuitem\" href=\"https://account.w33d.xyz\">{account}<span>Account</span></a>",
+            "<a class=\"menuitem\" href=\"https://w33d.xyz\">{grid}<span>All apps</span></a>",
+            "<a class=\"menuitem menuitem--danger\" href=\"{logout}\">{logout_ico}<span>Log out</span></a>",
             "</div>",
             "</div>",
         ),
@@ -408,6 +410,7 @@ pub fn userbox(email: Option<&str>) -> String {
         name = name,
         sub = sub,
         caret = ICON_CARET,
+        preferences = preferences,
         account = ICON_ACCOUNT,
         logout = LOGOUT_URL,
         logout_ico = ICON_LOGOUT,

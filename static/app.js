@@ -178,7 +178,7 @@
       refreshProviderWorkspace();
     } else {
       renderChannelState(row, form, wasEnabled, prevFailures); // roll back
-      toast(r.data.error || "Could not update the Provider.", "err");
+      toast(r.data.error || "Could not update the provider.", "err");
     }
   }
   async function handleTest(form) {
@@ -190,21 +190,21 @@
     setBusy(btn, false); if (btn) btn.textContent = label;
     if (r.ok) {
       renderHealth(row, r.data.passed, r.data.ms, r.data.error, r.data.checked_at);
-      toast(r.data.passed ? ("Provider verified · " + r.data.ms + " ms") : "Provider test failed", r.data.passed ? "ok" : "err");
+      toast(r.data.passed ? ("Provider ready · " + r.data.ms + " ms") : "Provider test failed", r.data.passed ? "ok" : "err");
       refreshProviderWorkspace();
     } else {
       toast(r.data.error || "Test could not run.", "err");
     }
   }
   async function handleDeleteChannel(form) {
-    if (!window.confirm("Delete this Provider? Traffic will fail over to the remaining Providers.")) return;
+    if (!window.confirm("Delete this provider? Traffic will fail over to the remaining providers.")) return;
     var row = form.closest("[data-channel-row]");
     var parent = row && row.parentNode, next = row && row.nextSibling;
     var action = form.action, csrf = csrfOf(form);
     if (row) row.remove(); // optimistic
     var r = await postJson(action, { csrf_token: csrf });
     if (r.ok) { toast("Provider deleted", "ok"); refreshProviderWorkspace(); }
-    else { if (parent && row) parent.insertBefore(row, next); toast(r.data.error || "Could not delete the Provider.", "err"); }
+    else { if (parent && row) parent.insertBefore(row, next); toast(r.data.error || "Could not delete the provider.", "err"); }
   }
   async function handleRevoke(form) {
     if (!window.confirm("Revoke this key? Clients using it will immediately get 401.")) return;
@@ -403,11 +403,28 @@
     var target = form.querySelector('[data-review="' + name + '"]');
     if (target) target.textContent = value || "—";
   }
+  function providerModelValues(value) {
+    var seen = Object.create(null);
+    return String(value || "").split(/[\n,]+/).map(function (model) {
+      return model.trim();
+    }).filter(function (model) {
+      if (!model || seen[model]) return false;
+      seen[model] = true;
+      return true;
+    }).slice(0, 500);
+  }
+  function providerModelSummary(value) {
+    var models = providerModelValues(value);
+    if (!models.length) return "Upstream default";
+    var preview = models.slice(0, 3).join(", ");
+    return models.length + (models.length === 1 ? " model · " : " models · ") +
+      preview + (models.length > 3 ? ", …" : "");
+  }
   function updateProviderReview(form) {
     setReviewValue(form, "name", onboardingValue(form, "name"));
     setReviewValue(form, "format", onboardingValue(form, "format") || "openai");
     setReviewValue(form, "base_url", onboardingValue(form, "base_url"));
-    setReviewValue(form, "models", onboardingValue(form, "models") || "Upstream default");
+    setReviewValue(form, "models", providerModelSummary(onboardingValue(form, "models")));
     setReviewValue(form, "group", onboardingValue(form, "group") || "Default pool");
     setReviewValue(form, "priority", onboardingValue(form, "priority") || "0");
     setReviewValue(form, "weight", onboardingValue(form, "weight") || "0");
@@ -421,7 +438,20 @@
     status.dataset.state = state;
     status.setAttribute("role", state === "error" ? "alert" : "status");
     status.setAttribute("aria-live", state === "error" ? "assertive" : "polite");
-    status.textContent = message;
+    var title = status.querySelector("[data-provider-preflight-title]");
+    var detail = status.querySelector("[data-provider-preflight-detail]");
+    if (!title || !detail) {
+      status.textContent = message;
+      return;
+    }
+    var labels = {
+      idle: "Preflight required",
+      busy: "Testing connection",
+      ok: "Preflight passed",
+      error: "Preflight failed",
+    };
+    title.textContent = labels[state] || "Preflight status";
+    detail.textContent = message;
   }
   function setProviderPublishAllowed(form, allowed) {
     var publish = form.querySelector('button[type="submit"][data-provider-publish]');
@@ -536,8 +566,8 @@
       toast(data.detail || data.error || "Provider verification failed.", "err");
       return;
     }
-    var details = data.detail || "Provider verified. It is ready to publish.";
-    if (!data.detail && data.ms != null) details = "Provider verified · " + data.ms + " ms. It is ready to publish.";
+    var details = data.detail || "The provider is ready to publish.";
+    if (!data.detail && data.ms != null) details = "Connection passed in " + data.ms + " ms. The provider is ready to publish.";
     var evidence = [];
     if (data.endpoint) evidence.push(data.endpoint);
     if (data.checked_at) evidence.push("checked " + data.checked_at);
@@ -567,7 +597,7 @@
     if (!text) return fallback || "";
     return text.length > 240 ? text.slice(0, 237) + "…" : text;
   }
-  function setProviderDiscoveryState(form, state, message) {
+  function setProviderDiscoveryState(form, state, message, detail) {
     var preview = form.querySelector("[data-provider-discovery]");
     var summary = form.querySelector("[data-provider-discovery-summary]");
     if (!preview || !summary) return;
@@ -576,7 +606,14 @@
     summary.setAttribute("role", state === "error" ? "alert" : "status");
     summary.setAttribute("aria-live", state === "error" ? "assertive" : "polite");
     summary.setAttribute("aria-atomic", "true");
-    summary.textContent = message;
+    var title = summary.querySelector("[data-provider-discovery-title]");
+    var meta = summary.querySelector("[data-provider-discovery-detail]");
+    if (!title || !meta) {
+      summary.textContent = detail ? message + " · " + detail : message;
+      return;
+    }
+    title.textContent = message;
+    meta.textContent = detail || "";
   }
   function clearProviderDiscoveryLists(form) {
     form.querySelectorAll("[data-provider-discovery-list]").forEach(function (list) {
@@ -638,6 +675,9 @@
     apply.setAttribute("aria-disabled", apply.disabled ? "true" : "false");
     apply.dataset.modelCount = String(count);
     apply.title = count > 500 ? "Select at most 500 models before applying." : "";
+    apply.textContent = count > 0
+      ? "Apply " + count + (count === 1 ? " model" : " models") + " to draft"
+      : "Apply selected models";
   }
   function providerDiscoveryDependsOn(target) {
     if (!target || target.dataset.providerDiscoveryModel != null) return false;
@@ -666,7 +706,7 @@
     clearProviderDiscoveryLists(form);
     updateProviderDiscoveryApply(form);
     setBusy(button, true);
-    setProviderDiscoveryState(form, "busy", "Discovering models from the configured Provider…");
+    setProviderDiscoveryState(form, "busy", "Discovering models", "Checking the configured provider endpoint.");
     var data = {}, response;
     try {
       response = await fetch(endpoint, {
@@ -701,7 +741,7 @@
     var complete = data.complete === true;
     var absentTitle = form.querySelector("[data-provider-discovery-absent-title]");
     var absentHint = form.querySelector("[data-provider-discovery-absent-hint]");
-    if (absentTitle) absentTitle.textContent = complete ? "Missing upstream" : "Not observed yet";
+    if (absentTitle) absentTitle.textContent = complete ? "Not returned" : "Not observed yet";
     if (absentHint) absentHint.textContent = complete
       ? "Kept for review and never removed automatically."
       : "This is a partial snapshot. Existing models stay selected because absence is not a deletion signal.";
@@ -718,18 +758,25 @@
       absentList.querySelectorAll('[data-provider-discovery-model="missing"]')
         .forEach(function (input) { input.dataset.providerDiscoveryModel = complete ? "missing" : "unobserved"; });
     }
-    var detail = discovered.length + " models discovered";
+    var detail = [];
     var adapter = providerDiscoveryText(data.adapter, "");
     var target = providerDiscoveryText(data.endpoint, "");
     var checkedAt = providerDiscoveryText(data.checked_at, "");
-    if (adapter) detail += " · " + adapter;
-    if (target) detail += " · " + target;
-    if (checkedAt) detail += " · checked " + checkedAt;
-    if (!complete) detail += " · partial snapshot; no deletion conclusions";
-    if (defaultAvailableCount < available.length) {
-      detail += " · " + (available.length - defaultAvailableCount) + " new models left unselected by the 500-model limit";
+    if (adapter) detail.push(adapter);
+    if (target) {
+      try { detail.push(new URL(target).host || target); } catch (e) { detail.push(target); }
     }
-    setProviderDiscoveryState(form, "ready", detail + ". Select models to apply, or keep editing manually.");
+    if (checkedAt) detail.push("checked " + checkedAt);
+    if (!complete) detail.push("partial result; existing models remain selected");
+    if (defaultAvailableCount < available.length) {
+      detail.push((available.length - defaultAvailableCount) + " models left unselected by the 500-model limit");
+    }
+    setProviderDiscoveryState(
+      form,
+      "ready",
+      discovered.length + (discovered.length === 1 ? " model found" : " models found"),
+      detail.join(" · ")
+    );
     updateProviderDiscoveryApply(form);
     toast("Provider models discovered.", "ok");
   }
@@ -739,13 +786,18 @@
     if (models.length > 500) {
       setProviderDiscoveryState(form, "error", "Select at most 500 models before applying this preview.");
       updateProviderDiscoveryApply(form);
-      toast("The Provider allowlist is limited to 500 models.", "err");
+      toast("The provider allowlist is limited to 500 models.", "err");
       return;
     }
-    setOnboardingField(form, "models", models.join(", "));
+    setOnboardingField(form, "models", models.join("\n"));
     invalidateProviderPreflight(form, form.dataset.providerPreflightValid === "true");
     updateProviderReview(form);
-    setProviderDiscoveryState(form, "ready", models.length + " selected models applied. Run preflight before publishing.");
+    setProviderDiscoveryState(
+      form,
+      "ready",
+      models.length + (models.length === 1 ? " model applied to draft" : " models applied to draft"),
+      "Run preflight before publishing."
+    );
     updateProviderDiscoveryApply(form);
     var modelsField = onboardingField(form, "models");
     if (modelsField) modelsField.focus();
@@ -883,7 +935,7 @@
     if (form.matches("[data-provider-onboarding]")) {
       if (form.dataset.providerPreflightValid !== "true") {
         e.preventDefault();
-        setPreflightStatus(form, "error", "Run a successful preflight before publishing this Provider.");
+        setPreflightStatus(form, "error", "Run a successful preflight before publishing this provider.");
         toast("Provider preflight is required before publishing.", "err");
         var preflight = form.querySelector("[data-provider-preflight]");
         if (preflight) {

@@ -182,17 +182,17 @@ pub async fn routing(
     let enabled_providers = channels.iter().filter(|channel| channel.enabled).count();
     let body = format!(
         r##"<header class="rl-pagehead">
-  <div><span class="eyebrow">OPERATOR CONTROL PLANE</span><h1>Routing policies</h1><p>Publish the model contract clients see, then bind it to Provider pools, access groups, and metered prices.</p></div>
-  <div class="rl-pagehead__meta"><span><b>{providers}</b> enabled Providers</span><span><b>{aliases_count}</b> aliases</span><span><b>{prices_count}</b> prices</span></div>
-  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/models">Preview catalog</a><a class="btn btn-primary" href="/admin/providers">Review Providers</a></div>
+  <div class="rl-pagehead__lead"><span class="eyebrow">Operations</span><h1>Routing policies</h1><p>Control the model names clients see, pricing, access groups, and provider failover.</p></div>
+  <div class="rl-pagehead__meta"><span><b>{providers}</b> enabled providers</span><span><b>{aliases_count}</b> aliases</span><span><b>{prices_count}</b> prices</span></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/models">Preview catalog</a><a class="btn btn-primary" href="/admin/providers">Review providers</a></div>
 </header>
 <section class="rl-route-map" aria-labelledby="policy-flow-title">
-  <div class="rl-route-map__head"><div><span class="eyebrow">POLICY ORDER</span><h2 id="policy-flow-title">Client model → alias → group → Provider</h2></div></div>
+  <div class="rl-route-map__head"><div><span class="eyebrow">Policy order</span><h2 id="policy-flow-title">Client model → alias → group → Provider</h2></div></div>
   <div class="rl-route-map__flow">
     <div class="rl-route-map__node"><small>Client contract</small><b>model</b><span>OpenAI-compatible name</span></div><span class="rl-route-map__edge" aria-hidden="true">→</span>
     <div class="rl-route-map__node"><small>Normalization</small><b>{aliases_count}</b><span>model aliases</span></div><span class="rl-route-map__edge" aria-hidden="true">→</span>
     <div class="rl-route-map__node"><small>Access &amp; cost</small><b>{ratios_count}</b><span>group multipliers</span></div><span class="rl-route-map__edge" aria-hidden="true">→</span>
-    <div class="rl-route-map__node"><small>Execution</small><b>{providers}</b><span>enabled Providers</span></div>
+    <div class="rl-route-map__node"><small>Execution</small><b>{providers}</b><span>enabled providers</span></div>
   </div>
 </section>
 {pricing}{ratios_aliases}"##,
@@ -576,7 +576,7 @@ impl ChannelForm {
         }
         let mut seen_models = HashSet::new();
         let mut model_list = Vec::new();
-        for model in self.models.split(',').map(str::trim) {
+        for model in self.models.split([',', '\n', '\r']).map(str::trim) {
             if model.is_empty() {
                 continue;
             }
@@ -1606,8 +1606,8 @@ async fn build_dashboard(
 
     format!(
         r##"<header class="rl-pagehead">
-  <div><span class="eyebrow">OPERATOR CONTROL PLANE</span><h1>Relay operations</h1><p>Estate-wide traffic, spend, Provider readiness, customer assets, credentials, and cache authority for {email}.</p></div>
-  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin/logs">Audit requests</a><a class="btn btn-primary" href="/admin/providers">Review Providers</a></div>
+  <div class="rl-pagehead__lead"><span class="eyebrow">Operations</span><h1>Relay operations</h1><p>Monitor traffic, spend, provider health, customer credits, credentials, and cache state.</p><span class="rl-pagehead__identity">Operator · {email}</span></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin/logs">Audit requests</a><a class="btn btn-primary" href="/admin/providers">Review providers</a></div>
 </header>
 {adminbar}{control_plane}{stat_grid}
 {usage_panel}
@@ -1654,10 +1654,10 @@ fn render_control_plane_cards(
         .count();
     format!(
         r##"<nav class="rl-control-grid" aria-label="Operator control-plane areas">
-  <a class="rl-control-card" href="/admin/providers"><span class="rl-control-card__icon" aria-hidden="true">P</span><span class="rl-control-card__meta"><small>TRAFFIC SUPPLY</small><h2>Providers</h2><p>{verified}/{enabled} verified routes</p></span><span class="rl-control-card__metric"><b>{configured}</b><span>configured</span></span></a>
-  <a class="rl-control-card" href="/admin/routing"><span class="rl-control-card__icon" aria-hidden="true">R</span><span class="rl-control-card__meta"><small>MODEL CONTRACT</small><h2>Routing &amp; pricing</h2><p>{aliases} aliases · {ratios} groups</p></span><span class="rl-control-card__metric"><b>{prices}</b><span>prices</span></span></a>
-  <a class="rl-control-card" href="/admin/logs"><span class="rl-control-card__icon" aria-hidden="true">L</span><span class="rl-control-card__meta"><small>REQUEST EVIDENCE</small><h2>Audit logs</h2><p>Filter by owner, key, model, status</p></span><span class="rl-control-card__metric"><b>{requests}</b><span>requests</span></span></a>
-  <a class="rl-control-card" href="#cache-admin"><span class="rl-control-card__icon" aria-hidden="true">C</span><span class="rl-control-card__meta"><small>SYSTEM</small><h2>Response cache</h2><p>Owner-scoped or global purge</p></span><span class="rl-control-card__metric"><b>{cache_size}</b><span>entries</span></span></a>
+  <a class="rl-control-card" href="/admin/providers"><span class="rl-control-card__icon" aria-hidden="true">P</span><span class="rl-control-card__meta"><small>Traffic supply</small><h2>Providers</h2><p>{verified}/{enabled} ready routes</p></span><span class="rl-control-card__metric"><b>{configured}</b><span>configured</span></span></a>
+  <a class="rl-control-card" href="/admin/routing"><span class="rl-control-card__icon" aria-hidden="true">R</span><span class="rl-control-card__meta"><small>Model contract</small><h2>Routing &amp; pricing</h2><p>{aliases} aliases · {ratios} groups</p></span><span class="rl-control-card__metric"><b>{prices}</b><span>prices</span></span></a>
+  <a class="rl-control-card" href="/admin/logs"><span class="rl-control-card__icon" aria-hidden="true">L</span><span class="rl-control-card__meta"><small>Request evidence</small><h2>Audit logs</h2><p>Filter by owner, key, model, or status</p></span><span class="rl-control-card__metric"><b>{requests}</b><span>requests</span></span></a>
+  <a class="rl-control-card" href="#cache-admin"><span class="rl-control-card__icon" aria-hidden="true">C</span><span class="rl-control-card__meta"><small>System</small><h2>Response cache</h2><p>Owner-scoped or global purge</p></span><span class="rl-control-card__metric"><b>{cache_size}</b><span>entries</span></span></a>
 </nav>"##,
         verified = verified,
         enabled = enabled,
@@ -1786,9 +1786,9 @@ fn render_providers_workspace(channels: &[Channel], csrf: &str) -> String {
     };
     format!(
         r##"<header class="rl-pagehead">
-  <div><span class="eyebrow">OPERATOR CONTROL PLANE</span><h1>Providers</h1><p>Connect upstream model services, verify credentials and latency, then publish them into priority and weighted failover pools.</p></div>
+  <div class="rl-pagehead__lead"><span class="eyebrow">Operations</span><h1>Providers</h1><p>Connect upstreams, verify their health, and control priority, traffic share, and failover.</p></div>
   <div class="rl-pagehead__meta"><span><b>{enabled}</b> enabled</span><span><b>{verified}</b> verified</span><span><b>{models}</b> routed models</span></div>
-  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin/routing">Routing policies</a><a class="btn btn-primary" href="/admin/providers/new">Connect Provider</a></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin/routing">Routing policies</a><a class="btn btn-primary" href="/admin/providers/new">Connect provider</a></div>
 </header>
 <section class="rl-health-banner {health_class}" role="status"><span class="rl-health-banner__pulse" aria-hidden="true"></span><div><strong>{health_title}</strong><span>{health_detail}</span></div><div class="rl-health-banner__metric"><b>{verified}/{enabled}</b><small>verified / enabled</small></div></section>
 <div class="rl-kpi-grid rl-provider-summary">
@@ -1817,9 +1817,9 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
     if channels.is_empty() {
         return r##"<div class="empty">
   <div class="empty__ico" aria-hidden="true"><svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h4l3 8 4-16 3 8h2"/></svg></div>
-  <h3>No channels yet</h3>
-  <p>Requests are served by the env-configured upstream (or the offline stub). Create a channel to route per model with priority tiers, weighted random balancing, retry, and auto-ban.</p>
-  <a class="btn btn-primary" href="/admin/providers/new">Connect your first Provider</a>
+  <h3>No providers connected</h3>
+  <p>Connect an upstream to route models with priority, traffic share, retry, and automatic failure handling.</p>
+  <a class="btn btn-primary" href="/admin/providers/new">Connect your first provider</a>
 </div>"##
             .to_string();
     }
@@ -1899,10 +1899,10 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
   <div class="rl-provider__endpoint"><span>Endpoint</span><code>{base_url}</code><small>credential {masked}</small></div>
   <div class="rl-provider__models"><span>Models</span><div>{model_chips}</div></div>
   <dl class="rl-provider__facts">
-    <div><dt>Adapter</dt><dd>{fmt}</dd></div>
+    <div><dt>API format</dt><dd>{fmt}</dd></div>
     <div><dt>Routing group</dt><dd>{group_label}</dd></div>
     <div><dt>Priority</dt><dd>{priority}</dd></div>
-    <div><dt>Weight</dt><dd>{weight}</dd></div>
+    <div><dt>Traffic weight</dt><dd>{weight}</dd></div>
   </dl>
   <div class="rl-provider__health" data-channel-health><span>Last verification</span><div>{last_test}</div></div>
   <footer class="rl-provider__actions">
@@ -1915,7 +1915,7 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
         <input type="hidden" name="csrf_token" value="{csrf}">
         <button class="btn btn-ghost btn-sm" type="submit" data-toggle-btn>{toggle_label}</button>
       </form>
-      <form class="inline-form" method="post" action="/admin/channels/{id}/delete" data-relay-delete onsubmit="return confirm('Delete this Provider? Traffic will fail over to the remaining Providers.');">
+      <form class="inline-form" method="post" action="/admin/channels/{id}/delete" data-relay-delete onsubmit="return confirm('Delete this provider? Traffic will fail over to the remaining providers.');">
         <input type="hidden" name="csrf_token" value="{csrf}">
         <button class="btn btn-danger btn-sm" type="submit">Delete</button>
       </form>
@@ -1950,32 +1950,32 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
 /// and the final POST still performs the authoritative server-side preflight.
 fn render_provider_onboarding(csrf: &str, first_provider: bool) -> String {
     let publish_boundary = if first_provider {
-        r#"<label class="check rl-onboarding__confirm"><input type="checkbox" name="confirm_channel_mode" value="on" required> I understand that publishing the first Provider activates channel mode and disables environment/stub fallback.</label>"#.to_string()
+        r#"<label class="check rl-onboarding__confirm"><input type="checkbox" name="confirm_channel_mode" value="on" required> I understand that publishing the first provider activates provider routing and disables environment/stub fallback.</label>"#.to_string()
     } else {
-        r#"<p>Existing channel mode remains active. Discovery is optional; this Provider joins the eligible pool only after the authoritative preflight passes.</p>"#.to_string()
+        r#"<p>Provider routing remains active. Discovery is optional; this provider joins the pool only after preflight passes.</p>"#.to_string()
     };
     format!(
         r##"<header class="rl-pagehead">
-  <div><span class="eyebrow">PROVIDER ONBOARDING</span><h1>Connect a Provider</h1><p>Configure the adapter, validate one allowlisted model, review the routing impact, then publish.</p></div>
+  <div class="rl-pagehead__lead"><span class="eyebrow">Provider setup</span><h1>Connect a Provider</h1><p>Connect an upstream, choose models, verify the route, and publish it.</p></div>
   <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin/providers">Cancel</a></div>
 </header>
 <section class="rl-onboarding" aria-labelledby="provider-onboarding-title">
   <div class="rl-onboarding__rail">
-    <span class="eyebrow">PUBLISH GATE</span>
-    <h2 id="provider-onboarding-title">Verified before routed</h2>
-    <p>Preflight is stateless. A failed test never creates a Provider row or changes channel mode.</p>
+    <span class="eyebrow">Publish gate</span>
+    <h2 id="provider-onboarding-title">Verify before routing</h2>
+    <p>A failed test never creates a provider or changes live routing.</p>
     <ol class="rl-onboarding__steps" aria-label="Provider onboarding progress">
-      <li data-onboarding-marker="1" aria-current="step"><span>01</span><b>Adapter</b><small>Choose protocol</small></li>
-      <li data-onboarding-marker="2"><span>02</span><b>Connection</b><small>Endpoint and credential</small></li>
+      <li data-onboarding-marker="1" aria-current="step"><span>01</span><b>API format</b><small>Choose protocol</small></li>
+      <li data-onboarding-marker="2"><span>02</span><b>Connection</b><small>Endpoint and API key</small></li>
       <li data-onboarding-marker="3"><span>03</span><b>Models &amp; policy</b><small>Allowlist and route</small></li>
       <li data-onboarding-marker="4"><span>04</span><b>Review</b><small>Preflight and publish</small></li>
     </ol>
-    <div class="rl-onboarding__assurance"><b>Secret boundary</b><span>The credential is never rendered into Review, logs, or audit detail.</span></div>
+    <div class="rl-onboarding__assurance"><b>Secret boundary</b><span>The provider API key never appears in Review, logs, or audit detail.</span></div>
   </div>
   <form class="rl-onboarding__form" method="post" action="/admin/channels" data-provider-onboarding data-preflight="/admin/providers/preflight.json" data-discover="/admin/providers/discover.json">
     <input type="hidden" name="csrf_token" value="{csrf}">
     <section class="rl-onboarding__panel" data-onboarding-step="1" aria-labelledby="step-adapter-title">
-      <span class="eyebrow">STEP 01</span><h2 id="step-adapter-title">Choose an adapter</h2><p class="muted">Relay translates one client contract into the Provider's native wire format.</p>
+      <span class="eyebrow">Step 1 of 4</span><h2 id="step-adapter-title">Choose an API format</h2><p class="muted">Relay translates client requests into the provider's API format.</p>
       <div class="rl-provider-templates">
         <button type="button" class="rl-provider-template" data-provider-template data-format="openai" data-base-url="https://api.openai.com"><span class="rl-provider-template__mark">O</span><b>OpenAI</b><small>OpenAI Chat Completions</small></button>
         <button type="button" class="rl-provider-template" data-provider-template data-format="claude" data-base-url="https://api.anthropic.com"><span class="rl-provider-template__mark">A</span><b>Anthropic</b><small>Claude Messages</small></button>
@@ -1985,47 +1985,47 @@ fn render_provider_onboarding(csrf: &str, first_provider: bool) -> String {
       <div class="rl-onboarding__actions"><span></span><button class="btn btn-primary" type="button" data-onboarding-next>Continue</button></div>
     </section>
     <section class="rl-onboarding__panel" data-onboarding-step="2" aria-labelledby="step-connection-title">
-      <span class="eyebrow">STEP 02</span><h2 id="step-connection-title">Connection and credential</h2>
+      <span class="eyebrow">Step 2 of 4</span><h2 id="step-connection-title">Connect the provider</h2>
       <div class="rl-onboarding__fields">
-        <div class="field"><label for="ch_name">Provider name</label><input type="text" id="ch_name" name="name" maxlength="100" placeholder="e.g. openai-production" autocomplete="off" required><p class="hint">A durable operator-facing identity, not a model name.</p></div>
-        <div class="field"><label for="ch_format">Adapter</label><select id="ch_format" name="format" required><option value="openai">OpenAI-compatible</option><option value="claude">Anthropic Claude</option><option value="gemini">Google Gemini</option></select></div>
-        <div class="field rl-onboarding__wide"><label for="ch_base_url">Base URL</label><input type="url" id="ch_base_url" name="base_url" placeholder="https://api.example.com" autocomplete="url" required><p class="hint">Public targets require HTTPS. Private targets require an explicit production allow-policy.</p></div>
-        <div class="field rl-onboarding__wide"><label for="ch_api_key">Credential</label><input type="password" id="ch_api_key" name="api_key" placeholder="API key or leave blank for an unauthenticated internal endpoint" autocomplete="new-password"><p class="hint">Stored only after Publish repeats a passing preflight. Existing storage remains compatibility plaintext until the credential-encryption release.</p></div>
+        <div class="field"><label for="ch_name">Provider name</label><input type="text" id="ch_name" name="name" maxlength="100" placeholder="e.g. openai-production" autocomplete="off" required><p class="hint">A stable name for operators, not a model name.</p></div>
+        <div class="field"><label for="ch_format">API format</label><select id="ch_format" name="format" required><option value="openai">OpenAI-compatible</option><option value="claude">Anthropic Claude</option><option value="gemini">Google Gemini</option></select></div>
+        <div class="field rl-onboarding__wide"><label for="ch_base_url">Base URL</label><input type="url" id="ch_base_url" name="base_url" placeholder="https://api.example.com" autocomplete="url" required><p class="hint">Use HTTPS for public endpoints. Private endpoints must be allowed by deployment policy.</p></div>
+        <div class="field rl-onboarding__wide"><label for="ch_api_key">Provider API key</label><input type="password" id="ch_api_key" name="api_key" placeholder="Leave blank only for an unauthenticated internal endpoint" autocomplete="new-password"><p class="hint">Saved only after a successful preflight. At-rest encryption is not enabled in this release.</p></div>
       </div>
       <div class="rl-onboarding__actions"><button class="btn btn-secondary" type="button" data-onboarding-back>Back</button><button class="btn btn-primary" type="button" data-onboarding-next>Continue</button></div>
     </section>
     <section class="rl-onboarding__panel" data-onboarding-step="3" aria-labelledby="step-policy-title">
-      <span class="eyebrow">STEP 03</span><h2 id="step-policy-title">Models and routing policy</h2>
+      <span class="eyebrow">Step 3 of 4</span><h2 id="step-policy-title">Models and routing policy</h2>
       <div class="rl-onboarding__fields">
-        <div class="field rl-onboarding__wide"><label for="ch_models">Client model allowlist</label><input type="text" id="ch_models" name="models" placeholder="model-a, model-b" autocomplete="off" required><p class="hint">Preflight uses the first model. Discovery only previews the upstream catalog; nothing is enabled until you explicitly Apply and Publish.</p><p><button class="btn btn-secondary btn-sm" type="button" data-provider-discover>Discover upstream models</button></p></div>
+        <div class="field rl-onboarding__wide"><label for="ch_models">Client model allowlist</label><textarea id="ch_models" name="models" rows="3" placeholder="model-a, model-b" required></textarea><p class="hint">Separate models with commas or new lines. Preflight tests the first model; discovery never publishes automatically.</p><p><button class="btn btn-secondary btn-sm" type="button" data-provider-discover>Discover upstream models</button></p></div>
         <div class="field rl-onboarding__wide"><label for="ch_mapping">Model mapping <span class="key-item__meta">(optional)</span></label><textarea id="ch_mapping" name="model_mapping" rows="3" placeholder="client-model=provider-model"></textarea></div>
         <div class="field"><label for="ch_group">Routing group</label><input type="text" id="ch_group" name="group" maxlength="64" placeholder="blank = default pool" autocomplete="off"></div>
-        <div class="field"><label for="ch_priority">Priority tier</label><input type="number" id="ch_priority" name="priority" value="0" step="1"></div>
-        <div class="field"><label for="ch_weight">Weight</label><input type="number" id="ch_weight" name="weight" value="100" min="0" step="1"></div>
-        <input type="hidden" name="enabled" value="on"><div class="field rl-onboarding__checks"><label class="check"><input type="checkbox" name="auto_ban" checked> Auto-disable after repeated failures</label><p class="hint">Publish means eligible immediately; use the inventory toggle to disable a published Provider later.</p></div>
+        <div class="field"><label for="ch_priority">Priority tier</label><input type="number" id="ch_priority" name="priority" value="0" step="1"><p class="hint">Higher numbers are tried first.</p></div>
+        <div class="field"><label for="ch_weight">Traffic weight</label><input type="number" id="ch_weight" name="weight" value="100" min="0" step="1"><p class="hint">Within one priority tier, higher values receive more traffic.</p></div>
+        <input type="hidden" name="enabled" value="on"><div class="field rl-onboarding__checks"><label class="check"><input type="checkbox" name="auto_ban" checked> Auto-disable after repeated failures</label><p class="hint">Publishing makes this provider eligible immediately. You can disable it later from the inventory.</p></div>
       </div>
       <div class="rl-provider-discovery" data-provider-discovery data-state="idle" hidden>
-        <p data-provider-discovery-summary role="status" aria-live="polite"></p>
+        <div class="rl-provider-discovery__summary" data-provider-discovery-summary role="status" aria-live="polite"><b data-provider-discovery-title>Ready to discover</b><span data-provider-discovery-detail>Fetch the provider catalog without changing the allowlist.</span></div>
         <div class="rl-provider-discovery__grid">
-          <section class="rl-provider-discovery__group" aria-labelledby="discovery-available"><h3 id="discovery-available">New upstream</h3><p class="hint">Discovered upstream and not currently allowlisted.</p><ul data-provider-discovery-list="available"></ul></section>
-          <section class="rl-provider-discovery__group" aria-labelledby="discovery-configured"><h3 id="discovery-configured">Configured &amp; present</h3><p class="hint">Already allowlisted and still visible upstream.</p><ul data-provider-discovery-list="configured"></ul></section>
-          <section class="rl-provider-discovery__group" aria-labelledby="discovery-missing"><h3 id="discovery-missing" data-provider-discovery-absent-title>Missing upstream</h3><p class="hint" data-provider-discovery-absent-hint>Kept for review and never removed automatically.</p><ul data-provider-discovery-list="missing"></ul></section>
+          <section class="rl-provider-discovery__group" aria-labelledby="discovery-available"><h3 id="discovery-available">Available to add</h3><p class="hint">Returned by the provider and not yet in the draft.</p><ul data-provider-discovery-list="available"></ul></section>
+          <section class="rl-provider-discovery__group" aria-labelledby="discovery-configured"><h3 id="discovery-configured">Configured</h3><p class="hint">Already in the draft and still returned by the provider.</p><ul data-provider-discovery-list="configured"></ul></section>
+          <section class="rl-provider-discovery__group" aria-labelledby="discovery-missing"><h3 id="discovery-missing" data-provider-discovery-absent-title>Not returned</h3><p class="hint" data-provider-discovery-absent-hint>Kept for review and never removed automatically.</p><ul data-provider-discovery-list="missing"></ul></section>
         </div>
         <div class="rl-provider-discovery__actions"><button class="btn btn-primary btn-sm" type="button" data-provider-discovery-apply disabled>Apply selected models</button></div>
       </div>
       <div class="rl-onboarding__actions"><button class="btn btn-secondary" type="button" data-onboarding-back>Back</button><button class="btn btn-primary" type="button" data-onboarding-next>Review</button></div>
     </section>
     <section class="rl-onboarding__panel" data-onboarding-step="4" aria-labelledby="step-review-title">
-      <span class="eyebrow">STEP 04</span><h2 id="step-review-title">Review, preflight, publish</h2><p class="muted">Preflight sends a fixed one-token request. Publish repeats it so stale browser state cannot enter the routing pool.</p>
+      <span class="eyebrow">Step 4 of 4</span><h2 id="step-review-title">Review, preflight, publish</h2><p class="muted">Preflight sends a fixed one-token request. Publish repeats the test before changing live routing.</p>
       <dl class="rl-onboarding__review">
-        <div><dt>Name</dt><dd data-review="name">—</dd></div><div><dt>Adapter</dt><dd data-review="format">—</dd></div>
+        <div><dt>Name</dt><dd data-review="name">—</dd></div><div><dt>API format</dt><dd data-review="format">—</dd></div>
         <div class="rl-onboarding__wide"><dt>Base URL</dt><dd><code data-review="base_url">—</code></dd></div>
-        <div><dt>Models</dt><dd data-review="models">—</dd></div><div><dt>Credential</dt><dd data-review="credential">not provided</dd></div>
-        <div><dt>Routing group</dt><dd data-review="group">default</dd></div><div><dt>Priority / weight</dt><dd><span data-review="priority">0</span> / <span data-review="weight">100</span></dd></div>
+        <div><dt>Models</dt><dd data-review="models">—</dd></div><div><dt>Provider API key</dt><dd data-review="credential">not provided</dd></div>
+        <div><dt>Routing group</dt><dd data-review="group">default</dd></div><div><dt>Priority / traffic weight</dt><dd><span data-review="priority">0</span> / <span data-review="weight">100</span></dd></div>
       </dl>
-      <div class="rl-preflight" data-provider-preflight-status role="status" aria-live="polite"><span class="rl-preflight__dot" aria-hidden="true"></span><div><b>Not tested</b><span>Run preflight before publishing this Provider.</span></div></div>
+      <div class="rl-preflight" data-provider-preflight-status role="status" aria-live="polite"><span class="rl-preflight__dot" aria-hidden="true"></span><div><b data-provider-preflight-title>Not tested</b><span data-provider-preflight-detail>Run preflight before publishing this provider.</span></div></div>
       <div class="rl-onboarding__impact"><b>Routing impact</b>{publish_boundary}</div>
-      <div class="rl-onboarding__actions"><button class="btn btn-secondary" type="button" data-onboarding-back>Back</button><span><button class="btn btn-secondary" type="button" data-provider-preflight>Run preflight</button> <button class="btn btn-primary" type="submit" data-provider-publish>Publish Provider</button></span></div>
+      <div class="rl-onboarding__actions"><button class="btn btn-secondary" type="button" data-onboarding-back>Back</button><span><button class="btn btn-secondary" type="button" data-provider-preflight>Run preflight</button> <button class="btn btn-primary" type="submit" data-provider-publish>Publish provider</button></span></div>
     </section>
   </form>
 </section>"##,
@@ -2037,17 +2037,17 @@ fn render_provider_onboarding(csrf: &str, first_provider: bool) -> String {
 /// The edit page body for one channel (same field set as create; blank key keeps the stored one).
 fn render_channel_edit(channel: &Channel, csrf: &str) -> String {
     format!(
-        r##"<div class="console__head">
-  <h1>Edit Provider</h1>
-  <p class="sub">{name} · <code>{id}</code> · created {created}. <a href="/admin/providers">Back to Providers</a>.</p>
-</div>
+        r##"<header class="rl-pagehead">
+  <div class="rl-pagehead__lead"><span class="eyebrow">Operations</span><h1>Edit Provider</h1><p>{name} · <code>{id}</code> · created {created}</p></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin/providers">Back to providers</a></div>
+</header>
 <section class="card">
   <div class="card__head"><h2>Provider settings</h2></div>
   <div class="card__body">
     <form method="post" action="/admin/channels/{id}">
       <input type="hidden" name="csrf_token" value="{csrf}">
       {fields}
-      <div class="actions"><button class="btn btn-primary" type="submit">Save Provider</button> <a class="btn btn-ghost" href="/admin/providers">Cancel</a></div>
+      <div class="actions"><button class="btn btn-primary" type="submit">Save provider</button> <a class="btn btn-ghost" href="/admin/providers">Cancel</a></div>
     </form>
   </div>
 </section>"##,
@@ -2102,20 +2102,21 @@ fn channel_form_fields(channel: Option<&Channel>) -> String {
             String::new(),
         ),
     };
+    let models = models.replace(',', "\n");
     let checked = |b: bool| if b { " checked" } else { "" };
     let sel = |f: crate::model::ChannelFormat| if f == format { " selected" } else { "" };
     let format_field = format!(
         r##"<div class="field">
-        <label for="ch_format">Upstream format</label>
+        <label for="ch_format">API format</label>
         <select id="ch_format" name="format">
           <option value="openai"{o}>OpenAI-compatible (default)</option>
           <option value="claude"{c}>Anthropic Claude (Messages)</option>
           <option value="gemini"{g}>Google Gemini (generateContent)</option>
         </select>
-        <p class="hint">Translate the outbound request to this upstream's native wire format. Claude/Gemini are text-first (no function-calling for Gemini).</p>
+        <p class="hint">Relay translates client requests into this provider's API format.</p>
       </div>
       <div class="field">
-        <label for="ch_group">Token group <span class="key-item__meta">(optional)</span></label>
+        <label for="ch_group">Routing group <span class="key-item__meta">(optional)</span></label>
         <input type="text" id="ch_group" name="group" maxlength="64" value="{group}" placeholder="blank = default pool" autocomplete="off">
         <p class="hint">Only keys in this group route here. Blank = any key.</p>
       </div>"##,
@@ -2126,7 +2127,7 @@ fn channel_form_fields(channel: Option<&Channel>) -> String {
     );
     format!(
         r##"<div class="field">
-        <label for="ch_name">Name</label>
+        <label for="ch_name">Provider name</label>
         <input type="text" id="ch_name" name="name" maxlength="100" value="{name}" placeholder="e.g. openai-primary" autocomplete="off" required>
       </div>
       <div class="field">
@@ -2134,14 +2135,14 @@ fn channel_form_fields(channel: Option<&Channel>) -> String {
         <input type="url" id="ch_base_url" name="base_url" value="{base_url}" placeholder="https://api.openai.com" autocomplete="off" required>
       </div>
       <div class="field">
-        <label for="ch_api_key">API key</label>
+        <label for="ch_api_key">Provider API key</label>
         <input type="password" id="ch_api_key" name="api_key" value="" placeholder="sk-…" autocomplete="off">
         <p class="hint">{key_hint}</p>
       </div>
       <div class="field">
-        <label for="ch_models">Models</label>
-        <input type="text" id="ch_models" name="models" value="{models}" placeholder="gpt-4o,gpt-4o-mini" autocomplete="off">
-        <p class="hint">Comma-separated model names this channel serves.</p>
+        <label for="ch_models">Client model allowlist</label>
+        <textarea id="ch_models" name="models" rows="4" placeholder="gpt-4o&#10;gpt-4o-mini">{models}</textarea>
+        <p class="hint">Use one model per line. Commas are also accepted.</p>
       </div>
       <div class="field">
         <label for="ch_model_mapping">Model mapping</label>
@@ -2151,19 +2152,19 @@ fn channel_form_fields(channel: Option<&Channel>) -> String {
       <div class="field">
         <label for="ch_priority">Priority</label>
         <input type="number" id="ch_priority" name="priority" step="1" value="{priority}" autocomplete="off">
-        <p class="hint">Higher tiers serve first; lower tiers are failover.</p>
+        <p class="hint">Higher numbers are tried first.</p>
       </div>
       <div class="field">
-        <label for="ch_weight">Weight</label>
+        <label for="ch_weight">Traffic weight</label>
         <input type="number" id="ch_weight" name="weight" min="0" step="1" value="{weight}" autocomplete="off">
-        <p class="hint">Weighted-random share within a tier.</p>
+        <p class="hint">Within one priority tier, higher values receive more traffic.</p>
       </div>
       <div class="field">
         <label><input type="checkbox" name="enabled"{enabled_checked}> Enabled</label>
       </div>
       {format_field}
       <div class="field">
-        <label><input type="checkbox" name="auto_ban"{auto_ban_checked}> Auto-ban after 3 consecutive failures</label>
+        <label><input type="checkbox" name="auto_ban"{auto_ban_checked}> Automatically disable after 3 failed checks</label>
       </div>"##,
         name = name,
         base_url = base_url,
@@ -2475,6 +2476,10 @@ mod onboarding_tests {
     fn onboarding_validation_is_strict_and_normalizes_the_model_allowlist() {
         let edits = form().validated().unwrap();
         assert_eq!(edits.models, "model-a,model-b");
+
+        let mut multiline = form();
+        multiline.models = "model-a\nmodel-b\r\nmodel-a".to_string();
+        assert_eq!(multiline.validated().unwrap().models, "model-a,model-b");
 
         let mut invalid = form();
         invalid.base_url = "https://user:password@api.example.com".to_string();

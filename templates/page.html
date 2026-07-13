@@ -7,7 +7,7 @@
   <title>{{TITLE}} · Relay · HOLDFAST</title>
   <style>{{CSS}}</style>
 </head>
-<body class="page-console">
+<body class="page-console relay-ui-v4">
   <a class="skip-link" href="#relay-main">Skip to content</a>
   <div class="relay-shell">
     <aside class="relay-rail" aria-label="Relay product navigation">
@@ -16,13 +16,6 @@
         <span class="appbar__name"><b>Relay</b><span>AI Gateway</span></span>
       </a>
       <nav class="appbar__nav relay-rail__nav" aria-label="Relay sections">{{NAV}}</nav>
-      <section class="relay-rail__traffic" aria-label="Gateway routing path">
-        <div class="relay-rail__traffic-head"><span class="relay-path-dot" aria-hidden="true"></span><span>Traffic path</span></div>
-        <div class="relay-rail__pipeline" aria-hidden="true">
-          <span>Request</span><i></i><span>Model</span><i></i><span>Provider</span>
-        </div>
-        <p>OpenAI-compatible edge with policy-aware routing.</p>
-      </section>
       <a class="relay-rail__all" href="https://w33d.xyz">HOLDFAST products <span aria-hidden="true">↗</span></a>
     </aside>
 
@@ -30,17 +23,11 @@
       <header class="appbar relay-contextbar">
         <a class="relay-contextbar__mobile-brand" href="/" aria-label="Relay overview">
           <span class="app-tile" style="--app:var(--brand);--app-soft:var(--brand-soft)" aria-hidden="true">{{ICON}}</span>
-          <b>Relay</b>
+          <span class="relay-contextbar__mobile-title"><b>Relay</b><small>{{CONTEXT}}</small></span>
         </a>
-        <div class="relay-contextbar__scope">
-          <span>{{WORKSPACE}}</span>
-          <strong>{{CONTEXT}}</strong>
-        </div>
-        <div class="relay-contextbar__route" aria-label="Data plane path: request to model to provider">
-          <span>Request</span><i aria-hidden="true"></i><span>Model</span><i aria-hidden="true"></i><span>Provider</span>
-          <b><span class="relay-path-dot" aria-hidden="true"></span>Data plane</b>
-        </div>
+        <div class="relay-contextbar__scope" aria-label="Current location"><span>{{WORKSPACE}}</span><i aria-hidden="true">/</i><strong>{{CONTEXT}}</strong></div>
         <span class="appbar__spacer"></span>
+        <div class="relay-contextbar__preferences">{{PREFERENCES}}</div>
         <div class="appbar__right">{{USERBOX}}</div>
       </header>
 

@@ -884,10 +884,10 @@ pub fn render_ratios_aliases(ratios: &[GroupRatio], aliases: &[ModelAlias], csrf
 fn render_codes_reveal(codes: &[String], amount: i64) -> String {
     let list = codes.iter().map(|c| esc(c)).collect::<Vec<_>>().join("\n");
     format!(
-        r##"<div class="console__head">
-  <h1>Redemption codes</h1>
-  <p class="sub">{n} codes of {amount} each — copy them now, they will NOT be shown again. <a href="/admin">Back to admin</a>.</p>
-</div>
+        r##"<header class="rl-pagehead">
+  <div class="rl-pagehead__lead"><span class="eyebrow">Operations</span><h1>Redemption codes</h1><p>{n} codes of {amount} each. Copy them now; they will not be shown again.</p></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin">Back to operations</a></div>
+</header>
 <section class="card">
   <div class="card__head"><h2>Copy &amp; export</h2></div>
   <div class="card__body">
@@ -979,10 +979,10 @@ fn render_logs_page(
     };
 
     format!(
-        r##"<div class="console__head">
-  <h1>Request logs</h1>
-  <p class="sub">Every served request across all owners (no prompt text). <a href="/admin">Back to admin</a>.</p>
-</div>
+        r##"<header class="rl-pagehead">
+  <div class="rl-pagehead__lead"><span class="eyebrow">Operations</span><h1>Request logs</h1><p>Review request metadata across all workspaces. Prompt and response content is never stored.</p></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin">Back to operations</a></div>
+</header>
 <section class="card">
   <div class="card__head"><h2>Filter</h2></div>
   <div class="card__body">
