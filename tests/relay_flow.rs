@@ -3,12 +3,109 @@
 //! Exercises the public `/v1` gateway: bearer-key auth, the offline stub completion, the response
 //! cache (a repeated identical prompt returns the byte-identical cached body), and `/v1/models`.
 
+use async_trait::async_trait;
 use axum::body::{to_bytes, Body};
 use axum::http::{Request, StatusCode};
 use relay::auth;
-use relay::model::{ApiKey, ModelPrice};
+use relay::model::{
+    ApiKey, CacheEntry, Channel, DailyCost, DailyModelUsage, DailyUsage, GroupRatio, KeyUsage,
+    LogEntry, LogFilter, ModelAlias, ModelPrice, ModelUsage, OwnerUsage, PeriodUsage, Redemption,
+    RequestLog, RequestStats, UserCredit,
+};
+use relay::store::{Store, StoreError};
 use relay::{app, build_dev_state, now_secs, AppState};
+use std::sync::Arc;
 use tower::ServiceExt;
+
+/// Store decorator used by the topology fail-closed regression. Every operation delegates to the
+/// real in-memory Store except `list_channels`, which simulates the narrow failure this test needs.
+/// Keeping auth, limits, aliases, cache, and logging functional proves the request reaches the
+/// Provider-topology boundary rather than failing earlier for an unrelated reason.
+struct FailingChannelListStore {
+    inner: Arc<dyn Store>,
+}
+
+macro_rules! impl_failing_channel_list_store {
+    ($(async fn $name:ident($($arg:ident: $ty:ty),*) -> $ret:ty;)*) => {
+        #[async_trait]
+        impl Store for FailingChannelListStore {
+            $(
+                async fn $name(&self, $($arg: $ty),*) -> $ret {
+                    self.inner.$name($($arg),*).await
+                }
+            )*
+
+            async fn list_channels(&self) -> Result<Vec<Channel>, StoreError> {
+                Err(StoreError::Backend(
+                    "injected channel topology outage".to_string(),
+                ))
+            }
+        }
+    };
+}
+
+impl_failing_channel_list_store! {
+    async fn create_api_key(key: &ApiKey) -> Result<(), StoreError>;
+    async fn upsert_api_key(key: &ApiKey) -> Result<(), StoreError>;
+    async fn list_api_keys(owner_sub: &str) -> Result<Vec<ApiKey>, StoreError>;
+    async fn list_all_api_keys() -> Result<Vec<ApiKey>, StoreError>;
+    async fn find_api_key_by_id(id: &str) -> Result<Option<ApiKey>, StoreError>;
+    async fn find_api_key_by_hash(key_hash: &str) -> Result<Option<ApiKey>, StoreError>;
+    async fn revoke_api_key(id: &str, owner_sub: &str, revoked_at: i64) -> Result<bool, StoreError>;
+    async fn set_api_key_budget(id: &str, owner_sub: &str, budget_tokens: i64, budget_usd: f64) -> Result<bool, StoreError>;
+    async fn set_api_key_group(id: &str, owner_sub: &str, group: &str) -> Result<bool, StoreError>;
+    async fn insert_request_log(entry: &RequestLog) -> Result<(), StoreError>;
+    async fn list_request_log(owner_sub: &str) -> Result<Vec<RequestLog>, StoreError>;
+    async fn request_stats(owner_sub: &str) -> Result<RequestStats, StoreError>;
+    async fn usage_by_key(owner_sub: &str) -> Result<Vec<KeyUsage>, StoreError>;
+    async fn usage_all_keys() -> Result<Vec<KeyUsage>, StoreError>;
+    async fn request_stats_all() -> Result<RequestStats, StoreError>;
+    async fn usage_since(api_key_id: &str, since: i64) -> Result<PeriodUsage, StoreError>;
+    async fn usage_by_key_since(since: i64) -> Result<Vec<KeyUsage>, StoreError>;
+    async fn usage_by_model_since(since: i64) -> Result<Vec<ModelUsage>, StoreError>;
+    async fn daily_cost_since(since: i64) -> Result<Vec<DailyCost>, StoreError>;
+    async fn daily_usage_since(since: i64, owner_sub: Option<&str>) -> Result<Vec<DailyUsage>, StoreError>;
+    async fn daily_model_usage_since(since: i64, owner_sub: Option<&str>) -> Result<Vec<DailyModelUsage>, StoreError>;
+    async fn usage_for_key_since(api_key_id: &str, since: i64) -> Result<KeyUsage, StoreError>;
+    async fn list_model_prices() -> Result<Vec<ModelPrice>, StoreError>;
+    async fn find_model_price(model: &str) -> Result<Option<ModelPrice>, StoreError>;
+    async fn upsert_model_price(price: &ModelPrice) -> Result<(), StoreError>;
+    async fn delete_model_price(model: &str) -> Result<bool, StoreError>;
+    async fn find_user_credit(owner_sub: &str) -> Result<Option<UserCredit>, StoreError>;
+    async fn list_user_credits() -> Result<Vec<UserCredit>, StoreError>;
+    async fn adjust_user_credit(owner_sub: &str, delta_micro: i64, updated_at: i64) -> Result<i64, StoreError>;
+    async fn deduct_user_credit(owner_sub: &str, amount_micro: i64, updated_at: i64) -> Result<(), StoreError>;
+    async fn decrement_token_quota(id: &str, amount_micro: i64) -> Result<(), StoreError>;
+    async fn create_redemption(r: &Redemption) -> Result<(), StoreError>;
+    async fn list_redemptions() -> Result<Vec<Redemption>, StoreError>;
+    async fn disable_redemption(code: &str) -> Result<bool, StoreError>;
+    async fn redeem_code(code: &str, redeemer_sub: &str, now: i64) -> Result<Option<i64>, StoreError>;
+    async fn list_group_ratios() -> Result<Vec<GroupRatio>, StoreError>;
+    async fn find_group_ratio(group_name: &str) -> Result<Option<i64>, StoreError>;
+    async fn upsert_group_ratio(ratio: &GroupRatio) -> Result<(), StoreError>;
+    async fn delete_group_ratio(group_name: &str) -> Result<bool, StoreError>;
+    async fn list_model_aliases() -> Result<Vec<ModelAlias>, StoreError>;
+    async fn find_model_alias(alias: &str) -> Result<Option<String>, StoreError>;
+    async fn upsert_model_alias(alias: &ModelAlias) -> Result<(), StoreError>;
+    async fn delete_model_alias(alias: &str) -> Result<bool, StoreError>;
+    async fn usage_by_owner_since(since: i64) -> Result<Vec<OwnerUsage>, StoreError>;
+    async fn query_logs(filter: &LogFilter) -> Result<Vec<LogEntry>, StoreError>;
+    async fn get_cache(prompt_hash: &str) -> Result<Option<CacheEntry>, StoreError>;
+    async fn put_cache(entry: &CacheEntry) -> Result<(), StoreError>;
+    async fn delete_cache(prompt_hash: &str) -> Result<(), StoreError>;
+    async fn cache_size() -> Result<i64, StoreError>;
+    async fn clear_cache_all() -> Result<u64, StoreError>;
+    async fn clear_cache_by_owner(owner_sub: &str) -> Result<u64, StoreError>;
+    async fn find_channel(id: &str) -> Result<Option<Channel>, StoreError>;
+    async fn create_channel(channel: &Channel) -> Result<(), StoreError>;
+    async fn update_channel(channel: &Channel) -> Result<bool, StoreError>;
+    async fn delete_channel(id: &str) -> Result<bool, StoreError>;
+    async fn set_channel_enabled(id: &str, enabled: bool) -> Result<bool, StoreError>;
+    async fn record_channel_success(id: &str) -> Result<(), StoreError>;
+    async fn record_channel_failure(id: &str, error: &str) -> Result<i64, StoreError>;
+    async fn set_channel_cooldown(id: &str, until: i64) -> Result<(), StoreError>;
+    async fn record_channel_test(id: &str, ms: i64, error: &str) -> Result<(), StoreError>;
+}
 
 /// Seed an active API key into the dev store and return its plaintext secret.
 async fn seed_key(state: &AppState) -> String {
@@ -71,6 +168,90 @@ async fn chat_completions_requires_a_key() {
             .unwrap(),
         "Bearer"
     );
+}
+
+#[tokio::test]
+async fn channel_store_outage_fails_closed_across_every_provider_data_path() {
+    let mut state = build_dev_state();
+    let secret = seed_key(&state).await;
+    let chat_payload = r#"{"model":"relay-stub","messages":[{"role":"user","content":"topology outage regression"}]}"#;
+
+    // Warm the response cache through a genuinely empty channel list. The same request must still
+    // fail once topology becomes unavailable; a cache hit is not authority to bypass channel mode.
+    let warm = Request::post("/v1/chat/completions")
+        .header("content-type", "application/json")
+        .header("authorization", format!("Bearer {secret}"))
+        .body(Body::from(chat_payload))
+        .unwrap();
+    let warm_response = app(state.clone()).oneshot(warm).await.unwrap();
+    assert_eq!(warm_response.status(), StatusCode::OK);
+
+    let healthy_store = Arc::clone(&state.store);
+    state.store = Arc::new(FailingChannelListStore {
+        inner: healthy_store,
+    });
+    let router = app(state);
+
+    let requests = vec![
+        (
+            "chat (including a pre-existing cache entry)",
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {secret}"))
+                .body(Body::from(chat_payload))
+                .unwrap(),
+        ),
+        (
+            "stream",
+            Request::post("/v1/chat/completions")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {secret}"))
+                .body(Body::from(
+                    r#"{"model":"relay-stub","stream":true,"messages":[{"role":"user","content":"do not stream a fallback"}]}"#,
+                ))
+                .unwrap(),
+        ),
+        (
+            "embeddings",
+            Request::post("/v1/embeddings")
+                .header("content-type", "application/json")
+                .header("authorization", format!("Bearer {secret}"))
+                .body(Body::from(
+                    r#"{"model":"relay-embed","input":"do not embed with a fallback"}"#,
+                ))
+                .unwrap(),
+        ),
+        (
+            "models",
+            Request::get("/v1/models")
+                .header("authorization", format!("Bearer {secret}"))
+                .body(Body::empty())
+                .unwrap(),
+        ),
+    ];
+
+    for (surface, request) in requests {
+        let response = router.clone().oneshot(request).await.unwrap();
+        assert_eq!(
+            response.status(),
+            StatusCode::SERVICE_UNAVAILABLE,
+            "{surface} must fail closed when Provider topology cannot be loaded"
+        );
+        let body = body_string(response).await;
+        let json: serde_json::Value = serde_json::from_str(&body).unwrap();
+        assert_eq!(json["error"]["type"], "service_unavailable", "{surface}");
+        assert!(
+            json["error"]["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("Provider routing is temporarily unavailable"),
+            "{surface} must return an actionable availability error: {body}"
+        );
+        assert!(
+            !body.contains("relay-stub") && !body.contains("embedding"),
+            "{surface} must not leak a fallback response: {body}"
+        );
+    }
 }
 
 #[tokio::test]

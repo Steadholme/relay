@@ -437,6 +437,35 @@ impl Channel {
         }
     }
 
+    /// Provider model-catalog endpoint derived from the configured base URL. OpenAI-compatible
+    /// and Anthropic providers expose `data[].id` from `/v1/models`; Gemini exposes
+    /// `models[].name` from `/v1beta/models`.
+    pub fn models_url(&self) -> String {
+        let base = self.base_url.trim_end_matches('/');
+        if base.ends_with("/models") {
+            return base.to_string();
+        }
+        if self.channel_format() == ChannelFormat::Gemini {
+            if let Some((root, _)) = base.split_once("/models/") {
+                return format!("{root}/models");
+            }
+            if base.ends_with("/v1beta") || base.ends_with("/v1") {
+                return format!("{base}/models");
+            }
+            return format!("{base}/v1beta/models");
+        }
+        for suffix in ["/chat/completions", "/messages", "/embeddings"] {
+            if let Some(root) = base.strip_suffix(suffix) {
+                return format!("{root}/models");
+            }
+        }
+        if base.ends_with("/v1") {
+            format!("{base}/models")
+        } else {
+            format!("{base}/v1/models")
+        }
+    }
+
     /// This channel's Google Gemini `generateContent` endpoint for `model`. `stream` selects
     /// `streamGenerateContent?alt=sse`. A base already carrying `:generateContent` is respected.
     pub fn gemini_url(&self, model: &str, stream: bool) -> String {
@@ -709,6 +738,9 @@ mod channel_tests {
         c.format = "Claude".to_string();
         assert_eq!(c.channel_format(), ChannelFormat::Claude);
         assert_eq!(c.claude_url(), "https://api.anthropic.com/v1/messages");
+        assert_eq!(c.models_url(), "https://api.anthropic.com/v1/models");
+        c.base_url = "https://api.anthropic.com/v1/messages".to_string();
+        assert_eq!(c.models_url(), "https://api.anthropic.com/v1/models");
         assert_eq!(
             channel("m", "", "https://gw/v1beta").gemini_url("gemini-2", false),
             "https://gw/v1beta/models/gemini-2:generateContent"
@@ -717,6 +749,12 @@ mod channel_tests {
             channel("m", "", "https://gw").gemini_url("gemini-2", true),
             "https://gw/v1beta/models/gemini-2:streamGenerateContent?alt=sse"
         );
+        let mut gemini = channel("m", "", "https://gw");
+        gemini.format = "gemini".to_string();
+        assert_eq!(gemini.models_url(), "https://gw/v1beta/models");
+        gemini.base_url =
+            "https://gw/v1beta/models/gemini-2:generateContent".to_string();
+        assert_eq!(gemini.models_url(), "https://gw/v1beta/models");
         // Group gate: empty on either side is the default pool; two non-empty must match.
         let mut g = channel("m", "", "http://x");
         assert!(g.serves_group("")); // empty key => any

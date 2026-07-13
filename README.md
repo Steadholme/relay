@@ -18,10 +18,13 @@ Relay lives at `ai.w33d.xyz`, split at the Sluice gateway:
   (`auth=sso` plus `admins` or `infra-admins`). Provider health is based on recorded probes rather
   than a decorative “online” label. All mutations keep SSR forms, CSRF, authorization, and audit.
 - `/admin/providers/new` — guided Provider onboarding. The enhanced four-step flow keeps the
-  credential inside the browser form, performs a stateless preflight, and only enables Publish
-  after a pass. The final POST repeats the real one-token probe before writing a Provider row;
-  failed preflight never activates channel mode. No-JavaScript renders the same fields as one
-  ordinary form and relies on the same server-side publish gate.
+  credential inside the browser form, discovers a bounded upstream model catalog with an explicit
+  Added / Configured / Missing preview, performs a stateless preflight, and only enables Publish
+  after a pass. Discovery only changes the browser draft after an operator applies a selection;
+  partial catalogs preserve unobserved configured models, and missing models are never
+  auto-deleted. The final POST repeats the real one-token probe before
+  writing a Provider row; failed discovery/preflight never activates channel mode. No-JavaScript
+  keeps manual model entry as one ordinary form and relies on the same server-side publish gate.
 - `/v1/` — **OpenAI-compatible gateway** (`auth=public` at the gateway). Relay does its OWN bearer
   auth here: `Authorization: Bearer <relay key>`, verified by SHA-256 against `api_keys.key_hash`.
 
@@ -43,6 +46,7 @@ outside browser SSO; the former is a liveness probe and the latter authenticates
 | GET    | `/admin/providers`       | signed sso + admin | Provider inventory, health, and onboarding. |
 | GET    | `/admin/providers/new`   | signed sso + admin | Adapter → connection → policy → review workflow. |
 | POST   | `/admin/providers/preflight.json` | signed sso + admin + CSRF | Stateless Provider connectivity and credential check. |
+| POST   | `/admin/providers/discover.json` | signed sso + admin + CSRF | Stateless, bounded upstream model catalog and draft diff. |
 | GET    | `/admin/routing`         | signed sso + admin | Aliases, groups, and model pricing. |
 | GET    | `/admin/logs`            | signed sso + admin | Estate-wide request audit view. |
 | POST   | `/v1/chat/completions`   | relay bearer key| Audited + cached + rate-limited completion. |

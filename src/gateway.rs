@@ -7,9 +7,11 @@
 //! by synthesizing a deterministic answer EXTRACTIVELY from the conversation so the estate
 //! (Grimoire et al.) stays fully functional offline.
 
+use std::collections::BTreeSet;
 use std::net::{IpAddr, SocketAddr};
 use std::time::Duration;
 
+use futures_util::StreamExt;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use sha2::{Digest, Sha256};
@@ -109,7 +111,21 @@ impl GatewayError {
             ),
             GatewayError::Upstream(detail) => {
                 let lower = detail.to_ascii_lowercase();
-                if lower.contains("timed out") || lower.contains("timeout") {
+                if lower.contains("model catalog exceeds") {
+                    (
+                        "catalog_too_large",
+                        "The Provider model catalog exceeded Relay's safe response limit."
+                            .to_string(),
+                    )
+                } else if lower.contains("model catalog")
+                    || lower.contains("invalid upstream json")
+                {
+                    (
+                        "invalid_catalog",
+                        "Relay could not parse a safe model catalog from this Provider."
+                            .to_string(),
+                    )
+                } else if lower.contains("timed out") || lower.contains("timeout") {
                     (
                         "connection_timeout",
                         "The Provider did not answer before the connection timeout.".to_string(),
@@ -308,6 +324,177 @@ fn is_private_address(ip: IpAddr) -> bool {
                 })
         }
     }
+}
+
+const MAX_PROVIDER_MODEL_CATALOG_BYTES: usize = 1_048_576;
+const MAX_PROVIDER_MODELS: usize = 500;
+const MAX_PROVIDER_MODEL_ID_BYTES: usize = 200;
+
+/// A bounded, normalized snapshot of one Provider's upstream model catalog. Discovery is
+/// stateless: the caller decides whether any model should enter a browser draft or persisted
+/// allowlist.
+pub struct ProviderModelCatalog {
+    pub endpoint: String,
+    pub models: Vec<String>,
+    /// False when the Provider advertises another page or the bounded first page reaches Relay's
+    /// item limit. Callers must not treat absent models as deleted from a partial snapshot.
+    pub complete: bool,
+}
+
+/// Discover a Provider's models through the same pinned, no-redirect egress boundary used by
+/// preflight. Response bytes and model counts are bounded before parsing or returning to the UI.
+pub async fn discover_provider_models(
+    channel: &crate::model::Channel,
+) -> Result<ProviderModelCatalog, GatewayError> {
+    let client = build_provider_probe_client(&channel.base_url)
+        .await
+        .map_err(GatewayError::Upstream)?;
+    discover_provider_models_with_client(&client, channel).await
+}
+
+pub async fn discover_provider_models_with_client(
+    client: &reqwest::Client,
+    channel: &crate::model::Channel,
+) -> Result<ProviderModelCatalog, GatewayError> {
+    let mut endpoint = channel.models_url();
+    if channel.channel_format() == crate::model::ChannelFormat::Gemini {
+        endpoint.push_str(&format!("?pageSize={MAX_PROVIDER_MODELS}"));
+    }
+    let mut request = client
+        .get(&endpoint)
+        .header(reqwest::header::ACCEPT, "application/json");
+    if !channel.api_key.is_empty() {
+        request = match channel.channel_format() {
+            crate::model::ChannelFormat::OpenAI => request.bearer_auth(&channel.api_key),
+            crate::model::ChannelFormat::Claude => request
+                .header("x-api-key", &channel.api_key)
+                .header("anthropic-version", "2023-06-01"),
+            crate::model::ChannelFormat::Gemini => {
+                request.header("x-goog-api-key", &channel.api_key)
+            }
+        };
+    }
+    let response = request
+        .send()
+        .await
+        .map_err(|error| GatewayError::Upstream(error.to_string()))?;
+    let status = response.status();
+    if response
+        .content_length()
+        .is_some_and(|length| length > MAX_PROVIDER_MODEL_CATALOG_BYTES as u64)
+    {
+        return Err(GatewayError::Upstream(
+            "Provider model catalog exceeds the safe response limit.".to_string(),
+        ));
+    }
+    let mut body = Vec::new();
+    let mut stream = response.bytes_stream();
+    while let Some(chunk) = stream.next().await {
+        let chunk = chunk.map_err(|error| GatewayError::Upstream(error.to_string()))?;
+        if body.len().saturating_add(chunk.len()) > MAX_PROVIDER_MODEL_CATALOG_BYTES {
+            return Err(GatewayError::Upstream(
+                "Provider model catalog exceeds the safe response limit.".to_string(),
+            ));
+        }
+        body.extend_from_slice(&chunk);
+    }
+    if !status.is_success() {
+        return Err(GatewayError::Status {
+            status: status.as_u16(),
+            detail: String::from_utf8_lossy(&body).chars().take(200).collect(),
+        });
+    }
+    let value: serde_json::Value = serde_json::from_slice(&body).map_err(|_| {
+        GatewayError::Upstream("Provider model catalog contained invalid JSON.".to_string())
+    })?;
+    let (models, complete) = parse_provider_model_catalog(channel.channel_format(), &value)?;
+    Ok(ProviderModelCatalog {
+        endpoint,
+        models,
+        complete,
+    })
+}
+
+fn parse_provider_model_catalog(
+    format: crate::model::ChannelFormat,
+    value: &serde_json::Value,
+) -> Result<(Vec<String>, bool), GatewayError> {
+    let (entries, source_count) = match format {
+        crate::model::ChannelFormat::OpenAI | crate::model::ChannelFormat::Claude => value
+            .get("data")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                (
+                    items
+                        .iter()
+                        .filter_map(|item| item.get("id").and_then(serde_json::Value::as_str))
+                        .collect::<Vec<_>>(),
+                    items.len(),
+                )
+            }),
+        crate::model::ChannelFormat::Gemini => value
+            .get("models")
+            .and_then(serde_json::Value::as_array)
+            .map(|items| {
+                (
+                    items
+                        .iter()
+                        .filter(|item| {
+                            item.get("supportedGenerationMethods")
+                                .and_then(serde_json::Value::as_array)
+                                .is_none_or(|methods| {
+                                    methods.iter().any(|method| {
+                                        method
+                                            .as_str()
+                                            .is_some_and(|name| name == "generateContent")
+                                    })
+                                })
+                        })
+                        .filter_map(|item| item.get("name").and_then(serde_json::Value::as_str))
+                        .collect::<Vec<_>>(),
+                    items.len(),
+                )
+            }),
+    }
+    .ok_or_else(|| {
+        GatewayError::Upstream("Provider model catalog has an unsupported shape.".to_string())
+    })?;
+
+    let mut normalized = BTreeSet::new();
+    for raw in entries {
+        let model = raw.trim().strip_prefix("models/").unwrap_or(raw.trim());
+        if model.is_empty()
+            || model.len() > MAX_PROVIDER_MODEL_ID_BYTES
+            || model.chars().any(|character| {
+                character.is_control() || character.is_whitespace()
+            })
+        {
+            continue;
+        }
+        normalized.insert(model.to_string());
+        if normalized.len() >= MAX_PROVIDER_MODELS {
+            break;
+        }
+    }
+    if normalized.is_empty() {
+        return Err(GatewayError::Upstream(
+            "Provider model catalog contained no valid model identifiers.".to_string(),
+        ));
+    }
+    let has_continuation = value
+        .get("has_more")
+        .and_then(serde_json::Value::as_bool)
+        .unwrap_or(false)
+        || ["nextPageToken", "next_page_token", "next"]
+            .iter()
+            .any(|field| {
+                value
+                    .get(*field)
+                    .and_then(serde_json::Value::as_str)
+                    .is_some_and(|token| !token.trim().is_empty())
+            });
+    let complete = !has_continuation && source_count < MAX_PROVIDER_MODELS;
+    Ok((normalized.into_iter().collect(), complete))
 }
 
 /// Deterministic cache key: lowercase-hex SHA-256 of the model, the sampling parameters
@@ -1115,6 +1302,81 @@ mod tests {
             role: role.to_string(),
             content: content.to_string(),
         }
+    }
+
+    #[test]
+    fn provider_model_catalogs_are_bounded_normalized_and_sorted() {
+        let openai = serde_json::json!({
+            "data": [
+                { "id": "model-z" },
+                { "id": "model-a" },
+                { "id": "model-z" },
+                { "id": "invalid model" },
+                { "missing": "id" }
+            ]
+        });
+        assert_eq!(
+            parse_provider_model_catalog(crate::model::ChannelFormat::OpenAI, &openai)
+                .unwrap()
+                .0,
+            vec!["model-a".to_string(), "model-z".to_string()]
+        );
+
+        let gemini = serde_json::json!({
+            "models": [
+                { "name": "models/gemini-z", "supportedGenerationMethods": ["generateContent"] },
+                { "name": "models/embed-only", "supportedGenerationMethods": ["embedContent"] },
+                { "name": "models/gemini-a" }
+            ]
+        });
+        assert_eq!(
+            parse_provider_model_catalog(crate::model::ChannelFormat::Gemini, &gemini)
+                .unwrap()
+                .0,
+            vec!["gemini-a".to_string(), "gemini-z".to_string()]
+        );
+    }
+
+    #[test]
+    fn provider_model_catalog_errors_never_expose_upstream_content() {
+        let error = GatewayError::Upstream(
+            "Provider model catalog contained invalid JSON including sk-secret".to_string(),
+        );
+        let (code, detail) = error.safe_diagnostic();
+        assert_eq!(code, "invalid_catalog");
+        assert!(!detail.contains("sk-secret"));
+        assert_eq!(
+            parse_provider_model_catalog(
+                crate::model::ChannelFormat::Claude,
+                &serde_json::json!({ "unexpected": [] })
+            )
+            .unwrap_err()
+            .safe_diagnostic()
+            .0,
+            "invalid_catalog"
+        );
+
+        let partial = serde_json::json!({
+            "data": [{ "id": "model-a" }],
+            "has_more": true,
+            "last_id": "model-a"
+        });
+        assert!(
+            !parse_provider_model_catalog(crate::model::ChannelFormat::Claude, &partial)
+                .unwrap()
+                .1
+        );
+
+        let bounded_page = serde_json::json!({
+            "data": (0..MAX_PROVIDER_MODELS)
+                .map(|index| serde_json::json!({ "id": format!("model-{index}") }))
+                .collect::<Vec<_>>()
+        });
+        let (models, complete) =
+            parse_provider_model_catalog(crate::model::ChannelFormat::OpenAI, &bounded_page)
+                .unwrap();
+        assert_eq!(models.len(), MAX_PROVIDER_MODELS);
+        assert!(!complete, "a full bounded page cannot prove catalog completeness");
     }
 
     #[test]

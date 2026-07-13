@@ -497,6 +497,7 @@
     setOnboardingField(form, "format", button.getAttribute("data-format") || "openai");
     setOnboardingField(form, "base_url", button.getAttribute("data-base-url") || "");
     invalidateProviderPreflight(form, false);
+    invalidateProviderDiscovery(form);
     updateProviderTemplates(form);
     updateProviderReview(form);
   }
@@ -546,6 +547,221 @@
     updateProviderReview(form);
     toast("Provider preflight passed.", "ok");
   }
+  function providerDiscoveryModels(value) {
+    if (!Array.isArray(value)) return [];
+    var seen = Object.create(null);
+    var models = [];
+    value.some(function (entry) {
+      if (typeof entry !== "string") return false;
+      var model = entry.trim();
+      if (!model || seen[model]) return false;
+      seen[model] = true;
+      models.push(model);
+      return models.length >= 500;
+    });
+    return models;
+  }
+  function providerDiscoveryText(value, fallback) {
+    if (typeof value !== "string") return fallback || "";
+    var text = value.trim();
+    if (!text) return fallback || "";
+    return text.length > 240 ? text.slice(0, 237) + "…" : text;
+  }
+  function setProviderDiscoveryState(form, state, message) {
+    var preview = form.querySelector("[data-provider-discovery]");
+    var summary = form.querySelector("[data-provider-discovery-summary]");
+    if (!preview || !summary) return;
+    preview.hidden = state === "idle";
+    preview.dataset.state = state;
+    summary.setAttribute("role", state === "error" ? "alert" : "status");
+    summary.setAttribute("aria-live", state === "error" ? "assertive" : "polite");
+    summary.setAttribute("aria-atomic", "true");
+    summary.textContent = message;
+  }
+  function clearProviderDiscoveryLists(form) {
+    form.querySelectorAll("[data-provider-discovery-list]").forEach(function (list) {
+      while (list.firstChild) list.removeChild(list.firstChild);
+    });
+  }
+  function renderProviderDiscoveryList(form, kind, models, selected) {
+    var list = form.querySelector('[data-provider-discovery-list="' + kind + '"]');
+    if (!list) return;
+    while (list.firstChild) list.removeChild(list.firstChild);
+    if (!models.length) {
+      var empty = document.createElement(/^(UL|OL)$/.test(list.tagName) ? "li" : "div");
+      empty.className = "rl-provider-discovery__empty";
+      empty.textContent = "No models in this group.";
+      list.appendChild(empty);
+      return;
+    }
+    models.forEach(function (model, index) {
+      var row = document.createElement("label");
+      row.className = "rl-provider-discovery__model";
+      var checkbox = document.createElement("input");
+      checkbox.type = "checkbox";
+      checkbox.checked = typeof selected === "function" ? selected(model, index) : selected;
+      checkbox.dataset.providerDiscoveryModel = kind;
+      checkbox._providerDiscoveryValue = model;
+      var name = document.createElement("span");
+      name.textContent = model; // remote-safe
+      row.appendChild(checkbox);
+      row.appendChild(name);
+      if (/^(UL|OL)$/.test(list.tagName)) {
+        var item = document.createElement("li");
+        item.appendChild(row);
+        list.appendChild(item);
+      } else {
+        list.appendChild(row);
+      }
+    });
+  }
+  function selectedProviderDiscoveryModels(form) {
+    var selected = [];
+    var seen = Object.create(null);
+    ["configured", "available", "missing", "unobserved"].forEach(function (kind) {
+      form.querySelectorAll('[data-provider-discovery-model="' + kind + '"]:checked').forEach(function (input) {
+        var model = typeof input._providerDiscoveryValue === "string" ? input._providerDiscoveryValue.trim() : "";
+        if (!model || seen[model]) return;
+        seen[model] = true;
+        selected.push(model);
+      });
+    });
+    return selected;
+  }
+  function updateProviderDiscoveryApply(form) {
+    var apply = form.querySelector("[data-provider-discovery-apply]");
+    var preview = form.querySelector("[data-provider-discovery]");
+    if (!apply) return;
+    var ready = preview && preview.dataset.state === "ready";
+    var count = selectedProviderDiscoveryModels(form).length;
+    apply.disabled = !ready || count === 0 || count > 500;
+    apply.setAttribute("aria-disabled", apply.disabled ? "true" : "false");
+    apply.dataset.modelCount = String(count);
+    apply.title = count > 500 ? "Select at most 500 models before applying." : "";
+  }
+  function providerDiscoveryDependsOn(target) {
+    if (!target || target.dataset.providerDiscoveryModel != null) return false;
+    return ["format", "base_url", "credential", "api_key", "models", "model_mapping"].indexOf(target.name) !== -1;
+  }
+  function invalidateProviderDiscovery(form) {
+    form._providerDiscoveryRevision = (form._providerDiscoveryRevision || 0) + 1;
+    var preview = form.querySelector("[data-provider-discovery]");
+    if (!preview || ["busy", "ready", "error", "stale"].indexOf(preview.dataset.state) === -1) return;
+    setProviderDiscoveryState(form, "stale", "Connection or model configuration changed. Discover again to refresh this preview.");
+    updateProviderDiscoveryApply(form);
+  }
+  function validateProviderDiscoveryConnection(form) {
+    var names = ["format", "base_url", "credential", "api_key"];
+    for (var i = 0; i < names.length; i += 1) {
+      var control = onboardingField(form, names[i]);
+      if (control && typeof control.reportValidity === "function" && !control.reportValidity()) return false;
+    }
+    return true;
+  }
+  async function runProviderDiscovery(form, button) {
+    if (!validateProviderDiscoveryConnection(form)) return;
+    var endpoint = form.getAttribute("data-discover") || "/admin/providers/discover.json";
+    var revision = (form._providerDiscoveryRevision || 0) + 1;
+    form._providerDiscoveryRevision = revision;
+    clearProviderDiscoveryLists(form);
+    updateProviderDiscoveryApply(form);
+    setBusy(button, true);
+    setProviderDiscoveryState(form, "busy", "Discovering models from the configured Provider…");
+    var data = {}, response;
+    try {
+      response = await fetch(endpoint, {
+        method: "POST",
+        headers: { "Content-Type": "application/x-www-form-urlencoded", "Accept": "application/json" },
+        body: new URLSearchParams(new FormData(form)).toString(),
+        credentials: "same-origin",
+      });
+      try { data = await response.json(); } catch (e) { data = {}; }
+    } catch (e) {
+      if (form._providerDiscoveryRevision !== revision) return;
+      setProviderDiscoveryState(form, "error", "Discovery could not reach Relay. Manual model entry remains available.");
+      updateProviderDiscoveryApply(form);
+      toast("Provider model discovery could not run.", "err");
+      return;
+    } finally {
+      setBusy(button, false);
+    }
+    if (form._providerDiscoveryRevision !== revision) return;
+    if (!response.ok || !data || data.ok !== true) {
+      var failure = providerDiscoveryText(data && data.error, "Provider model discovery failed.");
+      setProviderDiscoveryState(form, "error", failure + " Manual model entry remains available.");
+      updateProviderDiscoveryApply(form);
+      toast(failure, "err");
+      return;
+    }
+    var discovered = providerDiscoveryModels(data.discovered);
+    var configured = providerDiscoveryModels(data.configured);
+    var available = providerDiscoveryModels(data.available);
+    var missing = providerDiscoveryModels(data.missing);
+    var unobserved = providerDiscoveryModels(data.unobserved);
+    var complete = data.complete === true;
+    var absentTitle = form.querySelector("[data-provider-discovery-absent-title]");
+    var absentHint = form.querySelector("[data-provider-discovery-absent-hint]");
+    if (absentTitle) absentTitle.textContent = complete ? "Missing upstream" : "Not observed yet";
+    if (absentHint) absentHint.textContent = complete
+      ? "Kept for review and never removed automatically."
+      : "This is a partial snapshot. Existing models stay selected because absence is not a deletion signal.";
+    var retained = providerDiscoveryModels(configured.concat(unobserved));
+    var availableCapacity = Math.max(0, 500 - retained.length);
+    var defaultAvailableCount = Math.min(available.length, availableCapacity);
+    renderProviderDiscoveryList(form, "available", available, function (_model, index) {
+      return index < availableCapacity;
+    });
+    renderProviderDiscoveryList(form, "configured", configured, true);
+    renderProviderDiscoveryList(form, "missing", complete ? missing : unobserved, !complete);
+    var absentList = form.querySelector('[data-provider-discovery-list="missing"]');
+    if (absentList) {
+      absentList.querySelectorAll('[data-provider-discovery-model="missing"]')
+        .forEach(function (input) { input.dataset.providerDiscoveryModel = complete ? "missing" : "unobserved"; });
+    }
+    var detail = discovered.length + " models discovered";
+    var adapter = providerDiscoveryText(data.adapter, "");
+    var target = providerDiscoveryText(data.endpoint, "");
+    var checkedAt = providerDiscoveryText(data.checked_at, "");
+    if (adapter) detail += " · " + adapter;
+    if (target) detail += " · " + target;
+    if (checkedAt) detail += " · checked " + checkedAt;
+    if (!complete) detail += " · partial snapshot; no deletion conclusions";
+    if (defaultAvailableCount < available.length) {
+      detail += " · " + (available.length - defaultAvailableCount) + " new models left unselected by the 500-model limit";
+    }
+    setProviderDiscoveryState(form, "ready", detail + ". Select models to apply, or keep editing manually.");
+    updateProviderDiscoveryApply(form);
+    toast("Provider models discovered.", "ok");
+  }
+  function applyProviderDiscovery(form) {
+    var models = selectedProviderDiscoveryModels(form);
+    if (!models.length) return;
+    if (models.length > 500) {
+      setProviderDiscoveryState(form, "error", "Select at most 500 models before applying this preview.");
+      updateProviderDiscoveryApply(form);
+      toast("The Provider allowlist is limited to 500 models.", "err");
+      return;
+    }
+    setOnboardingField(form, "models", models.join(", "));
+    invalidateProviderPreflight(form, form.dataset.providerPreflightValid === "true");
+    updateProviderReview(form);
+    setProviderDiscoveryState(form, "ready", models.length + " selected models applied. Run preflight before publishing.");
+    updateProviderDiscoveryApply(form);
+    var modelsField = onboardingField(form, "models");
+    if (modelsField) modelsField.focus();
+    toast("Selected models applied.", "ok");
+  }
+  function initProviderDiscovery(form) {
+    var button = form.querySelector("[data-provider-discover]");
+    var preview = form.querySelector("[data-provider-discovery]");
+    if (!button || !preview) return;
+    form._providerDiscoveryRevision = 0;
+    button.type = "button";
+    var apply = form.querySelector("[data-provider-discovery-apply]");
+    if (apply) apply.type = "button";
+    setProviderDiscoveryState(form, "idle", "");
+    updateProviderDiscoveryApply(form);
+  }
   function initProviderOnboarding(form) {
     if (form.dataset.onboardingBound) return;
     form.dataset.onboardingBound = "1";
@@ -558,6 +774,7 @@
     }
     updateProviderTemplates(form);
     updateProviderReview(form);
+    initProviderDiscovery(form);
     showOnboardingStep(form, 1, false);
   }
 
@@ -581,9 +798,14 @@
   document.addEventListener("input", function (e) {
     var onboarding = e.target && e.target.closest && e.target.closest("[data-provider-onboarding]");
     if (onboarding && e.target.name !== "csrf_token") {
-      invalidateProviderPreflight(onboarding, onboarding.dataset.providerPreflightValid === "true");
-      updateProviderTemplates(onboarding);
-      updateProviderReview(onboarding);
+      if (e.target.dataset.providerDiscoveryModel != null) {
+        updateProviderDiscoveryApply(onboarding);
+      } else {
+        invalidateProviderPreflight(onboarding, onboarding.dataset.providerPreflightValid === "true");
+        if (providerDiscoveryDependsOn(e.target)) invalidateProviderDiscovery(onboarding);
+        updateProviderTemplates(onboarding);
+        updateProviderReview(onboarding);
+      }
     }
     var input = e.target && e.target.closest && e.target.closest("[data-rl-model-filter]");
     if (!input) return;
@@ -593,9 +815,14 @@
   document.addEventListener("change", function (e) {
     var onboarding = e.target && e.target.closest && e.target.closest("[data-provider-onboarding]");
     if (!onboarding || e.target.name === "csrf_token") return;
-    invalidateProviderPreflight(onboarding, onboarding.dataset.providerPreflightValid === "true");
-    updateProviderTemplates(onboarding);
-    updateProviderReview(onboarding);
+    if (e.target.dataset.providerDiscoveryModel != null) {
+      updateProviderDiscoveryApply(onboarding);
+    } else {
+      invalidateProviderPreflight(onboarding, onboarding.dataset.providerPreflightValid === "true");
+      if (providerDiscoveryDependsOn(e.target)) invalidateProviderDiscovery(onboarding);
+      updateProviderTemplates(onboarding);
+      updateProviderReview(onboarding);
+    }
   });
 
   document.addEventListener("click", function (e) {
@@ -626,6 +853,20 @@
       e.preventDefault();
       var preflightForm = preflight.closest("[data-provider-onboarding]");
       if (preflightForm) runProviderPreflight(preflightForm, preflight);
+      return;
+    }
+    var discover = e.target && e.target.closest && e.target.closest("[data-provider-discover]");
+    if (discover) {
+      e.preventDefault();
+      var discoverForm = discover.closest("[data-provider-onboarding]");
+      if (discoverForm) runProviderDiscovery(discoverForm, discover);
+      return;
+    }
+    var applyDiscovery = e.target && e.target.closest && e.target.closest("[data-provider-discovery-apply]");
+    if (applyDiscovery) {
+      e.preventDefault();
+      var applyForm = applyDiscovery.closest("[data-provider-onboarding]");
+      if (applyForm) applyProviderDiscovery(applyForm);
       return;
     }
     var btn = e.target && e.target.closest && e.target.closest("[data-rl-format-filter]");

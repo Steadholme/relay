@@ -214,6 +214,12 @@ pub(crate) async fn serve_completion(
     prompt_hash: &str,
 ) -> Result<(String, i64, i64, bool), Response> {
     let started = std::time::Instant::now();
+
+    // Resolve the Provider topology before consulting the response cache. A cached answer must not
+    // turn a channel-store outage into a successful response: while Relay cannot determine whether
+    // channel mode is active, serving either cache, env upstream, or stub would bypass the published
+    // routing boundary. A successfully loaded EMPTY list still preserves the compatibility fallback.
+    let channels = load_channels(state).await?;
     if let Some(hit) = fresh_cache(state, prompt_hash).await {
         let prompt_tokens = gateway::prompt_token_estimate(&req.messages);
         let ms = started.elapsed().as_millis() as i64;
@@ -223,7 +229,6 @@ pub(crate) async fn serve_completion(
 
     // Channel mode is active as soon as ANY channels row exists; an empty table keeps the
     // original env-upstream/stub path byte-identical.
-    let channels = load_channels(state).await;
     let completion = if !channels.is_empty() {
         match channel_completion(state, key, req, &channels).await {
             Ok(c) => c,
@@ -371,7 +376,10 @@ pub async fn embeddings(
     // --- 4. serve: forward via a channel, the env upstream, or the offline stub ---
     let started = std::time::Instant::now();
     let prompt_hash = gateway::embedding_hash(&model, &inputs);
-    let channels = load_channels(&state).await;
+    let channels = match load_channels(&state).await {
+        Ok(channels) => channels,
+        Err(response) => return response,
+    };
     let embeddings = if !channels.is_empty() {
         match channel_embeddings(&state, &key, &model, &inputs, &channels).await {
             Ok(e) => e,
@@ -424,7 +432,10 @@ pub async fn list_models(State(state): State<AppState>, headers: HeaderMap) -> R
         return resp;
     }
     let created = now_secs();
-    let channels = load_channels(&state).await;
+    let channels = match load_channels(&state).await {
+        Ok(channels) => channels,
+        Err(response) => return response,
+    };
     let names: Vec<String> = if !channels.is_empty() {
         enabled_model_union(&channels).into_iter().collect()
     } else {
@@ -524,15 +535,25 @@ pub fn window_secs(window: &str) -> (&'static str, i64) {
 // Channel routing (new-api scheme: priority tiers + weighted random + retry)
 // ---------------------------------------------------------------------------
 
-/// The full channel table. Channel mode is active when ANY row comes back; a store failure
-/// degrades (logged) to the empty list — i.e. the original env-upstream path — so a database
-/// hiccup never takes the gateway down (the same fail-open posture as the cache).
-async fn load_channels(state: &AppState) -> Vec<Channel> {
+/// The full channel table. Channel mode is active when ANY row comes back; only a successfully
+/// loaded EMPTY list permits the original env-upstream/stub compatibility path. A store failure
+/// leaves Relay unable to prove which routing boundary is active, so it fails closed with 503.
+async fn load_channels(state: &AppState) -> Result<Vec<Channel>, Response> {
     match state.store.list_channels().await {
-        Ok(v) => v,
+        Ok(channels) => Ok(channels),
         Err(e) => {
-            tracing::warn!(error = %e, "channel list failed — falling back to env upstream path");
-            Vec::new()
+            tracing::error!(error = %e, "channel topology unavailable — refusing fallback");
+            state.audit.emit(AuditEvent::warning(
+                "relay.channel_store_unavailable",
+                "gateway",
+                "channels",
+                "provider topology unavailable; request failed closed",
+            ));
+            Err(error_response(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "service_unavailable",
+                "Provider routing is temporarily unavailable. Retry later.",
+            ))
         }
     }
 }
@@ -1076,7 +1097,10 @@ pub(crate) async fn stream_completion(
     // weighted random + retry on a pre-stream failure), then passes the SSE bytes through the
     // same accounting tee. Once streaming begins the chosen channel is committed — a mid-stream
     // failure can only end the body (the 200 is already on the wire), exactly as before.
-    let channels = load_channels(state).await;
+    let channels = match load_channels(state).await {
+        Ok(channels) => channels,
+        Err(response) => return response,
+    };
     if !channels.is_empty() {
         let mut excluded: HashSet<String> = HashSet::new();
         let now = now_secs();

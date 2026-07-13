@@ -9,7 +9,7 @@ use axum::body::{to_bytes, Body};
 use axum::extract::State as AxumState;
 use axum::http::{header, Request, StatusCode};
 use axum::response::IntoResponse;
-use axum::routing::post;
+use axum::routing::{get, post};
 use axum::{Json, Router};
 use relay::auth;
 use relay::model::{ApiKey, Channel, AUTO_BAN_THRESHOLD};
@@ -166,6 +166,10 @@ async fn fake_chat_redirect() -> axum::response::Response {
         .into_response()
 }
 
+async fn fake_models_redirect() -> axum::response::Response {
+    (StatusCode::TEMPORARY_REDIRECT, [(header::LOCATION, "/v1/models")]).into_response()
+}
+
 /// A hostile Provider that echoes the received credential marker in its error body.
 async fn fake_chat_echo_secret() -> axum::response::Response {
     (
@@ -173,6 +177,84 @@ async fn fake_chat_echo_secret() -> axum::response::Response {
         format!("rejected credential {ECHOED_PROVIDER_SECRET}"),
     )
         .into_response()
+}
+
+async fn fake_models(
+    AxumState(seen): AxumState<Seen>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    let authorization = headers
+        .get(header::AUTHORIZATION)
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    seen.lock()
+        .unwrap()
+        .push(format!("catalog:{authorization}"));
+    Json(serde_json::json!({
+        "object": "list",
+        "data": [
+            { "id": "model-b" },
+            { "id": "model-a" },
+            { "id": "model-b" },
+            { "id": "invalid model" }
+        ]
+    }))
+    .into_response()
+}
+
+async fn fake_models_echo_secret() -> axum::response::Response {
+    (
+        StatusCode::UNAUTHORIZED,
+        format!("catalog rejected credential {ECHOED_PROVIDER_SECRET}"),
+    )
+        .into_response()
+}
+
+async fn fake_models_too_large() -> axum::response::Response {
+    let oversized = "m".repeat(1_048_600);
+    (
+        [(header::CONTENT_TYPE, "application/json")],
+        format!(r#"{{"data":[{{"id":"{oversized}"}}]}}"#),
+    )
+        .into_response()
+}
+
+async fn fake_claude_models(
+    AxumState(seen): AxumState<Seen>,
+    headers: axum::http::HeaderMap,
+) -> axum::response::Response {
+    let key = headers
+        .get("x-api-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    seen.lock().unwrap().push(format!("claude-catalog:{key}"));
+    Json(serde_json::json!({
+        "data": [{ "id": "claude-model" }],
+        "has_more": true,
+        "last_id": "claude-model"
+    }))
+    .into_response()
+}
+
+async fn fake_gemini_models(
+    AxumState(seen): AxumState<Seen>,
+    headers: axum::http::HeaderMap,
+    uri: axum::http::Uri,
+) -> axum::response::Response {
+    let key = headers
+        .get("x-goog-api-key")
+        .and_then(|value| value.to_str().ok())
+        .unwrap_or_default();
+    seen.lock()
+        .unwrap()
+        .push(format!("gemini-catalog:{key}:{}", uri.query().unwrap_or_default()));
+    Json(serde_json::json!({
+        "models": [
+            { "name": "models/gemini-chat", "supportedGenerationMethods": ["generateContent"] },
+            { "name": "models/gemini-embed", "supportedGenerationMethods": ["embedContent"] }
+        ]
+    }))
+    .into_response()
 }
 
 /// Serve the fake upstream on an ephemeral local port. Routes:
@@ -186,12 +268,18 @@ async fn spawn_fake_upstream() -> (String, Seen) {
     let seen: Seen = Arc::new(Mutex::new(Vec::new()));
     let router = Router::new()
         .route("/v1/chat/completions", post(fake_chat))
+        .route("/v1/models", get(fake_models))
         .route("/v1/embeddings", post(fake_embeddings))
         .route("/flaky/v1/chat/completions", post(fake_chat_500))
         .route("/throttled/v1/chat/completions", post(fake_chat_429))
         .route("/bad/v1/chat/completions", post(fake_chat_400))
         .route("/redirect/v1/chat/completions", post(fake_chat_redirect))
+        .route("/redirect/v1/models", get(fake_models_redirect))
         .route("/echo/v1/chat/completions", post(fake_chat_echo_secret))
+        .route("/echo/v1/models", get(fake_models_echo_secret))
+        .route("/large/v1/models", get(fake_models_too_large))
+        .route("/claude/v1/models", get(fake_claude_models))
+        .route("/gemini/v1beta/models", get(fake_gemini_models))
         .with_state(seen.clone());
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let addr = listener.local_addr().unwrap();
@@ -1196,6 +1284,164 @@ async fn provider_preflight_is_stateless_and_publish_repeats_the_probe() {
     assert_eq!(channels.len(), 1);
     assert!(channels[0].enabled, "verified Publish is always immediately eligible");
     assert!(channels[0].last_test_at > 0 && channels[0].last_test_ms >= 1);
+}
+
+#[tokio::test]
+async fn provider_model_discovery_is_stateless_bounded_and_secret_safe() {
+    let state = build_dev_state();
+    let (url, seen) = spawn_fake_upstream().await;
+    let router = app(state.clone());
+
+    let (cookie, token) = csrf_pair();
+    let response = router
+        .clone()
+        .oneshot(
+            Request::post("/admin/providers/discover.json")
+                .header("x-auth-groups", "readers")
+                .header("content-type", "application/x-www-form-urlencoded")
+                .header("cookie", cookie)
+                .body(Body::from(format!("csrf_token={token}")))
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::FORBIDDEN);
+
+    let (cookie, token) = csrf_pair();
+    let secret = ECHOED_PROVIDER_SECRET;
+    let form = format!(
+        "csrf_token={token}&base_url={url}&api_key={secret}&models=alias,model-a,missing-model&\
+         model_mapping=alias%3Dmodel-b&format=openai"
+    );
+    let response = router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/providers/discover.json",
+            &cookie,
+            form,
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let body = body_string(response).await;
+    assert!(!body.contains(secret));
+    let value: serde_json::Value = serde_json::from_str(&body).unwrap();
+    assert_eq!(value["discovered"], serde_json::json!(["model-a", "model-b"]));
+    assert_eq!(value["available"], serde_json::json!([]));
+    assert_eq!(value["configured"], serde_json::json!(["alias", "model-a"]));
+    assert_eq!(value["missing"], serde_json::json!(["missing-model"]));
+    assert_eq!(value["unobserved"], serde_json::json!([]));
+    assert_eq!(value["complete"], serde_json::json!(true));
+    assert!(
+        state.store.list_channels().await.unwrap().is_empty(),
+        "model discovery must never activate channel mode"
+    );
+    assert!(seen.lock().unwrap().contains(&format!("catalog:Bearer {secret}")));
+
+    let (cookie, token) = csrf_pair();
+    let response = router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/providers/discover.json",
+            &cookie,
+            format!(
+                "csrf_token={token}&base_url={url}%2Fclaude&api_key={secret}&models=claude-later&format=claude"
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(value["discovered"], serde_json::json!(["claude-model"]));
+    assert_eq!(value["missing"], serde_json::json!([]));
+    assert_eq!(value["unobserved"], serde_json::json!(["claude-later"]));
+    assert_eq!(value["complete"], serde_json::json!(false));
+
+    let (cookie, token) = csrf_pair();
+    let response = router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/providers/discover.json",
+            &cookie,
+            format!(
+                "csrf_token={token}&base_url={url}%2Fgemini&api_key={secret}&models=&format=gemini"
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let value: serde_json::Value =
+        serde_json::from_str(&body_string(response).await).unwrap();
+    assert_eq!(value["discovered"], serde_json::json!(["gemini-chat"]));
+    {
+        let catalog_requests = seen.lock().unwrap();
+        assert!(catalog_requests.contains(&format!("claude-catalog:{secret}")));
+        assert!(catalog_requests.contains(&format!(
+            "gemini-catalog:{secret}:pageSize=500"
+        )));
+    }
+
+    let (cookie, token) = csrf_pair();
+    let response = router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/providers/discover.json",
+            &cookie,
+            format!(
+                "csrf_token={token}&base_url={url}%2Fecho&api_key={secret}&models=&format=openai"
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(response).await;
+    assert!(body.contains("auth_rejected"));
+    assert!(!body.contains(secret));
+
+    let (cookie, token) = csrf_pair();
+    let response = router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/providers/discover.json",
+            &cookie,
+            format!(
+                "csrf_token={token}&base_url={url}%2Fredirect&api_key={secret}&models=&format=openai"
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(response).await;
+    assert!(body.contains("request_rejected"));
+    assert!(!body.contains(secret));
+    assert_eq!(
+        seen.lock()
+            .unwrap()
+            .iter()
+            .filter(|entry| entry.starts_with("catalog:"))
+            .count(),
+        1,
+        "model discovery must not follow a redirect into the healthy catalog"
+    );
+
+    let (cookie, token) = csrf_pair();
+    let response = router
+        .clone()
+        .oneshot(admin_post(
+            "/admin/providers/discover.json",
+            &cookie,
+            format!(
+                "csrf_token={token}&base_url={url}%2Flarge&api_key={secret}&models=&format=openai"
+            ),
+        ))
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::BAD_REQUEST);
+    let body = body_string(response).await;
+    assert!(body.contains("catalog_too_large"));
+    assert!(!body.contains(secret));
+    assert!(state.store.list_channels().await.unwrap().is_empty());
 }
 
 #[tokio::test]

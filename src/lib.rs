@@ -93,6 +93,10 @@ pub fn app(state: AppState) -> Router {
             "/admin/providers/preflight.json",
             post(handlers::admin::preflight_channel_json),
         )
+        .route(
+            "/admin/providers/discover.json",
+            post(handlers::admin::discover_channel_models_json),
+        )
         .route("/admin/routing", get(handlers::admin::routing))
         // --- admin: request-log query view (filters + keyset pagination) ---
         .route("/admin/logs", get(handlers::assets::logs))

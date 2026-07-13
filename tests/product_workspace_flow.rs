@@ -197,6 +197,11 @@ async fn operator_control_plane_splits_providers_and_routing_without_weakening_a
     assert!(onboarding.contains("<h1>Connect a Provider</h1>"));
     assert!(onboarding.contains("data-provider-onboarding"));
     assert!(onboarding.contains("data-onboarding-step=\"4\""));
+    assert!(onboarding.contains("data-discover=\"/admin/providers/discover.json\""));
+    assert!(onboarding.contains("data-provider-discover"));
+    assert!(onboarding.contains("data-provider-discovery-list=\"available\""));
+    assert!(onboarding.contains("data-provider-discovery-list=\"configured\""));
+    assert!(onboarding.contains("data-provider-discovery-list=\"missing\""));
     assert!(onboarding.contains("action=\"/admin/channels\""));
     assert!(!onboarding.contains("name=\"api_key\" value="));
 

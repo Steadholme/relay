@@ -476,6 +476,16 @@ pub async fn delete_price(
 // ===========================================================================
 
 const CHANNEL_ID_LEN: usize = 16;
+const MAX_PROVIDER_MODELS: usize = 500;
+const MAX_PROVIDER_MODEL_ID_BYTES: usize = 200;
+
+fn valid_provider_model_id(model: &str) -> bool {
+    !model.is_empty()
+        && model.len() <= MAX_PROVIDER_MODEL_ID_BYTES
+        && !model
+            .chars()
+            .any(|character| character.is_control() || character.is_whitespace())
+}
 
 /// The shared create/edit form body. Checkboxes arrive as `on` when ticked and are absent when
 /// not (standard HTML forms), so presence = true.
@@ -515,6 +525,24 @@ pub struct ChannelForm {
     pub confirm_channel_mode: String,
 }
 
+/// Stateless model-catalog discovery fields. Unlike Publish, discovery deliberately permits an
+/// empty model allowlist so Step 3 can populate it from the upstream catalog.
+#[derive(Debug, Deserialize)]
+pub struct ProviderDiscoveryForm {
+    #[serde(default)]
+    pub csrf_token: String,
+    #[serde(default)]
+    pub base_url: String,
+    #[serde(default)]
+    pub api_key: String,
+    #[serde(default)]
+    pub models: String,
+    #[serde(default)]
+    pub model_mapping: String,
+    #[serde(default)]
+    pub format: String,
+}
+
 /// The validated, normalized operator-edited channel fields (shared by create + update).
 struct ChannelEdits {
     name: String,
@@ -541,15 +569,32 @@ impl ChannelForm {
                 "Provider name and base URL are required.".to_string(),
             ));
         }
+        if name.chars().count() > 100 {
+            return Err(AppError::BadRequest(
+                "Provider name cannot exceed 100 characters.".to_string(),
+            ));
+        }
         let mut seen_models = HashSet::new();
-        let models = self
-            .models
-            .split(',')
-            .map(str::trim)
-            .filter(|model| !model.is_empty())
-            .filter(|model| seen_models.insert((*model).to_string()))
-            .collect::<Vec<_>>()
-            .join(",");
+        let mut model_list = Vec::new();
+        for model in self.models.split(',').map(str::trim) {
+            if model.is_empty() {
+                continue;
+            }
+            if !valid_provider_model_id(model) {
+                return Err(AppError::BadRequest(format!(
+                    "Model IDs must be at most {MAX_PROVIDER_MODEL_ID_BYTES} bytes and contain no whitespace or control characters."
+                )));
+            }
+            if seen_models.insert(model.to_string()) {
+                model_list.push(model);
+                if model_list.len() > MAX_PROVIDER_MODELS {
+                    return Err(AppError::BadRequest(format!(
+                        "A Provider can allowlist at most {MAX_PROVIDER_MODELS} models."
+                    )));
+                }
+            }
+        }
+        let models = model_list.join(",");
         if models.is_empty() {
             return Err(AppError::BadRequest(
                 "At least one client-facing model is required for preflight.".to_string(),
@@ -574,6 +619,7 @@ impl ChannelForm {
             ));
         }
         let mapping = self.model_mapping.trim();
+        let mut mapping_sources = HashSet::new();
         for pair in mapping.split([',', '\n']).map(str::trim) {
             if pair.is_empty() {
                 continue;
@@ -587,6 +633,24 @@ impl ChannelForm {
                 return Err(AppError::BadRequest(
                     "Model mapping names cannot be empty.".to_string(),
                 ));
+            }
+            let from = from.trim();
+            let to = to.trim();
+            if to.contains('=') || !valid_provider_model_id(from) || !valid_provider_model_id(to) {
+                return Err(AppError::BadRequest(
+                    "Model mappings must contain one valid client-model=provider-model pair."
+                        .to_string(),
+                ));
+            }
+            if !mapping_sources.insert(from) {
+                return Err(AppError::BadRequest(
+                    "Each client model can appear only once in model mapping.".to_string(),
+                ));
+            }
+            if mapping_sources.len() > MAX_PROVIDER_MODELS {
+                return Err(AppError::BadRequest(format!(
+                    "A Provider can define at most {MAX_PROVIDER_MODELS} model mappings."
+                )));
             }
         }
         let priority = if self.priority.trim().is_empty() {
@@ -625,8 +689,13 @@ impl ChannelForm {
                 ))
             }
         };
+        if self.group.trim().chars().count() > 64 {
+            return Err(AppError::BadRequest(
+                "Routing group cannot exceed 64 characters.".to_string(),
+            ));
+        }
         Ok(ChannelEdits {
-            name: name.chars().take(100).collect(),
+            name: name.to_string(),
             base_url: base_url.to_string(),
             models,
             model_mapping: mapping.to_string(),
@@ -635,7 +704,7 @@ impl ChannelForm {
             enabled: !self.enabled.is_empty(),
             auto_ban: !self.auto_ban.is_empty(),
             format: format.to_string(),
-            group: self.group.trim().chars().take(64).collect(),
+            group: self.group.trim().to_string(),
         })
     }
 }
@@ -684,6 +753,65 @@ fn channel_from_form(form: &ChannelForm, edits: ChannelEdits) -> Channel {
         group: edits.group,
         created_at: now_secs(),
     }
+}
+
+fn discovery_channel(form: &ProviderDiscoveryForm) -> Result<Channel, AppError> {
+    let configured_models = form.models.trim();
+    let validation_form = ChannelForm {
+        csrf_token: form.csrf_token.clone(),
+        name: "model-discovery".to_string(),
+        base_url: form.base_url.clone(),
+        api_key: form.api_key.clone(),
+        models: if configured_models.is_empty() {
+            "discovery-placeholder".to_string()
+        } else {
+            configured_models.to_string()
+        },
+        model_mapping: form.model_mapping.clone(),
+        priority: "0".to_string(),
+        weight: "0".to_string(),
+        enabled: String::new(),
+        auto_ban: String::new(),
+        format: form.format.clone(),
+        group: String::new(),
+        confirm_channel_mode: String::new(),
+    };
+    let edits = validation_form.validated()?;
+    let mut channel = channel_from_form(&validation_form, edits);
+    if configured_models.is_empty() {
+        channel.models.clear();
+    }
+    Ok(channel)
+}
+
+fn model_discovery_diff(
+    channel: &Channel,
+    discovered: &[String],
+) -> (Vec<String>, Vec<String>, Vec<String>) {
+    let discovered_set = discovered.iter().cloned().collect::<HashSet<_>>();
+    let mapping = channel.mapping();
+    let mut configured = Vec::new();
+    let mut missing = Vec::new();
+    let mut configured_targets = HashSet::new();
+    let configured_models = channel.model_list();
+    let configured_clients = configured_models.iter().cloned().collect::<HashSet<_>>();
+    for model in configured_models {
+        let target = mapping.get(&model).cloned().unwrap_or_else(|| model.clone());
+        configured_targets.insert(target.clone());
+        if discovered_set.contains(&target) {
+            configured.push(model);
+        } else {
+            missing.push(model);
+        }
+    }
+    let available = discovered
+        .iter()
+        .filter(|model| {
+            !configured_targets.contains(*model) && !configured_clients.contains(*model)
+        })
+        .cloned()
+        .collect();
+    (available, configured, missing)
 }
 
 async fn probe_channel(_state: &AppState, channel: &Channel) -> Result<ProbeOutcome, AppError> {
@@ -846,6 +974,79 @@ pub async fn preflight_channel_json(
         "model": outcome.model,
         "endpoint": outcome.endpoint,
         "format": channel.channel_format().as_str(),
+        "checked_at": fmt_ts(now_secs()),
+    }))
+}
+
+/// `POST /admin/providers/discover.json` — fetch a bounded Provider model catalog without writing
+/// Store state. Operators explicitly apply the preview to the browser draft; Publish still
+/// repeats the existing inference probe before persistence.
+pub async fn discover_channel_models_json(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Form(form): Form<ProviderDiscoveryForm>,
+) -> Response {
+    if auth::require_admin(&headers).is_err() {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "The Provider control plane requires an admin group.",
+        );
+    }
+    if !auth::verify_csrf(&headers, &form.csrf_token) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "Your session token expired. Reload the page.",
+        );
+    }
+    let channel = match discovery_channel(&form) {
+        Ok(channel) => channel,
+        Err(error) => return json_error(StatusCode::BAD_REQUEST, &error.to_string()),
+    };
+    let who = auth::identity(&headers);
+    let catalog = match gateway::discover_provider_models(&channel).await {
+        Ok(catalog) => catalog,
+        Err(error) => {
+            let (code, detail) = error.safe_diagnostic();
+            state.audit.emit(AuditEvent::warning(
+                "relay.channel_model_discovery",
+                &who.email,
+                "provider-draft",
+                &format!("provider model discovery failed code={code}"),
+            ));
+            return json_error(StatusCode::BAD_REQUEST, &format!("{code}: {detail}"));
+        }
+    };
+    let (available, configured, absent) = model_discovery_diff(&channel, &catalog.models);
+    let (missing, unobserved) = if catalog.complete {
+        (absent, Vec::new())
+    } else {
+        (Vec::new(), absent)
+    };
+    state.audit.emit(AuditEvent::info(
+        "relay.channel_model_discovery",
+        &who.email,
+        "provider-draft",
+        &format!(
+            "provider model discovery passed adapter={} complete={} discovered={} available={} configured={} missing={} unobserved={}",
+            channel.channel_format().as_str(),
+            catalog.complete,
+            catalog.models.len(),
+            available.len(),
+            configured.len(),
+            missing.len(),
+            unobserved.len()
+        ),
+    ));
+    json_ok(serde_json::json!({
+        "ok": true,
+        "discovered": catalog.models,
+        "configured": configured,
+        "available": available,
+        "missing": missing,
+        "unobserved": unobserved,
+        "complete": catalog.complete,
+        "endpoint": catalog.endpoint,
+        "adapter": channel.channel_format().as_str(),
         "checked_at": fmt_ts(now_secs()),
     }))
 }
@@ -1751,7 +1952,7 @@ fn render_provider_onboarding(csrf: &str, first_provider: bool) -> String {
     let publish_boundary = if first_provider {
         r#"<label class="check rl-onboarding__confirm"><input type="checkbox" name="confirm_channel_mode" value="on" required> I understand that publishing the first Provider activates channel mode and disables environment/stub fallback.</label>"#.to_string()
     } else {
-        r#"<p>Existing channel mode remains active. This Provider joins the eligible pool only after both preflights pass.</p>"#.to_string()
+        r#"<p>Existing channel mode remains active. Discovery is optional; this Provider joins the eligible pool only after the authoritative preflight passes.</p>"#.to_string()
     };
     format!(
         r##"<header class="rl-pagehead">
@@ -1771,7 +1972,7 @@ fn render_provider_onboarding(csrf: &str, first_provider: bool) -> String {
     </ol>
     <div class="rl-onboarding__assurance"><b>Secret boundary</b><span>The credential is never rendered into Review, logs, or audit detail.</span></div>
   </div>
-  <form class="rl-onboarding__form" method="post" action="/admin/channels" data-provider-onboarding data-preflight="/admin/providers/preflight.json">
+  <form class="rl-onboarding__form" method="post" action="/admin/channels" data-provider-onboarding data-preflight="/admin/providers/preflight.json" data-discover="/admin/providers/discover.json">
     <input type="hidden" name="csrf_token" value="{csrf}">
     <section class="rl-onboarding__panel" data-onboarding-step="1" aria-labelledby="step-adapter-title">
       <span class="eyebrow">STEP 01</span><h2 id="step-adapter-title">Choose an adapter</h2><p class="muted">Relay translates one client contract into the Provider's native wire format.</p>
@@ -1796,12 +1997,21 @@ fn render_provider_onboarding(csrf: &str, first_provider: bool) -> String {
     <section class="rl-onboarding__panel" data-onboarding-step="3" aria-labelledby="step-policy-title">
       <span class="eyebrow">STEP 03</span><h2 id="step-policy-title">Models and routing policy</h2>
       <div class="rl-onboarding__fields">
-        <div class="field rl-onboarding__wide"><label for="ch_models">Client model allowlist</label><input type="text" id="ch_models" name="models" placeholder="model-a, model-b" autocomplete="off" required><p class="hint">Preflight uses the first model. Newly discovered models are never enabled automatically.</p></div>
+        <div class="field rl-onboarding__wide"><label for="ch_models">Client model allowlist</label><input type="text" id="ch_models" name="models" placeholder="model-a, model-b" autocomplete="off" required><p class="hint">Preflight uses the first model. Discovery only previews the upstream catalog; nothing is enabled until you explicitly Apply and Publish.</p><p><button class="btn btn-secondary btn-sm" type="button" data-provider-discover>Discover upstream models</button></p></div>
         <div class="field rl-onboarding__wide"><label for="ch_mapping">Model mapping <span class="key-item__meta">(optional)</span></label><textarea id="ch_mapping" name="model_mapping" rows="3" placeholder="client-model=provider-model"></textarea></div>
         <div class="field"><label for="ch_group">Routing group</label><input type="text" id="ch_group" name="group" maxlength="64" placeholder="blank = default pool" autocomplete="off"></div>
         <div class="field"><label for="ch_priority">Priority tier</label><input type="number" id="ch_priority" name="priority" value="0" step="1"></div>
         <div class="field"><label for="ch_weight">Weight</label><input type="number" id="ch_weight" name="weight" value="100" min="0" step="1"></div>
         <input type="hidden" name="enabled" value="on"><div class="field rl-onboarding__checks"><label class="check"><input type="checkbox" name="auto_ban" checked> Auto-disable after repeated failures</label><p class="hint">Publish means eligible immediately; use the inventory toggle to disable a published Provider later.</p></div>
+      </div>
+      <div class="rl-provider-discovery" data-provider-discovery data-state="idle" hidden>
+        <p data-provider-discovery-summary role="status" aria-live="polite"></p>
+        <div class="rl-provider-discovery__grid">
+          <section class="rl-provider-discovery__group" aria-labelledby="discovery-available"><h3 id="discovery-available">New upstream</h3><p class="hint">Discovered upstream and not currently allowlisted.</p><ul data-provider-discovery-list="available"></ul></section>
+          <section class="rl-provider-discovery__group" aria-labelledby="discovery-configured"><h3 id="discovery-configured">Configured &amp; present</h3><p class="hint">Already allowlisted and still visible upstream.</p><ul data-provider-discovery-list="configured"></ul></section>
+          <section class="rl-provider-discovery__group" aria-labelledby="discovery-missing"><h3 id="discovery-missing" data-provider-discovery-absent-title>Missing upstream</h3><p class="hint" data-provider-discovery-absent-hint>Kept for review and never removed automatically.</p><ul data-provider-discovery-list="missing"></ul></section>
+        </div>
+        <div class="rl-provider-discovery__actions"><button class="btn btn-primary btn-sm" type="button" data-provider-discovery-apply disabled>Apply selected models</button></div>
       </div>
       <div class="rl-onboarding__actions"><button class="btn btn-secondary" type="button" data-onboarding-back>Back</button><button class="btn btn-primary" type="button" data-onboarding-next>Review</button></div>
     </section>
@@ -2225,7 +2435,7 @@ fn render_cache_admin(csrf: &str) -> String {
 mod onboarding_tests {
     use std::net::{IpAddr, Ipv4Addr};
 
-    use super::ChannelForm;
+    use super::{ChannelForm, MAX_PROVIDER_MODELS};
     use crate::gateway::validate_provider_ip;
 
     fn form() -> ChannelForm {
@@ -2284,6 +2494,33 @@ mod onboarding_tests {
 
         let mut invalid = form();
         invalid.format = "guessed-adapter".to_string();
+        assert!(invalid.validated().is_err());
+
+        let mut invalid = form();
+        invalid.models = "valid-model,invalid model".to_string();
+        assert!(invalid.validated().is_err());
+
+        let mut invalid = form();
+        invalid.models = (0..=MAX_PROVIDER_MODELS)
+            .map(|index| format!("model-{index}"))
+            .collect::<Vec<_>>()
+            .join(",");
+        assert!(invalid.validated().is_err());
+
+        let mut invalid = form();
+        invalid.model_mapping = "model-a=upstream-a=unexpected".to_string();
+        assert!(invalid.validated().is_err());
+
+        let mut invalid = form();
+        invalid.model_mapping = "model-a=upstream-a,model-a=upstream-b".to_string();
+        assert!(invalid.validated().is_err());
+
+        let mut invalid = form();
+        invalid.name = "n".repeat(101);
+        assert!(invalid.validated().is_err());
+
+        let mut invalid = form();
+        invalid.group = "g".repeat(65);
         assert!(invalid.validated().is_err());
     }
 }
