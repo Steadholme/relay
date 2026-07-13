@@ -59,7 +59,7 @@ impl ApiKey {
 
     /// Whether the per-token quota is set AND already exhausted (`0` remaining).
     pub fn token_quota_exhausted(&self) -> bool {
-        self.token_quota >= 0 && self.token_quota <= 0
+        self.token_quota == 0
     }
 
     /// Whether ANY monthly budget (tokens or USD) is set on this key. `false` keys skip the

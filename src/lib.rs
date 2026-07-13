@@ -8,9 +8,9 @@
 //! Relay serves TWO surfaces on one subdomain (`ai.w33d.xyz`), split at the Sluice gateway
 //! (the loom/cellar precedent):
 //!
-//! - The WEB console at `/` is `auth=sso` (gateway-injected `X-Auth-*`): API-key management, the
-//!   recent request log, cache hit-rate, and upstream status. Relay is internal-only and trusts
-//!   the injected identity headers.
+//! - The Developer Workspace and Operator Control Plane are `auth=sso`. Their gateway-injected
+//!   identity must carry a valid HMAC signature in production; operator handlers additionally
+//!   require `admins` or `infra-admins` membership.
 //! - The OpenAI-compatible gateway under `/v1/` is `auth=public` at the gateway — an SDK/`curl`
 //!   client cannot speak the browser OIDC/cookie SSO — so Relay does its OWN bearer-key auth
 //!   there (`Authorization: Bearer <relay key>`, verified by SHA-256 against `api_keys.key_hash`).
@@ -62,11 +62,14 @@ pub struct AppState {
 /// The console routes sit at the service root (Sluice forwards them unmodified); the `/v1/*`
 /// subtree is the public OpenAI-compatible gateway (Relay enforces its own bearer-key auth there).
 pub fn app(state: AppState) -> Router {
-    Router::new()
-        .route("/healthz", get(handlers::health::healthz))
+    let console = Router::new()
         // --- SSO web console ---
         .route("/", get(handlers::console::index))
-        .route("/keys", post(handlers::console::create_key))
+        .route(
+            "/keys",
+            get(handlers::console::keys).post(handlers::console::create_key),
+        )
+        .route("/usage", get(handlers::console::usage))
         .route("/keys/{id}/revoke", post(handlers::console::revoke_key))
         // Additive JSON sibling for the optimistic (no-reload) revoke; the form route above stays.
         .route(
@@ -84,6 +87,8 @@ pub fn app(state: AppState) -> Router {
         .route("/redeem.json", post(handlers::assets::redeem_json))
         // --- admin panel (gated by require_admin on every handler) ---
         .route("/admin", get(handlers::admin::index))
+        .route("/admin/providers", get(handlers::admin::providers))
+        .route("/admin/routing", get(handlers::admin::routing))
         // --- admin: request-log query view (filters + keyset pagination) ---
         .route("/admin/logs", get(handlers::assets::logs))
         // --- admin: per-user credit adjust (audited) ---
@@ -146,17 +151,48 @@ pub fn app(state: AppState) -> Router {
             "/admin/channels/{id}/test.json",
             post(handlers::admin::test_channel_json),
         )
+        // Production has a gateway HMAC key, so every browser/control-plane route must carry a
+        // signed subject. Without this route-local fence an internal peer could bypass Sluice and
+        // fall through to the local-only `dev-user` identity. Dev/test remains keyless and keeps
+        // the zero-config fallback.
+        .route_layer(axum::middleware::from_fn(require_console_identity));
+
+    let public_api = Router::new()
+        .route("/healthz", get(handlers::health::healthz))
         // --- public OpenAI-compatible gateway (own bearer-key auth) ---
         .route("/v1/chat/completions", post(handlers::v1::chat_completions))
         .route("/v1/messages", post(handlers::v1::messages))
         .route("/v1/embeddings", post(handlers::v1::embeddings))
         .route("/v1/models", get(handlers::v1::list_models))
-        .route("/v1/usage", get(handlers::v1::usage))
+        .route("/v1/usage", get(handlers::v1::usage));
+
+    Router::new()
+        .merge(console)
+        .merge(public_api)
         // Reject a forged gateway identity (spoofed X-Auth-* from a rogue in-network peer):
         // when GATEWAY_HMAC_KEY is set, an injected identity MUST carry a valid X-Auth-Sig.
         // No-op when the key is unset or no identity is present (/v1 public / healthz / dev).
         .layer(axum::middleware::from_fn(require_gateway_sig))
         .with_state(state)
+}
+
+/// Browser/control-plane routes are not reachable with Relay bearer keys; they require Sluice's
+/// signed identity whenever the production HMAC contract is enabled.
+async fn require_console_identity(
+    req: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    use axum::response::IntoResponse;
+    if auth::gateway_console_identity_ok(req.headers()) {
+        next.run(req).await
+    } else {
+        (
+            axum::http::StatusCode::UNAUTHORIZED,
+            [(axum::http::header::CACHE_CONTROL, "private, no-store")],
+            "signed gateway identity required",
+        )
+            .into_response()
+    }
 }
 
 /// Middleware enforcing [`auth::gateway_identity_ok`] — 401 on a missing/invalid signature.
@@ -206,6 +242,10 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
 
     let store_kind = env_nonempty("RELAY_STORE").unwrap_or_else(|| "memory".to_string());
     let require_persistence = require_persistence();
+    validate_identity_posture(
+        require_persistence,
+        env_nonempty("GATEWAY_HMAC_KEY").as_deref(),
+    )?;
     let store: Arc<dyn Store> = match store_kind.as_str() {
         "postgres" => {
             let database_url = env_nonempty("RELAY_DATABASE_URL")
@@ -339,6 +379,20 @@ fn require_persistence() -> bool {
         || env_truthy("REQUIRE_PERSISTENCE")
 }
 
+/// Production cannot safely expose the browser workspace without Sluice's identity signature.
+/// Keep local development zero-config, but fail closed before opening a listener under the same
+/// production posture that already requires durable storage.
+fn validate_identity_posture(production: bool, hmac_key: Option<&str>) -> Result<(), String> {
+    if production && hmac_key.map(str::trim).unwrap_or_default().is_empty() {
+        return Err(
+            "HOLDFAST_PROFILE=prod (or REQUIRE_PERSISTENCE) requires a non-empty \
+             GATEWAY_HMAC_KEY for signed browser identity"
+                .to_string(),
+        );
+    }
+    Ok(())
+}
+
 /// Interpret a boolean-ish env var (`on` / `true` / `1` / `yes`, case-insensitive).
 fn env_truthy(key: &str) -> bool {
     matches!(
@@ -389,9 +443,22 @@ fn parse_service_keys(spec: &str) -> Vec<(String, String)> {
         .collect()
 }
 
+/// Generate a random URL-safe alphanumeric string of `len` characters from a 62-symbol alphabet,
+/// via the OS CSPRNG. Used for ids, the API-key secret, and the CSRF token. The modulo over 62
+/// introduces a negligible bias that is irrelevant for tokens of this size.
+pub fn random_alnum(len: usize) -> String {
+    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
+    let mut bytes = vec![0u8; len];
+    OsRng.fill_bytes(&mut bytes);
+    bytes
+        .iter()
+        .map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char)
+        .collect()
+}
+
 #[cfg(test)]
 mod service_key_tests {
-    use super::parse_service_keys;
+    use super::{parse_service_keys, validate_identity_posture};
 
     #[test]
     fn parses_pairs_and_skips_garbage() {
@@ -404,17 +471,12 @@ mod service_key_tests {
             ]
         );
     }
-}
 
-/// Generate a random URL-safe alphanumeric string of `len` characters from a 62-symbol alphabet,
-/// via the OS CSPRNG. Used for ids, the API-key secret, and the CSRF token. The modulo over 62
-/// introduces a negligible bias that is irrelevant for tokens of this size.
-pub fn random_alnum(len: usize) -> String {
-    const ALPHABET: &[u8] = b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789";
-    let mut bytes = vec![0u8; len];
-    OsRng.fill_bytes(&mut bytes);
-    bytes
-        .iter()
-        .map(|b| ALPHABET[*b as usize % ALPHABET.len()] as char)
-        .collect()
+    #[test]
+    fn production_requires_gateway_identity_signing() {
+        assert!(validate_identity_posture(true, None).is_err());
+        assert!(validate_identity_posture(true, Some("  ")).is_err());
+        assert!(validate_identity_posture(true, Some("secret")).is_ok());
+        assert!(validate_identity_posture(false, None).is_ok());
+    }
 }

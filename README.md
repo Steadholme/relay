@@ -1,30 +1,48 @@
-# Relay — sovereign LLM gateway (OpenAI-compatible)
+# Relay — HOLDFAST AI Gateway
 
-One audited, cached, rate-limited front door to LLMs for the whole HOLDFAST estate. Internal
-services (Grimoire) call it over the holdfast network; the user can also call it externally with a
-minted API key. With no upstream configured it serves a deterministic **offline stub** so the
-estate stays functional.
+Relay is the sovereign, OpenAI-compatible AI traffic plane for the HOLDFAST estate. It gives
+developers one endpoint and one metered credential contract while operators control Providers,
+model aliases, routing groups, failover, pricing, and request evidence. With no Provider rows or
+environment upstream configured it serves a deterministic **offline stub** so local development
+and dependent services remain functional.
 
-## Surfaces (route split — loom/cellar precedent)
+## Product workspaces and route split
 
 Relay lives at `ai.w33d.xyz`, split at the Sluice gateway:
 
-- `/` — **web console** (`auth=sso`). Trusts the gateway-injected `X-Auth-Subject` / `X-Auth-Email`.
-  List/create/revoke *your* API keys (plaintext shown once), recent request log, cache hit-rate,
-  upstream status.
+- `/`, `/playground`, `/models`, `/keys`, `/usage` — **Developer Workspace** (`auth=sso`). Browser
+  routes require the gateway's signed `X-Auth-Subject` contract whenever `GATEWAY_HMAC_KEY` is set.
+  Developers get live route readiness, model discovery, scoped API keys, usage, cost, and request
+  evidence. Key plaintext is shown once; only its SHA-256 hash is stored.
+- `/admin`, `/admin/providers`, `/admin/routing`, `/admin/logs` — **Operator Control Plane**
+  (`auth=sso` plus `admins` or `infra-admins`). Provider health is based on recorded probes rather
+  than a decorative “online” label. All mutations keep SSR forms, CSRF, authorization, and audit.
 - `/v1/` — **OpenAI-compatible gateway** (`auth=public` at the gateway). Relay does its OWN bearer
   auth here: `Authorization: Bearer <relay key>`, verified by SHA-256 against `api_keys.key_hash`.
+
+Ordinary Developer pages do not emit Operator links. `/healthz` and `/v1/*` intentionally remain
+outside browser SSO; the former is a liveness probe and the latter authenticates with Relay keys.
 
 ## Endpoints
 
 | Method | Path                     | Auth            | Notes |
 |--------|--------------------------|-----------------|-------|
 | GET    | `/healthz`               | none            | `200 ok` (container HEALTHCHECK). |
-| GET    | `/`                      | sso             | Console dashboard. |
+| GET    | `/`                      | signed sso      | Developer overview and live route readiness. |
+| GET    | `/playground`            | signed sso      | No-code completion playground. |
+| GET    | `/models`                | signed sso      | Published model catalog. |
+| GET    | `/keys`                  | signed sso      | API-key onboarding and inventory. |
 | POST   | `/keys`                  | sso + CSRF      | Mint a key (plaintext shown once). |
 | POST   | `/keys/{id}/revoke`      | sso + CSRF      | Revoke an own key. |
+| GET    | `/usage`                 | signed sso      | Owner-scoped usage, spend, latency, and request evidence. |
+| GET    | `/admin/providers`       | signed sso + admin | Provider inventory, health, and onboarding. |
+| GET    | `/admin/routing`         | signed sso + admin | Aliases, groups, and model pricing. |
+| GET    | `/admin/logs`            | signed sso + admin | Estate-wide request audit view. |
 | POST   | `/v1/chat/completions`   | relay bearer key| Audited + cached + rate-limited completion. |
+| POST   | `/v1/messages`           | relay bearer key| Anthropic Messages-compatible completion. |
+| POST   | `/v1/embeddings`         | relay bearer key| OpenAI-compatible embeddings. |
 | GET    | `/v1/models`             | relay bearer key| List served models. |
+| GET    | `/v1/usage`              | relay bearer key| Usage for the current key. |
 
 `POST /v1/chat/completions` is OpenAI-shaped (`{model, messages, temperature?, max_tokens?,
 stream?}`). It applies a per-key token-bucket rate limit, looks up the response cache
@@ -39,6 +57,11 @@ deterministic extractive stub.
 
 **Multi-model routing** — `RELAY_UPSTREAM_MODEL_MAP` rewrites the client `model` to the upstream
 model and makes `/v1/models` advertise the mapped client names.
+
+**Provider routing** — once any Provider/channel row exists, Relay enters channel mode. It selects
+the highest-priority eligible pool, applies same-tier weights, respects routing groups and model
+mapping, and fails over across Providers. Channel mode deliberately disables the environment/stub
+fallback; the UI therefore surfaces enabled-but-unverified rows as a blocking readiness problem.
 
 **Usage & cost** — every served request logs prompt/completion token counts plus an estimated USD
 cost (per-model price table `RELAY_PRICE_MAP`, default `0`). The console shows per-key usage and
@@ -57,6 +80,7 @@ estimated cost.
 | `RELAY_PRICE_MAP` | — | `model=prompt/completion` USD per 1M tokens, e.g. `gpt-4o=2.5/10`. Cost estimate only. |
 | `RELAY_RATE_CAPACITY` | `60` | Per-key token-bucket burst capacity. |
 | `RELAY_RATE_REFILL_PER_SEC` | `1.0` | Per-key refill rate (tokens/second). |
+| `GATEWAY_HMAC_KEY` | — | Enables signed browser identity verification; production startup refuses an empty value. |
 | `AUDIT_ENABLED` | off | Enable the non-blocking Watchtower audit emitter. |
 | `WATCHTOWER_URL` | — | e.g. `http://watchtower:8500`. |
 | `AUDIT_INGEST_TOKEN` | — | Bearer token for Watchtower ingest. |
@@ -65,17 +89,16 @@ Boots with **zero config** (in-memory store, stub completions, audit off).
 
 ## Storage (portable standard SQL)
 
-`api_keys`, `request_log`, `cache` — TEXT / BIGINT / BOOLEAN / DOUBLE PRECISION only, `INSERT ..
-ON CONFLICT`, plain indexes. No JSONB/array/SERIAL/vendor types, so the same statements run
-unchanged on FusionDB over pgwire. Runtime sqlx queries (no compile-time macros); rustls (no
-OpenSSL). The cost estimate is an additive, idempotent column: `request_log.cost_usd DOUBLE
-PRECISION NOT NULL DEFAULT 0` (added via `ALTER TABLE ... ADD COLUMN IF NOT EXISTS` in `migrate()`).
+The PostgreSQL store owns API keys, request logs, cache entries, Providers/channels, model prices,
+credits, redemptions, group ratios, and model aliases. Migrations are additive and idempotent.
+Runtime queries use `sqlx` without compile-time macros and rustls without OpenSSL.
 
 ## Audit
 
-Emits `relay.request` (model, cached, token counts), `relay.rate_limited`, `relay.key_create`,
-`relay.key_revoke` to Watchtower via a bounded-queue, fire-and-forget emitter. Watchtower being
-down NEVER blocks a request. No prompt/completion text ever rides an event.
+Emits `relay.request` (model, cached, token counts), `relay.rate_limited`, credential, Provider,
+routing, credit, and redemption mutations to Watchtower through a bounded, non-blocking emitter.
+Watchtower being down never blocks inference. Prompt and completion text are never persisted in
+the request ledger or sent in audit events.
 
 ## Build / test
 

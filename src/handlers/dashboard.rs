@@ -167,6 +167,76 @@ pub fn render_stat_tiles(
     format!(r#"<div class="tile-grid" id="rl-stats">{tiles}</div>"#)
 }
 
+/// The Overview uses four operational signals rather than giving six metrics equal visual weight.
+/// Token/cache detail remains available in the dedicated Usage Explorer.
+pub fn render_overview_tiles(
+    window_label: &str,
+    spark_daily: &[DailyUsage],
+    metrics: &DashboardMetrics,
+    now: i64,
+) -> String {
+    let request_values = daily_values(spark_daily, now, |day| day.requests);
+    let cost_values = daily_values(spark_daily, now, |day| day.cost_micro);
+    let error_values = daily_values(spark_daily, now, |day| day.errors);
+    let latency_values = daily_values(spark_daily, now, |day| {
+        if day.requests > 0 {
+            day.latency_ms_sum / day.requests
+        } else {
+            0
+        }
+    });
+    let error_rate = pct(metrics.errors, metrics.requests);
+    let average_latency = if metrics.requests > 0 {
+        metrics.latency_ms_sum / metrics.requests
+    } else {
+        0
+    };
+    let tiles = [
+        render_tile(
+            "rl-kpi--hero",
+            ICON_REQUESTS,
+            &format!("Requests · {window_label}"),
+            &format_count(metrics.requests),
+            &format!(
+                "RPM {} · TPM {}",
+                format_count(metrics.rpm),
+                format_count(metrics.tpm)
+            ),
+            &request_values,
+            true,
+        ),
+        render_tile(
+            "rl-kpi--cost",
+            ICON_COST,
+            "Estimated spend",
+            &usd(metrics.cost_micro),
+            "metered model cost",
+            &cost_values,
+            false,
+        ),
+        render_tile(
+            "rl-kpi--err",
+            ICON_ERRORS,
+            "Error rate",
+            &format!("{error_rate}%"),
+            &format!("{} failed requests", format_count(metrics.errors)),
+            &error_values,
+            false,
+        ),
+        render_tile(
+            "rl-kpi--lat",
+            ICON_LATENCY,
+            "Average latency",
+            &format!("{average_latency} ms"),
+            "end-to-end gateway time",
+            &latency_values,
+            false,
+        ),
+    ]
+    .join("");
+    format!(r#"<div class="rl-kpi-grid rl-kpi-grid--overview" id="rl-stats">{tiles}</div>"#)
+}
+
 pub fn render_analytics_panel(
     base_path: &str,
     window_label: &str,

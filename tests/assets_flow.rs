@@ -29,7 +29,13 @@ fn csrf_pair() -> (String, String) {
 }
 
 /// Seed a key with explicit owner/quota/expiry, returning the plaintext secret.
-async fn seed_key(state: &AppState, id: &str, owner: &str, token_quota: i64, expires_at: i64) -> String {
+async fn seed_key(
+    state: &AppState,
+    id: &str,
+    owner: &str,
+    token_quota: i64,
+    expires_at: i64,
+) -> String {
     let secret = auth::new_api_key_secret();
     state
         .store
@@ -82,18 +88,43 @@ async fn credit_row_decrements_and_refuses_when_exhausted() {
     seed_price(&state, "relay-stub", 1_000_000, 1_000_000).await; // $1/1k both sides
     let secret = seed_key(&state, "ak_credit", "u_alice", -1, 0).await;
     // A tiny credit row: enough for exactly one small request, then exhausted.
-    state.store.adjust_user_credit("u_alice", 10_000, now_secs()).await.unwrap();
+    state
+        .store
+        .adjust_user_credit("u_alice", 10_000, now_secs())
+        .await
+        .unwrap();
     let router = app(state.clone());
 
-    let r1 = router.clone().oneshot(chat(&secret, "relay-stub", "spend it")).await.unwrap();
+    let r1 = router
+        .clone()
+        .oneshot(chat(&secret, "relay-stub", "spend it"))
+        .await
+        .unwrap();
     assert_eq!(r1.status(), StatusCode::OK);
     // The balance was decremented by the computed cost.
-    let bal = state.store.find_user_credit("u_alice").await.unwrap().unwrap().balance_micro;
-    assert!(bal < 10_000, "balance must drop after a priced request (was 10000, now {bal})");
+    let bal = state
+        .store
+        .find_user_credit("u_alice")
+        .await
+        .unwrap()
+        .unwrap()
+        .balance_micro;
+    assert!(
+        bal < 10_000,
+        "balance must drop after a priced request (was 10000, now {bal})"
+    );
 
     // Drain to <= 0 then the next request is refused with insufficient_credit.
-    state.store.adjust_user_credit("u_alice", -bal, now_secs()).await.unwrap();
-    let r2 = router.clone().oneshot(chat(&secret, "relay-stub", "spend it")).await.unwrap();
+    state
+        .store
+        .adjust_user_credit("u_alice", -bal, now_secs())
+        .await
+        .unwrap();
+    let r2 = router
+        .clone()
+        .oneshot(chat(&secret, "relay-stub", "spend it"))
+        .await
+        .unwrap();
     assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
     let v: serde_json::Value = serde_json::from_str(&body_string(r2).await).unwrap();
     assert_eq!(v["error"]["type"], "insufficient_credit");
@@ -126,14 +157,30 @@ async fn no_credit_row_falls_back_to_key_budget_byte_identical() {
         .unwrap();
     let router = app(state.clone());
 
-    let r1 = router.clone().oneshot(chat(&secret, "relay-stub", "burn budget")).await.unwrap();
+    let r1 = router
+        .clone()
+        .oneshot(chat(&secret, "relay-stub", "burn budget"))
+        .await
+        .unwrap();
     assert_eq!(r1.status(), StatusCode::OK);
-    let r2 = router.clone().oneshot(chat(&secret, "relay-stub", "burn budget")).await.unwrap();
+    let r2 = router
+        .clone()
+        .oneshot(chat(&secret, "relay-stub", "burn budget"))
+        .await
+        .unwrap();
     assert_eq!(r2.status(), StatusCode::TOO_MANY_REQUESTS);
     let v: serde_json::Value = serde_json::from_str(&body_string(r2).await).unwrap();
-    assert_eq!(v["error"]["type"], "budget_exceeded", "no credit row => existing budget path");
+    assert_eq!(
+        v["error"]["type"], "budget_exceeded",
+        "no credit row => existing budget path"
+    );
     // No credit row was ever created for the budget-only owner.
-    assert!(state.store.find_user_credit("u_bob").await.unwrap().is_none());
+    assert!(state
+        .store
+        .find_user_credit("u_bob")
+        .await
+        .unwrap()
+        .is_none());
 }
 
 // --------------------------------------------------------------------------- 2. self-service tokens
@@ -170,7 +217,12 @@ async fn self_minted_token_scopes_quota_and_expiry() {
     assert_eq!(keys[0].token_quota, 5_000_000);
     assert!(keys[0].expires_at > now_secs());
     // Another user cannot see it (owner-scoped listing).
-    assert!(state.store.list_api_keys("u_dave").await.unwrap().is_empty());
+    assert!(state
+        .store
+        .list_api_keys("u_dave")
+        .await
+        .unwrap()
+        .is_empty());
 }
 
 #[tokio::test]
@@ -182,10 +234,18 @@ async fn expired_token_is_rejected_and_exhausted_quota_is_refused() {
     let drained = seed_key(&state, "ak_zero", "u_z", 0, 0).await;
     let router = app(state.clone());
 
-    let r_exp = router.clone().oneshot(chat(&expired, "relay-stub", "hi")).await.unwrap();
+    let r_exp = router
+        .clone()
+        .oneshot(chat(&expired, "relay-stub", "hi"))
+        .await
+        .unwrap();
     assert_eq!(r_exp.status(), StatusCode::UNAUTHORIZED);
 
-    let r_zero = router.clone().oneshot(chat(&drained, "relay-stub", "hi")).await.unwrap();
+    let r_zero = router
+        .clone()
+        .oneshot(chat(&drained, "relay-stub", "hi"))
+        .await
+        .unwrap();
     assert_eq!(r_zero.status(), StatusCode::TOO_MANY_REQUESTS);
     let v: serde_json::Value = serde_json::from_str(&body_string(r_zero).await).unwrap();
     assert_eq!(v["error"]["type"], "insufficient_quota");
@@ -197,13 +257,30 @@ async fn priced_request_decrements_token_quota() {
     seed_price(&state, "relay-stub", 1_000_000, 1_000_000).await;
     // Big credit balance so credits never gate; a finite token quota that should shrink.
     let secret = seed_key(&state, "ak_q", "u_q", 5_000_000, 0).await;
-    state.store.adjust_user_credit("u_q", 1_000_000_000, now_secs()).await.unwrap();
+    state
+        .store
+        .adjust_user_credit("u_q", 1_000_000_000, now_secs())
+        .await
+        .unwrap();
     let router = app(state.clone());
 
-    let r = router.clone().oneshot(chat(&secret, "relay-stub", "spend quota")).await.unwrap();
+    let r = router
+        .clone()
+        .oneshot(chat(&secret, "relay-stub", "spend quota"))
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
-    let after = state.store.find_api_key_by_id("ak_q").await.unwrap().unwrap().token_quota;
-    assert!(after < 5_000_000 && after >= 0, "token quota must decrement (now {after})");
+    let after = state
+        .store
+        .find_api_key_by_id("ak_q")
+        .await
+        .unwrap()
+        .unwrap()
+        .token_quota;
+    assert!(
+        (0..5_000_000).contains(&after),
+        "token quota must decrement (now {after})"
+    );
 }
 
 // --------------------------------------------------------------------------- 3. redemption codes
@@ -223,7 +300,9 @@ async fn admin_generates_and_user_redeems_single_use() {
                 .header("x-auth-email", "admin@w33d.xyz")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .header("cookie", cookie)
-                .body(Body::from(format!("csrf_token={token}&count=2&amount_micro=5000000")))
+                .body(Body::from(format!(
+                    "csrf_token={token}&count=2&amount_micro=5000000"
+                )))
                 .unwrap(),
         )
         .await
@@ -246,7 +325,9 @@ async fn admin_generates_and_user_redeems_single_use() {
                 .header("x-auth-groups", "readers")
                 .header("content-type", "application/x-www-form-urlencoded")
                 .header("cookie", c2)
-                .body(Body::from(format!("csrf_token={t2}&count=1&amount_micro=1000000")))
+                .body(Body::from(format!(
+                    "csrf_token={t2}&count=1&amount_micro=1000000"
+                )))
                 .unwrap(),
         )
         .await
@@ -270,7 +351,13 @@ async fn admin_generates_and_user_redeems_single_use() {
         .unwrap();
     assert_eq!(redeem.status(), StatusCode::SEE_OTHER);
     assert_eq!(
-        state.store.find_user_credit("u_frank").await.unwrap().unwrap().balance_micro,
+        state
+            .store
+            .find_user_credit("u_frank")
+            .await
+            .unwrap()
+            .unwrap()
+            .balance_micro,
         5_000_000
     );
 
@@ -290,7 +377,13 @@ async fn admin_generates_and_user_redeems_single_use() {
         .unwrap();
     assert_eq!(again.status(), StatusCode::BAD_REQUEST);
     assert_eq!(
-        state.store.find_user_credit("u_frank").await.unwrap().unwrap().balance_micro,
+        state
+            .store
+            .find_user_credit("u_frank")
+            .await
+            .unwrap()
+            .unwrap()
+            .balance_micro,
         5_000_000
     );
 }
@@ -307,7 +400,12 @@ async fn admin_logs_view_filters_and_is_guarded() {
     // Two served requests populate the log.
     for c in ["first log line here", "second log line here"] {
         assert_eq!(
-            router.clone().oneshot(chat(&secret, "relay-stub", c)).await.unwrap().status(),
+            router
+                .clone()
+                .oneshot(chat(&secret, "relay-stub", c))
+                .await
+                .unwrap()
+                .status(),
             StatusCode::OK
         );
     }
@@ -315,7 +413,12 @@ async fn admin_logs_view_filters_and_is_guarded() {
     // Non-admin is forbidden.
     let forbidden = router
         .clone()
-        .oneshot(Request::get("/admin/logs").header("x-auth-groups", "readers").body(Body::empty()).unwrap())
+        .oneshot(
+            Request::get("/admin/logs")
+                .header("x-auth-groups", "readers")
+                .body(Body::empty())
+                .unwrap(),
+        )
         .await
         .unwrap();
     assert_eq!(forbidden.status(), StatusCode::FORBIDDEN);
@@ -348,7 +451,12 @@ async fn admin_analytics_shows_top_consumers() {
     let secret = seed_key(&state, "ak_an", "u_top", -1, 0).await;
     let router = app(state.clone());
     assert_eq!(
-        router.clone().oneshot(chat(&secret, "relay-stub", "make some usage")).await.unwrap().status(),
+        router
+            .clone()
+            .oneshot(chat(&secret, "relay-stub", "make some usage"))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::OK
     );
 
@@ -366,10 +474,25 @@ async fn admin_analytics_shows_top_consumers() {
     assert_eq!(dash.status(), StatusCode::OK);
     let body = body_string(dash).await;
     assert!(body.contains("top consumers"));
-    assert!(body.contains("u_top"), "the consuming owner appears in the ranking");
+    assert!(
+        body.contains("u_top"),
+        "the consuming owner appears in the ranking"
+    );
     // The new admin sections render natively.
     assert!(body.contains("Redemption codes"));
-    assert!(body.contains("Group ratios"));
+    let routing = router
+        .clone()
+        .oneshot(
+            Request::get("/admin/routing")
+                .header("x-auth-groups", "admins")
+                .header("x-auth-email", "admin@w33d.xyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(routing.status(), StatusCode::OK);
+    assert!(body_string(routing).await.contains("Group ratios"));
 }
 
 // --------------------------------------------------------------------------- 6. group multiplier + alias
@@ -381,7 +504,10 @@ async fn group_multiplier_scales_cost() {
     seed_price(&state, "relay-stub", 1_000_000, 1_000_000).await;
     state
         .store
-        .upsert_group_ratio(&GroupRatio { group_name: "team-2x".to_string(), multiplier_milli: 2000 })
+        .upsert_group_ratio(&GroupRatio {
+            group_name: "team-2x".to_string(),
+            multiplier_milli: 2000,
+        })
         .await
         .unwrap();
     // A grouped key (team-2x) and an ungrouped key, otherwise identical.
@@ -408,11 +534,21 @@ async fn group_multiplier_scales_cost() {
 
     // Distinct prompts so neither rides the other's cache.
     assert_eq!(
-        router.clone().oneshot(chat(&grouped, "relay-stub", "grouped prompt here")).await.unwrap().status(),
+        router
+            .clone()
+            .oneshot(chat(&grouped, "relay-stub", "grouped prompt here"))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::OK
     );
     assert_eq!(
-        router.clone().oneshot(chat(&plain, "relay-stub", "plain prompt here")).await.unwrap().status(),
+        router
+            .clone()
+            .oneshot(chat(&plain, "relay-stub", "plain prompt here"))
+            .await
+            .unwrap()
+            .status(),
         StatusCode::OK
     );
     // Assert each row against ITS OWN token counts (price is 1_000_000/1k => 1000 micro/token), so
@@ -422,8 +558,15 @@ async fn group_multiplier_scales_cost() {
     let base_g = gr.prompt_tokens * 1000 + gr.completion_tokens * 1000;
     let base_p = pr.prompt_tokens * 1000 + pr.completion_tokens * 1000;
     assert!(base_g > 0 && base_p > 0);
-    assert_eq!(gr.cost_micro, base_g * 2, "the 2.0x group multiplier doubles the grouped key's cost");
-    assert_eq!(pr.cost_micro, base_p, "the ungrouped key bills at 1.0x (no multiplier)");
+    assert_eq!(
+        gr.cost_micro,
+        base_g * 2,
+        "the 2.0x group multiplier doubles the grouped key's cost"
+    );
+    assert_eq!(
+        pr.cost_micro, base_p,
+        "the ungrouped key bills at 1.0x (no multiplier)"
+    );
 }
 
 #[tokio::test]
@@ -433,17 +576,27 @@ async fn model_alias_resolves_to_real_model() {
     seed_price(&state, "relay-stub", 1_000_000, 1_000_000).await;
     state
         .store
-        .upsert_model_alias(&ModelAlias { alias: "gpt-fast".to_string(), target: "relay-stub".to_string() })
+        .upsert_model_alias(&ModelAlias {
+            alias: "gpt-fast".to_string(),
+            target: "relay-stub".to_string(),
+        })
         .await
         .unwrap();
     let secret = seed_key(&state, "ak_al", "u_al", -1, 0).await;
     let router = app(state.clone());
 
-    let r = router.clone().oneshot(chat(&secret, "gpt-fast", "alias me")).await.unwrap();
+    let r = router
+        .clone()
+        .oneshot(chat(&secret, "gpt-fast", "alias me"))
+        .await
+        .unwrap();
     assert_eq!(r.status(), StatusCode::OK);
     let logs = state.store.list_request_log("u_al").await.unwrap();
     assert_eq!(logs.len(), 1);
     // Logged/priced as the RESOLVED model, and priced (cost > 0 => the real model's price applied).
     assert_eq!(logs[0].model, "relay-stub");
-    assert!(logs[0].cost_micro > 0, "the alias resolved to a priced real model");
+    assert!(
+        logs[0].cost_micro > 0,
+        "the alias resolved to a priced real model"
+    );
 }

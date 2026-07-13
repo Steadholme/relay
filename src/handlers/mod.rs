@@ -25,6 +25,21 @@ use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::Json;
 
+use crate::model::Channel;
+
+/// A passing Provider probe is operational evidence only while it is recent. The background
+/// monitor may be disabled, so a historical success must not render as permanently healthy.
+pub const PROVIDER_HEALTH_FRESH_SECS: i64 = 15 * 60;
+
+pub fn provider_is_verified(channel: &Channel, now: i64) -> bool {
+    channel.enabled
+        && channel.last_test_at > 0
+        && channel.last_test_at <= now.saturating_add(60)
+        && now.saturating_sub(channel.last_test_at) <= PROVIDER_HEALTH_FRESH_SECS
+        && channel.last_error.trim().is_empty()
+        && !channel.is_auto_banned()
+}
+
 /// Relay-only CSS layered after Odyssey's canonical font, tokens, and components.
 pub const SERVICE_CSS: &str = include_str!("../../static/service.css");
 
@@ -70,6 +85,11 @@ pub const APP_ICON_SVG: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="
 const ICON_CONSOLE: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect width="7" height="9" x="3" y="3" rx="1"/><rect width="7" height="5" x="14" y="3" rx="1"/><rect width="7" height="9" x="14" y="12" rx="1"/><rect width="7" height="5" x="3" y="16" rx="1"/></svg>"##;
 const ICON_ADMIN: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M20 13c0 5-3.5 7.5-7.66 8.95a1 1 0 0 1-.67-.01C7.5 20.5 4 18 4 13V6a1 1 0 0 1 1-1c2 0 4.5-1.2 6.24-2.72a1.17 1.17 0 0 1 1.52 0C14.51 3.81 17 5 19 5a1 1 0 0 1 1 1z"/></svg>"##;
 const ICON_GRID: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>"##;
+const ICON_PLAY: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="m8 5 11 7-11 7V5Z"/><path d="M4 4v16"/></svg>"##;
+const ICON_KEY: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="7.5" cy="15.5" r="4.5"/><path d="m10.7 12.3 8.8-8.8M15 8l2 2m0-4 2 2"/></svg>"##;
+const ICON_USAGE: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M3 3v18h18"/><path d="m7 16 4-5 3 3 5-7"/></svg>"##;
+const ICON_ROUTE: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2"/><circle cx="18" cy="18" r="2"/><path d="M8 6h3a3 3 0 0 1 3 3v6a3 3 0 0 0 3 3"/><path d="m15 15 3 3-3 3"/></svg>"##;
+const ICON_LOGS: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6h16M4 12h16M4 18h10"/><circle cx="18" cy="18" r="2"/></svg>"##;
 const ICON_ACCOUNT: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2"/><circle cx="12" cy="7" r="4"/></svg>"##;
 const ICON_LOGOUT: &str = r##"<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M9 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h4"/><polyline points="16 17 21 12 16 7"/><line x1="21" x2="9" y1="12" y2="12"/></svg>"##;
 const ICON_CARET: &str = r##"<svg class="usermenu__caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="m6 9 6 6 6-6"/></svg>"##;
@@ -83,10 +103,51 @@ const ERROR_HTML: &str = include_str!("../../templates/error.html");
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Section {
-    Console,
-    Models,
+    Overview,
     Playground,
+    Models,
+    Keys,
+    Usage,
     Admin,
+    Providers,
+    Routing,
+    AdminLogs,
+}
+
+impl Section {
+    /// Transitional source-compatible alias for handlers that still call the former Console
+    /// section. New product surfaces should use [`Section::Overview`] directly.
+    #[allow(non_upper_case_globals)]
+    pub const Console: Self = Self::Overview;
+
+    fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "Overview",
+            Self::Playground => "Playground",
+            Self::Models => "Models",
+            Self::Keys => "API Keys",
+            Self::Usage => "Usage",
+            Self::Admin => "Control Overview",
+            Self::Providers => "Providers",
+            Self::Routing => "Routing",
+            Self::AdminLogs => "Audit Logs",
+        }
+    }
+
+    fn workspace(self) -> &'static str {
+        if self.is_operator() {
+            "Operator Control Plane"
+        } else {
+            "Developer Workspace"
+        }
+    }
+
+    fn is_operator(self) -> bool {
+        matches!(
+            self,
+            Self::Admin | Self::Providers | Self::Routing | Self::AdminLogs
+        )
+    }
 }
 
 /// Format epoch seconds as a compact UTC timestamp `YYYY-MM-DD HH:MM:SSZ`.
@@ -128,6 +189,9 @@ pub fn page(
         .replace("{{LANG}}", locale.bcp47())
         .replace("{{TITLE}}", &esc(title))
         .replace("{{NAV}}", &nav(section))
+        .replace("{{MOBILE_NAV}}", &mobile_nav(section))
+        .replace("{{CONTEXT}}", section.label())
+        .replace("{{WORKSPACE}}", section.workspace())
         .replace(
             "{{USERBOX}}",
             &format!(
@@ -197,45 +261,115 @@ pub fn redirect(location: &str) -> Response {
         .into_response()
 }
 
-/// The app-bar section nav. It offers SSO user surfaces to every signed-in user. The admin link is
-/// emitted ONLY on the admin page, so ordinary users are never handed a link that would 403.
+/// Product navigation for the Relay rail. Developer surfaces are always visible. The operator
+/// group is emitted ONLY inside a control-plane section, so ordinary pages never disclose routes
+/// that would return 403.
 pub fn nav(section: Section) -> String {
-    let console = format!(
-        "<a class=\"appnav{active}\" href=\"/\">{icon}<span>Console</span></a>",
-        active = if section == Section::Console {
-            " is-active"
-        } else {
-            ""
-        },
-        icon = ICON_CONSOLE,
-    );
-    let models = format!(
-        "<a class=\"appnav{active}\" href=\"/models\">{icon}<span>Models</span></a>",
-        active = if section == Section::Models {
-            " is-active"
-        } else {
-            ""
-        },
-        icon = ICON_GRID,
-    );
-    let playground = format!(
-        "<a class=\"appnav{active}\" href=\"/playground\">{icon}<span>Playground</span></a>",
-        active = if section == Section::Playground {
-            " is-active"
-        } else {
-            ""
-        },
-        icon = ICON_CONSOLE,
-    );
-    let admin = if section == Section::Admin {
+    let developer = [
+        nav_item("/", "Overview", ICON_CONSOLE, section == Section::Overview),
+        nav_item(
+            "/playground",
+            "Playground",
+            ICON_PLAY,
+            section == Section::Playground,
+        ),
+        nav_item("/models", "Models", ICON_GRID, section == Section::Models),
+        nav_item("/keys", "API Keys", ICON_KEY, section == Section::Keys),
+        nav_item("/usage", "Usage", ICON_USAGE, section == Section::Usage),
+    ]
+    .join("");
+    let operator = if section.is_operator() {
+        let items = [
+            nav_item("/admin", "Overview", ICON_ADMIN, section == Section::Admin),
+            nav_item(
+                "/admin/providers",
+                "Providers",
+                ICON_GRID,
+                section == Section::Providers,
+            ),
+            nav_item(
+                "/admin/routing",
+                "Routing",
+                ICON_ROUTE,
+                section == Section::Routing,
+            ),
+            nav_item(
+                "/admin/logs",
+                "Audit Logs",
+                ICON_LOGS,
+                section == Section::AdminLogs,
+            ),
+        ]
+        .join("");
         format!(
-            "<a class=\"appnav is-active\" href=\"/admin\">{icon}<span>Admin</span></a>",
-            icon = ICON_ADMIN,
+            r#"<div class="relay-rail__group relay-rail__group--operator"><p class="relay-rail__label">Operator Control Plane</p>{}</div>"#,
+            items,
         )
     } else {
         String::new()
     };
-    format!("{console}{models}{playground}{admin}")
+    format!(
+        r#"<div class="relay-rail__group"><p class="relay-rail__label">Developer Workspace</p>{developer}</div>{operator}"#
+    )
+}
+
+fn nav_item(href: &str, label: &str, icon: &str, active: bool) -> String {
+    format!(
+        r#"<a class="appnav relay-nav{active}" href="{href}"{current}>{icon}<span>{label}</span></a>"#,
+        active = if active { " is-active" } else { "" },
+        current = if active { " aria-current=\"page\"" } else { "" },
+    )
+}
+
+fn mobile_nav(section: Section) -> String {
+    if section.is_operator() {
+        return [
+            nav_item("/", "Workspace", ICON_CONSOLE, false),
+            nav_item("/admin", "Overview", ICON_ADMIN, section == Section::Admin),
+            nav_item(
+                "/admin/providers",
+                "Providers",
+                ICON_GRID,
+                section == Section::Providers,
+            ),
+            nav_item(
+                "/admin/routing",
+                "Routing",
+                ICON_ROUTE,
+                section == Section::Routing,
+            ),
+            nav_item(
+                "/admin/logs",
+                "Logs",
+                ICON_LOGS,
+                section == Section::AdminLogs,
+            ),
+        ]
+        .join("");
+    }
+    [
+        nav_item("/", "Overview", ICON_CONSOLE, section == Section::Overview),
+        nav_item(
+            "/playground",
+            "Playground",
+            ICON_PLAY,
+            section == Section::Playground,
+        ),
+        nav_item("/models", "Models", ICON_GRID, section == Section::Models),
+        nav_item("/keys", "Keys", ICON_KEY, section == Section::Keys),
+        nav_item("/usage", "Usage", ICON_USAGE, section == Section::Usage),
+    ]
+    .join("")
+}
+
+/// Compact navigation for the legacy error shell, which does not use the product rail.
+fn error_nav() -> String {
+    [
+        nav_item("/", "Overview", ICON_CONSOLE, true),
+        nav_item("/models", "Models", ICON_GRID, false),
+        nav_item("/playground", "Playground", ICON_PLAY, false),
+    ]
+    .join("")
 }
 
 /// The right side of the app-bar: an "All apps" waffle to the apex portal, then the avatar
@@ -316,8 +450,11 @@ pub fn render_error(
     let body = ERROR_HTML
         .replace("{{CSS}}", app_css())
         .replace("{{ICON}}", APP_ICON_SVG)
-        .replace("{{NAV}}", &nav(Section::Console))
-        .replace("{{USERBOX}}", &format!("{}{}", themeswitch("light"), userbox(email)))
+        .replace("{{NAV}}", &error_nav())
+        .replace(
+            "{{USERBOX}}",
+            &format!("{}{}", themeswitch("light"), userbox(email)),
+        )
         .replace("{{THEME}}", odyssey::html_theme_attr("light"))
         .replace("{{COLOR_SCHEME}}", odyssey::color_scheme_meta("light"))
         .replace("{{STATUS}}", &status.as_u16().to_string())

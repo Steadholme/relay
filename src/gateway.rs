@@ -835,7 +835,7 @@ fn overlap_score(sentence: &str, keywords: &[String]) -> usize {
 
 /// Split text into trimmed, non-empty sentences on `.`/`!`/`?`/newline boundaries.
 fn split_sentences(text: &str) -> Vec<&str> {
-    text.split(|c| matches!(c, '.' | '!' | '?' | '\n'))
+    text.split(['.', '!', '?', '\n'])
         .map(str::trim)
         .filter(|s| !s.is_empty())
         .collect()

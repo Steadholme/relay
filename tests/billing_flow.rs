@@ -6,7 +6,7 @@
 //! CSRF-protected; and `GET /v1/usage` returns the caller key's own windowed totals.
 
 use axum::body::{to_bytes, Body};
-use axum::http::{Request, StatusCode};
+use axum::http::{header, Request, StatusCode};
 use relay::auth;
 use relay::model::{ApiKey, ModelPrice};
 use relay::{app, build_dev_state, now_secs, AppState};
@@ -81,14 +81,21 @@ async fn priced_model_records_cost_micro_and_decrements_budget() {
     let router = app(state.clone());
 
     // First request passes (period usage is 0 at the precheck) and logs the computed cost.
-    let resp1 = router.clone().oneshot(chat(&secret, "burn the budget now")).await.unwrap();
+    let resp1 = router
+        .clone()
+        .oneshot(chat(&secret, "burn the budget now"))
+        .await
+        .unwrap();
     assert_eq!(resp1.status(), StatusCode::OK);
 
     let logs = state.store.list_request_log("u_test").await.unwrap();
     assert_eq!(logs.len(), 1);
     let row = &logs[0];
     // Integer micro-USD cost was computed and is non-zero (the priced path, not the flat fallback).
-    assert!(row.cost_micro > 0, "priced model must record a positive micro-USD cost");
+    assert!(
+        row.cost_micro > 0,
+        "priced model must record a positive micro-USD cost"
+    );
     // cost_usd stays in lockstep with cost_micro (derived, not the empty env map's 0).
     assert!((row.cost_usd - row.cost_micro as f64 / 1_000_000.0).abs() < 1e-9);
     // The cost equals the integer per-1k math over the recorded tokens.
@@ -96,7 +103,11 @@ async fn priced_model_records_cost_micro_and_decrements_budget() {
     assert_eq!(row.cost_micro, expected);
 
     // The second request is refused: the budget was decremented by the computed per-model cost.
-    let resp2 = router.clone().oneshot(chat(&secret, "burn the budget now")).await.unwrap();
+    let resp2 = router
+        .clone()
+        .oneshot(chat(&secret, "burn the budget now"))
+        .await
+        .unwrap();
     assert_eq!(resp2.status(), StatusCode::TOO_MANY_REQUESTS);
     let v: serde_json::Value = serde_json::from_str(&body_string(resp2).await).unwrap();
     assert_eq!(v["error"]["type"], "budget_exceeded");
@@ -110,13 +121,23 @@ async fn unpriced_model_is_backward_compatible_zero_cost() {
     let secret = seed_key(&state).await;
     let router = app(state.clone());
 
-    let resp = router.clone().oneshot(chat(&secret, "no price configured here")).await.unwrap();
+    let resp = router
+        .clone()
+        .oneshot(chat(&secret, "no price configured here"))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
 
     let logs = state.store.list_request_log("u_test").await.unwrap();
     assert_eq!(logs.len(), 1);
-    assert_eq!(logs[0].cost_micro, 0, "unpriced model must cost 0 micro-USD");
-    assert_eq!(logs[0].cost_usd, 0.0, "unpriced model must cost $0 (unchanged)");
+    assert_eq!(
+        logs[0].cost_micro, 0,
+        "unpriced model must cost 0 micro-USD"
+    );
+    assert_eq!(
+        logs[0].cost_usd, 0.0,
+        "unpriced model must cost $0 (unchanged)"
+    );
     // Tokens are still recorded exactly as before.
     assert!(logs[0].prompt_tokens > 0);
 }
@@ -139,7 +160,12 @@ async fn usage_endpoint_returns_caller_totals() {
     // Two DISTINCT prompts => two live request-log rows.
     for content in ["first usage prompt here", "second usage prompt here"] {
         assert_eq!(
-            router.clone().oneshot(chat(&secret, content)).await.unwrap().status(),
+            router
+                .clone()
+                .oneshot(chat(&secret, content))
+                .await
+                .unwrap()
+                .status(),
             StatusCode::OK
         );
     }
@@ -164,7 +190,10 @@ async fn usage_endpoint_returns_caller_totals() {
         v["prompt_tokens"].as_i64().unwrap() + v["completion_tokens"].as_i64().unwrap()
     );
     let micro = v["cost_micro_usd"].as_i64().unwrap();
-    assert!(micro > 0, "priced usage must report a positive micro-USD total");
+    assert!(
+        micro > 0,
+        "priced usage must report a positive micro-USD total"
+    );
     assert!((v["cost_usd"].as_f64().unwrap() - micro as f64 / 1_000_000.0).abs() < 1e-9);
 
     // An unknown/blank window defaults to 30d.
@@ -187,7 +216,7 @@ async fn admin_price_crud_and_guards() {
     let state = build_dev_state();
     let router = app(state.clone());
 
-    // The admin dashboard renders the Pricing + Usage sections natively.
+    // The operator overview keeps estate Usage; Pricing lives in the focused Routing surface.
     let dash = router
         .clone()
         .oneshot(
@@ -201,11 +230,24 @@ async fn admin_price_crud_and_guards() {
         .unwrap();
     assert_eq!(dash.status(), StatusCode::OK);
     let body = body_string(dash).await;
-    assert!(body.contains("Pricing"));
     assert!(body.contains("Usage &amp; cost"));
     assert!(body.contains("Daily cost"));
     // The selected window tab is active.
     assert!(body.contains(r#"class="tab is-active" href="/admin?window=7d""#));
+
+    let routing = router
+        .clone()
+        .oneshot(
+            Request::get("/admin/routing")
+                .header("x-auth-groups", "admins")
+                .header("x-auth-email", "admin@w33d.xyz")
+                .body(Body::empty())
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(routing.status(), StatusCode::OK);
+    assert!(body_string(routing).await.contains("Pricing"));
 
     // A non-admin cannot upsert a price, even with a valid CSRF pair.
     let (cookie, token) = csrf_pair();
@@ -232,7 +274,9 @@ async fn admin_price_crud_and_guards() {
             Request::post("/admin/prices")
                 .header("x-auth-groups", "admins")
                 .header("content-type", "application/x-www-form-urlencoded")
-                .body(Body::from("model=gpt-4o&prompt_per_1k=2500&completion_per_1k=10000"))
+                .body(Body::from(
+                    "model=gpt-4o&prompt_per_1k=2500&completion_per_1k=10000",
+                ))
                 .unwrap(),
         )
         .await
@@ -257,7 +301,13 @@ async fn admin_price_crud_and_guards() {
         .await
         .unwrap();
     assert_eq!(ok.status(), StatusCode::SEE_OTHER);
-    let p = state.store.find_model_price("gpt-4o").await.unwrap().unwrap();
+    assert_eq!(ok.headers()[header::LOCATION], "/admin/routing");
+    let p = state
+        .store
+        .find_model_price("gpt-4o")
+        .await
+        .unwrap()
+        .unwrap();
     assert_eq!(p.prompt_per_1k, 2500);
     assert_eq!(p.completion_per_1k, 10_000);
     assert!(p.enabled);
@@ -277,5 +327,11 @@ async fn admin_price_crud_and_guards() {
         .await
         .unwrap();
     assert_eq!(del.status(), StatusCode::SEE_OTHER);
-    assert!(state.store.find_model_price("gpt-4o").await.unwrap().is_none());
+    assert_eq!(del.headers()[header::LOCATION], "/admin/routing");
+    assert!(state
+        .store
+        .find_model_price("gpt-4o")
+        .await
+        .unwrap()
+        .is_none());
 }

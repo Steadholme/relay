@@ -60,9 +60,17 @@ fn channel(id: &str, base_url: &str, models: &str, enabled: bool) -> Channel {
 #[tokio::test]
 async fn channel_toggle_json_guards_and_flips() {
     let state = build_dev_state();
-    state.store.create_channel(&channel("ch_j", DEAD_UPSTREAM, "m", true)).await.unwrap();
+    state
+        .store
+        .create_channel(&channel("ch_j", DEAD_UPSTREAM, "m", true))
+        .await
+        .unwrap();
     // Give it a failure so the re-enable-clears-counter behavior is observable.
-    state.store.record_channel_failure("ch_j", "boom").await.unwrap();
+    state
+        .store
+        .record_channel_failure("ch_j", "boom")
+        .await
+        .unwrap();
     let router = app(state.clone());
 
     // Non-admin => 403 JSON envelope.
@@ -91,7 +99,11 @@ async fn channel_toggle_json_guards_and_flips() {
     let (cookie, token) = csrf_pair();
     let resp = router
         .clone()
-        .oneshot(admin_json_post("/admin/channels/ch_j/toggle.json", &cookie, format!("csrf_token={token}")))
+        .oneshot(admin_json_post(
+            "/admin/channels/ch_j/toggle.json",
+            &cookie,
+            format!("csrf_token={token}"),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -99,13 +111,25 @@ async fn channel_toggle_json_guards_and_flips() {
     assert_eq!(v["ok"], true);
     assert_eq!(v["enabled"], false);
     assert_eq!(v["failures"], 1);
-    assert!(!state.store.find_channel("ch_j").await.unwrap().unwrap().enabled);
+    assert!(
+        !state
+            .store
+            .find_channel("ch_j")
+            .await
+            .unwrap()
+            .unwrap()
+            .enabled
+    );
 
     // Toggle again => re-enable, which resets the failure counter to 0.
     let (cookie, token) = csrf_pair();
     let resp = router
         .clone()
-        .oneshot(admin_json_post("/admin/channels/ch_j/toggle.json", &cookie, format!("csrf_token={token}")))
+        .oneshot(admin_json_post(
+            "/admin/channels/ch_j/toggle.json",
+            &cookie,
+            format!("csrf_token={token}"),
+        ))
         .await
         .unwrap();
     let v = body_json(resp).await;
@@ -116,13 +140,21 @@ async fn channel_toggle_json_guards_and_flips() {
 #[tokio::test]
 async fn channel_test_json_reports_failure_and_records_latency() {
     let state = build_dev_state();
-    state.store.create_channel(&channel("ch_t", DEAD_UPSTREAM, "probe", true)).await.unwrap();
+    state
+        .store
+        .create_channel(&channel("ch_t", DEAD_UPSTREAM, "probe", true))
+        .await
+        .unwrap();
     let router = app(state.clone());
 
     let (cookie, token) = csrf_pair();
     let resp = router
         .clone()
-        .oneshot(admin_json_post("/admin/channels/ch_t/test.json", &cookie, format!("csrf_token={token}")))
+        .oneshot(admin_json_post(
+            "/admin/channels/ch_t/test.json",
+            &cookie,
+            format!("csrf_token={token}"),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -139,10 +171,14 @@ async fn channel_test_json_reports_failure_and_records_latency() {
 #[tokio::test]
 async fn rendered_admin_page_carries_progressive_hooks_and_script() {
     let state = build_dev_state();
-    state.store.create_channel(&channel("ch_r", DEAD_UPSTREAM, "m", true)).await.unwrap();
+    state
+        .store
+        .create_channel(&channel("ch_r", DEAD_UPSTREAM, "m", true))
+        .await
+        .unwrap();
     let router = app(state);
 
-    let req = Request::get("/admin")
+    let req = Request::get("/admin/providers")
         .header("x-auth-groups", "admins")
         .header("x-auth-email", "admin@w33d.xyz")
         .body(Body::empty())
@@ -158,7 +194,10 @@ async fn rendered_admin_page_carries_progressive_hooks_and_script() {
     // The progressive-enhancement script + toast region are injected (placeholder resolved).
     assert!(page.contains("<script>"));
     assert!(page.contains("id=\"relay-toasts\""));
-    assert!(!page.contains("{{SCRIPT}}"), "the script placeholder must be substituted");
+    assert!(
+        !page.contains("{{SCRIPT}}"),
+        "the script placeholder must be substituted"
+    );
     // The original form route is still present (no-JS fallback preserved).
     assert!(page.contains("action=\"/admin/channels/ch_r/toggle\""));
 }
@@ -166,13 +205,21 @@ async fn rendered_admin_page_carries_progressive_hooks_and_script() {
 #[tokio::test]
 async fn channel_delete_json_removes_the_row() {
     let state = build_dev_state();
-    state.store.create_channel(&channel("ch_d", DEAD_UPSTREAM, "m", true)).await.unwrap();
+    state
+        .store
+        .create_channel(&channel("ch_d", DEAD_UPSTREAM, "m", true))
+        .await
+        .unwrap();
     let router = app(state.clone());
 
     let (cookie, token) = csrf_pair();
     let resp = router
         .clone()
-        .oneshot(admin_json_post("/admin/channels/ch_d/delete.json", &cookie, format!("csrf_token={token}")))
+        .oneshot(admin_json_post(
+            "/admin/channels/ch_d/delete.json",
+            &cookie,
+            format!("csrf_token={token}"),
+        ))
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -216,7 +263,13 @@ async fn key_revoke_json_is_owner_scoped() {
     let resp = router.clone().oneshot(req).await.unwrap();
     let v = body_json(resp).await;
     assert_eq!(v["revoked"], false);
-    assert!(state.store.find_api_key_by_id("ak_owned").await.unwrap().unwrap().is_active());
+    assert!(state
+        .store
+        .find_api_key_by_id("ak_owned")
+        .await
+        .unwrap()
+        .unwrap()
+        .is_active());
 
     // The owner revokes it => revoked=true, key no longer active.
     let (cookie, token) = csrf_pair();
@@ -229,7 +282,13 @@ async fn key_revoke_json_is_owner_scoped() {
     let resp = router.clone().oneshot(req).await.unwrap();
     let v = body_json(resp).await;
     assert_eq!(v["revoked"], true);
-    assert!(!state.store.find_api_key_by_id("ak_owned").await.unwrap().unwrap().is_active());
+    assert!(!state
+        .store
+        .find_api_key_by_id("ak_owned")
+        .await
+        .unwrap()
+        .unwrap()
+        .is_active());
 }
 
 #[tokio::test]
@@ -256,7 +315,9 @@ async fn redeem_json_credits_balance_and_is_single_use() {
         .header("x-auth-email", "r@w33d.xyz")
         .header("content-type", "application/x-www-form-urlencoded")
         .header("cookie", cookie)
-        .body(Body::from(format!("csrf_token={token}&code=GIFTCODE12345678")))
+        .body(Body::from(format!(
+            "csrf_token={token}&code=GIFTCODE12345678"
+        )))
         .unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -266,7 +327,13 @@ async fn redeem_json_credits_balance_and_is_single_use() {
     assert_eq!(v["balance_micro"], 5_000_000);
     assert_eq!(v["balance_usd"], "$5.0000");
     assert_eq!(
-        state.store.find_user_credit("u_redeemer").await.unwrap().unwrap().balance_micro,
+        state
+            .store
+            .find_user_credit("u_redeemer")
+            .await
+            .unwrap()
+            .unwrap()
+            .balance_micro,
         5_000_000
     );
 
@@ -276,13 +343,21 @@ async fn redeem_json_credits_balance_and_is_single_use() {
         .header("x-auth-subject", "u_redeemer")
         .header("content-type", "application/x-www-form-urlencoded")
         .header("cookie", cookie)
-        .body(Body::from(format!("csrf_token={token}&code=GIFTCODE12345678")))
+        .body(Body::from(format!(
+            "csrf_token={token}&code=GIFTCODE12345678"
+        )))
         .unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::BAD_REQUEST);
     assert_eq!(body_json(resp).await["ok"], false);
     assert_eq!(
-        state.store.find_user_credit("u_redeemer").await.unwrap().unwrap().balance_micro,
+        state
+            .store
+            .find_user_credit("u_redeemer")
+            .await
+            .unwrap()
+            .unwrap()
+            .balance_micro,
         5_000_000
     );
 }

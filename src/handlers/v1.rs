@@ -906,6 +906,7 @@ async fn resolve_alias(state: &AppState, model: &str) -> String {
 
 /// Record the request-log row (status `ok`), decrement the caller's credit/quota, and emit the
 /// non-blocking audit event. Never carries prompt text.
+#[allow(clippy::too_many_arguments)] // Ledger fields stay explicit at every accounting call site.
 async fn log_and_audit(
     state: &AppState,
     key: &ApiKey,
@@ -1135,7 +1136,7 @@ pub(crate) async fn stream_completion(
             Ok(resp) => {
                 let upstream_bytes = resp
                     .bytes_stream()
-                    .map(|r| r.map_err(|e| std::io::Error::new(std::io::ErrorKind::Other, e)));
+                    .map(|r| r.map_err(std::io::Error::other));
                 stream_with_accounting(state, key, &req.model, prompt_hash, prompt_estimate, upstream_bytes)
             }
             Err(e) => {

@@ -43,6 +43,7 @@ async fn seed_key(state: &AppState) -> String {
 }
 
 /// A channel row with the routing knobs under test.
+#[allow(clippy::too_many_arguments)] // Test fixture mirrors every routing selector explicitly.
 fn channel(
     id: &str,
     base_url: &str,
@@ -123,7 +124,10 @@ async fn fake_chat(AxumState(seen): AxumState<Seen>, body: String) -> axum::resp
     }
 }
 
-async fn fake_embeddings(AxumState(seen): AxumState<Seen>, body: String) -> axum::response::Response {
+async fn fake_embeddings(
+    AxumState(seen): AxumState<Seen>,
+    body: String,
+) -> axum::response::Response {
     let v: serde_json::Value = serde_json::from_str(&body).unwrap();
     let model = v["model"].as_str().unwrap_or_default().to_string();
     seen.lock().unwrap().push(format!("embed:{model}"));
@@ -184,14 +188,27 @@ async fn channel_routes_rewrites_model_and_caches() {
     let (url, seen) = spawn_fake_upstream().await;
     state
         .store
-        .create_channel(&channel("ch_a", &url, "alias", "alias=real-model", 0, 0, true, true))
+        .create_channel(&channel(
+            "ch_a",
+            &url,
+            "alias",
+            "alias=real-model",
+            0,
+            0,
+            true,
+            true,
+        ))
         .await
         .unwrap();
     let router = app(state.clone());
 
     let payload =
         r#"{"model":"alias","messages":[{"role":"user","content":"route me please"}]}"#.to_string();
-    let resp = router.clone().oneshot(chat_request(&secret, payload.clone())).await.unwrap();
+    let resp = router
+        .clone()
+        .oneshot(chat_request(&secret, payload.clone()))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let body1 = body_string(resp).await;
     let v: serde_json::Value = serde_json::from_str(&body1).unwrap();
@@ -211,10 +228,18 @@ async fn channel_routes_rewrites_model_and_caches() {
 
     // The response cache keeps working through channel routing: the identical request is a
     // byte-identical hit and never touches the upstream again.
-    let resp2 = router.clone().oneshot(chat_request(&secret, payload)).await.unwrap();
+    let resp2 = router
+        .clone()
+        .oneshot(chat_request(&secret, payload))
+        .await
+        .unwrap();
     assert_eq!(resp2.status(), StatusCode::OK);
     assert_eq!(body_string(resp2).await, body1);
-    assert_eq!(seen.lock().unwrap().len(), 1, "cache hit must not re-contact the upstream");
+    assert_eq!(
+        seen.lock().unwrap().len(),
+        1,
+        "cache hit must not re-contact the upstream"
+    );
 }
 
 #[tokio::test]
@@ -225,7 +250,16 @@ async fn retry_falls_through_to_lower_priority_channel() {
     // The top tier always 500s; the lower tier is healthy.
     state
         .store
-        .create_channel(&channel("ch_flaky", &format!("{url}/flaky"), "m", "", 10, 0, true, true))
+        .create_channel(&channel(
+            "ch_flaky",
+            &format!("{url}/flaky"),
+            "m",
+            "",
+            10,
+            0,
+            true,
+            true,
+        ))
         .await
         .unwrap();
     state
@@ -243,7 +277,11 @@ async fn retry_falls_through_to_lower_priority_channel() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "the retry must serve from the healthy tier");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "the retry must serve from the healthy tier"
+    );
     assert_eq!(seen.lock().unwrap().as_slice(), ["chat:m"]);
 
     // The failed channel accrued exactly one consecutive failure; the healthy one none.
@@ -263,7 +301,16 @@ async fn throttle_429_fails_over_to_sibling() {
     // The top tier is rate-limited; the lower tier is healthy and should serve the request.
     state
         .store
-        .create_channel(&channel("ch_throttled", &format!("{url}/throttled"), "m", "", 10, 0, true, true))
+        .create_channel(&channel(
+            "ch_throttled",
+            &format!("{url}/throttled"),
+            "m",
+            "",
+            10,
+            0,
+            true,
+            true,
+        ))
         .await
         .unwrap();
     state
@@ -282,14 +329,35 @@ async fn throttle_429_fails_over_to_sibling() {
         ))
         .await
         .unwrap();
-    assert_eq!(resp.status(), StatusCode::OK, "429 must fail over to the healthy sibling");
+    assert_eq!(
+        resp.status(),
+        StatusCode::OK,
+        "429 must fail over to the healthy sibling"
+    );
     assert_eq!(seen.lock().unwrap().as_slice(), ["chat:m"]);
 
-    let throttled = state.store.find_channel("ch_throttled").await.unwrap().unwrap();
-    assert!(throttled.cooldown_until > now_secs(), "429 must stamp a short cooldown");
-    assert_eq!(throttled.consecutive_failures, 0, "429 must not count as a failure");
-    assert!(throttled.last_error.is_empty(), "429 body must not be stored as last_error");
-    assert!(throttled.enabled, "429 must not disable a healthy-but-throttled channel");
+    let throttled = state
+        .store
+        .find_channel("ch_throttled")
+        .await
+        .unwrap()
+        .unwrap();
+    assert!(
+        throttled.cooldown_until > now_secs(),
+        "429 must stamp a short cooldown"
+    );
+    assert_eq!(
+        throttled.consecutive_failures, 0,
+        "429 must not count as a failure"
+    );
+    assert!(
+        throttled.last_error.is_empty(),
+        "429 body must not be stored as last_error"
+    );
+    assert!(
+        throttled.enabled,
+        "429 must not disable a healthy-but-throttled channel"
+    );
     let ok = state.store.find_channel("ch_ok").await.unwrap().unwrap();
     assert_eq!(ok.consecutive_failures, 0);
 }
@@ -301,7 +369,16 @@ async fn throttle_never_permanent_bans_single_channel() {
     let (url, _seen) = spawn_fake_upstream().await;
     state
         .store
-        .create_channel(&channel("ch_throttled", &format!("{url}/throttled"), "m", "", 0, 0, true, true))
+        .create_channel(&channel(
+            "ch_throttled",
+            &format!("{url}/throttled"),
+            "m",
+            "",
+            0,
+            0,
+            true,
+            true,
+        ))
         .await
         .unwrap();
     let router = app(state.clone());
@@ -311,15 +388,29 @@ async fn throttle_never_permanent_bans_single_channel() {
             .clone()
             .oneshot(chat_request(
                 &secret,
-                format!(r#"{{"model":"m","messages":[{{"role":"user","content":"throttle {i}"}}]}}"#),
+                format!(
+                    r#"{{"model":"m","messages":[{{"role":"user","content":"throttle {i}"}}]}}"#
+                ),
             ))
             .await
             .unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "attempt {i} must surface 502");
-        let c = state.store.find_channel("ch_throttled").await.unwrap().unwrap();
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "attempt {i} must surface 502"
+        );
+        let c = state
+            .store
+            .find_channel("ch_throttled")
+            .await
+            .unwrap()
+            .unwrap();
         assert!(c.enabled, "429 must never auto-disable the channel");
         assert_eq!(c.consecutive_failures, 0, "429 must not bump failure count");
-        assert!(c.cooldown_until > now_secs(), "each 429 should refresh cooldown");
+        assert!(
+            c.cooldown_until > now_secs(),
+            "each 429 should refresh cooldown"
+        );
     }
 }
 
@@ -330,7 +421,16 @@ async fn non_retryable_4xx_does_not_fail_over() {
     let (url, seen) = spawn_fake_upstream().await;
     state
         .store
-        .create_channel(&channel("ch_bad", &format!("{url}/bad"), "m", "", 10, 0, true, true))
+        .create_channel(&channel(
+            "ch_bad",
+            &format!("{url}/bad"),
+            "m",
+            "",
+            10,
+            0,
+            true,
+            true,
+        ))
         .await
         .unwrap();
     state
@@ -351,7 +451,10 @@ async fn non_retryable_4xx_does_not_fail_over() {
         .unwrap();
     // A 4xx means the request itself was rejected — another channel won't fix it: 502, no retry.
     assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
-    assert!(seen.lock().unwrap().is_empty(), "the healthy channel must never be tried");
+    assert!(
+        seen.lock().unwrap().is_empty(),
+        "the healthy channel must never be tried"
+    );
     let bad = state.store.find_channel("ch_bad").await.unwrap().unwrap();
     assert_eq!(bad.consecutive_failures, 1);
 }
@@ -363,13 +466,31 @@ async fn auto_ban_trips_after_three_consecutive_failures() {
     // The only channel for `m` refuses connections; auto_ban is on.
     state
         .store
-        .create_channel(&channel("ch_dead", DEAD_UPSTREAM, "m", "", 0, 0, true, true))
+        .create_channel(&channel(
+            "ch_dead",
+            DEAD_UPSTREAM,
+            "m",
+            "",
+            0,
+            0,
+            true,
+            true,
+        ))
         .await
         .unwrap();
     // A second dead channel WITHOUT auto_ban, on its own model.
     state
         .store
-        .create_channel(&channel("ch_manual", DEAD_UPSTREAM, "m2", "", 0, 0, true, false))
+        .create_channel(&channel(
+            "ch_manual",
+            DEAD_UPSTREAM,
+            "m2",
+            "",
+            0,
+            0,
+            true,
+            false,
+        ))
         .await
         .unwrap();
     let router = app(state.clone());
@@ -383,12 +504,19 @@ async fn auto_ban_trips_after_three_consecutive_failures() {
 
     for i in 1..=3 {
         let resp = router.clone().oneshot(make("m")).await.unwrap();
-        assert_eq!(resp.status(), StatusCode::BAD_GATEWAY, "attempt {i} must 502");
+        assert_eq!(
+            resp.status(),
+            StatusCode::BAD_GATEWAY,
+            "attempt {i} must 502"
+        );
         let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
         assert_eq!(v["error"]["type"], "upstream_error");
     }
     let c = state.store.find_channel("ch_dead").await.unwrap().unwrap();
-    assert!(!c.enabled, "the third consecutive failure must auto-disable the channel");
+    assert!(
+        !c.enabled,
+        "the third consecutive failure must auto-disable the channel"
+    );
     assert_eq!(c.consecutive_failures, 3);
     assert!(c.is_auto_banned());
 
@@ -403,7 +531,12 @@ async fn auto_ban_trips_after_three_consecutive_failures() {
         let resp = router.clone().oneshot(make("m2")).await.unwrap();
         assert_eq!(resp.status(), StatusCode::BAD_GATEWAY);
     }
-    let manual = state.store.find_channel("ch_manual").await.unwrap().unwrap();
+    let manual = state
+        .store
+        .find_channel("ch_manual")
+        .await
+        .unwrap()
+        .unwrap();
     assert!(manual.enabled, "auto_ban=false must never auto-disable");
     assert_eq!(manual.consecutive_failures, 3);
 }
@@ -419,7 +552,16 @@ async fn streaming_routes_through_the_channel_and_records_usage() {
     let (url, seen) = spawn_fake_upstream().await;
     state
         .store
-        .create_channel(&channel("ch_a", &url, "alias", "alias=real-model", 0, 0, true, true))
+        .create_channel(&channel(
+            "ch_a",
+            &url,
+            "alias",
+            "alias=real-model",
+            0,
+            0,
+            true,
+            true,
+        ))
         .await
         .unwrap();
     let router = app(state.clone());
@@ -434,7 +576,10 @@ async fn streaming_routes_through_the_channel_and_records_usage() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
-    assert_eq!(resp.headers().get(header::CONTENT_TYPE).unwrap(), "text/event-stream");
+    assert_eq!(
+        resp.headers().get(header::CONTENT_TYPE).unwrap(),
+        "text/event-stream"
+    );
     let body = body_string(resp).await;
     // The upstream SSE passes through verbatim, and the mapping applied on the stream path too.
     assert!(body.contains("fake-stream"));
@@ -477,7 +622,9 @@ async fn embeddings_route_through_the_channel_with_mapping() {
     let req = Request::post("/v1/embeddings")
         .header("content-type", "application/json")
         .header("authorization", format!("Bearer {secret}"))
-        .body(Body::from(r#"{"model":"embed-model","input":"vectorize me"}"#))
+        .body(Body::from(
+            r#"{"model":"embed-model","input":"vectorize me"}"#,
+        ))
         .unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
@@ -499,17 +646,37 @@ async fn models_lists_union_of_enabled_channels() {
     let secret = seed_key(&state).await;
     state
         .store
-        .create_channel(&channel("ch_1", "http://a", "gpt-4o,fast", "", 0, 0, true, true))
+        .create_channel(&channel(
+            "ch_1",
+            "http://a",
+            "gpt-4o,fast",
+            "",
+            0,
+            0,
+            true,
+            true,
+        ))
         .await
         .unwrap();
     state
         .store
-        .create_channel(&channel("ch_2", "http://b", "fast,extra", "", 5, 0, true, true))
+        .create_channel(&channel(
+            "ch_2",
+            "http://b",
+            "fast,extra",
+            "",
+            5,
+            0,
+            true,
+            true,
+        ))
         .await
         .unwrap();
     state
         .store
-        .create_channel(&channel("ch_3", "http://c", "hidden", "", 0, 0, false, true))
+        .create_channel(&channel(
+            "ch_3", "http://c", "hidden", "", 0, 0, false, true,
+        ))
         .await
         .unwrap();
 
@@ -520,7 +687,12 @@ async fn models_lists_union_of_enabled_channels() {
     let resp = app(state).oneshot(req).await.unwrap();
     assert_eq!(resp.status(), StatusCode::OK);
     let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    let ids: Vec<&str> = v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    let ids: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
     // Sorted union, deduped, DISABLED channels excluded.
     assert_eq!(ids, vec!["extra", "fast", "gpt-4o"]);
 }
@@ -555,7 +727,12 @@ async fn no_channel_rows_keeps_the_original_stub_path() {
         .unwrap();
     let resp = router.clone().oneshot(req).await.unwrap();
     let v: serde_json::Value = serde_json::from_str(&body_string(resp).await).unwrap();
-    let ids: Vec<&str> = v["data"].as_array().unwrap().iter().map(|m| m["id"].as_str().unwrap()).collect();
+    let ids: Vec<&str> = v["data"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|m| m["id"].as_str().unwrap())
+        .collect();
     assert_eq!(ids, vec!["relay-stub", "relay-embed-stub"]);
 }
 
@@ -591,9 +768,14 @@ async fn admin_channel_crud_guards_and_lifecycle() {
         .header("x-auth-groups", "readers")
         .header("content-type", "application/x-www-form-urlencoded")
         .header("cookie", cookie)
-        .body(Body::from(format!("csrf_token={token}&name=x&base_url=http%3A%2F%2Fx")))
+        .body(Body::from(format!(
+            "csrf_token={token}&name=x&base_url=http%3A%2F%2Fx"
+        )))
         .unwrap();
-    assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
 
     // Admin but missing CSRF => 400.
     let req = Request::post("/admin/channels")
@@ -601,12 +783,22 @@ async fn admin_channel_crud_guards_and_lifecycle() {
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from("name=x&base_url=http%3A%2F%2Fx"))
         .unwrap();
-    assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
 
     // Admin + CSRF but missing required fields => 400.
     let (cookie, token) = csrf_pair();
-    let req = admin_post("/admin/channels", &cookie, format!("csrf_token={token}&name=&base_url="));
-    assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    let req = admin_post(
+        "/admin/channels",
+        &cookie,
+        format!("csrf_token={token}&name=&base_url="),
+    );
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
 
     // Create.
     let (cookie, token) = csrf_pair();
@@ -615,8 +807,13 @@ async fn admin_channel_crud_guards_and_lifecycle() {
          api_key=sk-supersecretvalue123&models=gpt-4o%2Cfast&model_mapping=fast%3Dgpt-4o-mini&\
          priority=7&weight=42&enabled=on&auto_ban=on"
     );
-    let resp = router.clone().oneshot(admin_post("/admin/channels", &cookie, form)).await.unwrap();
+    let resp = router
+        .clone()
+        .oneshot(admin_post("/admin/channels", &cookie, form))
+        .await
+        .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()[header::LOCATION], "/admin/providers");
     let listed = state.store.list_channels().await.unwrap();
     assert_eq!(listed.len(), 1);
     let c = &listed[0];
@@ -630,7 +827,7 @@ async fn admin_channel_crud_guards_and_lifecycle() {
     let id = c.id.clone();
 
     // The dashboard lists the channel; the api_key plaintext NEVER renders.
-    let req = Request::get("/admin")
+    let req = Request::get("/admin/providers")
         .header("x-auth-groups", "admins")
         .header("x-auth-email", "admin@w33d.xyz")
         .body(Body::empty())
@@ -640,14 +837,20 @@ async fn admin_channel_crud_guards_and_lifecycle() {
     let page = body_string(resp).await;
     assert!(page.contains("openai-primary"));
     assert!(page.contains("enabled"));
-    assert!(!page.contains("sk-supersecretvalue123"), "the upstream key must be masked");
+    assert!(
+        !page.contains("sk-supersecretvalue123"),
+        "the upstream key must be masked"
+    );
 
     // Edit page: admin-only, prefilled, no key echo.
     let req = Request::get(format!("/admin/channels/{id}"))
         .header("x-auth-groups", "readers")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
     let req = Request::get(format!("/admin/channels/{id}"))
         .header("x-auth-groups", "admins")
         .body(Body::empty())
@@ -670,13 +873,21 @@ async fn admin_channel_crud_guards_and_lifecycle() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()[header::LOCATION], "/admin/providers");
     let c = state.store.find_channel(&id).await.unwrap().unwrap();
     assert_eq!(c.name, "renamed");
     assert_eq!(c.priority, 1);
-    assert_eq!(c.api_key, "sk-supersecretvalue123", "blank key on edit keeps the stored one");
+    assert_eq!(
+        c.api_key, "sk-supersecretvalue123",
+        "blank key on edit keeps the stored one"
+    );
 
     // Toggle: disable, then re-enable (which resets the failure counter).
-    state.store.record_channel_failure(&id, "boom").await.unwrap();
+    state
+        .store
+        .record_channel_failure(&id, "boom")
+        .await
+        .unwrap();
     let (cookie, token) = csrf_pair();
     let resp = router
         .clone()
@@ -688,6 +899,7 @@ async fn admin_channel_crud_guards_and_lifecycle() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()[header::LOCATION], "/admin/providers");
     let c = state.store.find_channel(&id).await.unwrap().unwrap();
     assert!(!c.enabled);
     assert_eq!(c.consecutive_failures, 1, "disable preserves the counter");
@@ -711,7 +923,10 @@ async fn admin_channel_crud_guards_and_lifecycle() {
         .header("content-type", "application/x-www-form-urlencoded")
         .body(Body::from(""))
         .unwrap();
-    assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::BAD_REQUEST);
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::BAD_REQUEST
+    );
     let (cookie, token) = csrf_pair();
     let req = Request::post(format!("/admin/channels/{id}/delete"))
         .header("x-auth-groups", "readers")
@@ -719,7 +934,10 @@ async fn admin_channel_crud_guards_and_lifecycle() {
         .header("cookie", cookie)
         .body(Body::from(format!("csrf_token={token}")))
         .unwrap();
-    assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
 
     // Delete.
     let (cookie, token) = csrf_pair();
@@ -733,6 +951,7 @@ async fn admin_channel_crud_guards_and_lifecycle() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()[header::LOCATION], "/admin/providers");
     assert!(state.store.list_channels().await.unwrap().is_empty());
 }
 
@@ -741,7 +960,16 @@ async fn admin_channels_page_shows_cooling_pill() {
     let state = build_dev_state();
     state
         .store
-        .create_channel(&channel("ch_cool", "http://upstream", "m", "", 0, 0, true, true))
+        .create_channel(&channel(
+            "ch_cool",
+            "http://upstream",
+            "m",
+            "",
+            0,
+            0,
+            true,
+            true,
+        ))
         .await
         .unwrap();
     state
@@ -751,13 +979,16 @@ async fn admin_channels_page_shows_cooling_pill() {
         .unwrap();
     let router = app(state.clone());
 
-    let req = Request::get("/admin")
+    let req = Request::get("/admin/providers")
         .header("x-auth-groups", "readers")
         .body(Body::empty())
         .unwrap();
-    assert_eq!(router.clone().oneshot(req).await.unwrap().status(), StatusCode::FORBIDDEN);
+    assert_eq!(
+        router.clone().oneshot(req).await.unwrap().status(),
+        StatusCode::FORBIDDEN
+    );
 
-    let req = Request::get("/admin")
+    let req = Request::get("/admin/providers")
         .header("x-auth-groups", "admins")
         .body(Body::empty())
         .unwrap();
@@ -765,7 +996,10 @@ async fn admin_channels_page_shows_cooling_pill() {
     assert_eq!(resp.status(), StatusCode::OK);
     let page = body_string(resp).await;
     assert!(page.contains("enabled"));
-    assert!(page.contains("cooling ·"), "cooldown pill must render on the channels table");
+    assert!(
+        page.contains("cooling ·"),
+        "cooldown pill must render on the channels table"
+    );
 }
 
 #[tokio::test]
@@ -791,9 +1025,14 @@ async fn admin_channel_test_records_latency_and_result() {
         .await
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
+    assert_eq!(resp.headers()[header::LOCATION], "/admin/providers");
     assert_eq!(seen.lock().unwrap().as_slice(), ["chat:probe-model"]);
     let c = state.store.find_channel("ch_t").await.unwrap().unwrap();
-    assert!(c.last_test_ms >= 1, "latency must be recorded, got {}", c.last_test_ms);
+    assert!(
+        c.last_test_ms >= 1,
+        "latency must be recorded, got {}",
+        c.last_test_ms
+    );
     assert!(c.last_error.is_empty());
 
     // Point the channel at a dead socket: the test records the failure.
@@ -812,13 +1051,19 @@ async fn admin_channel_test_records_latency_and_result() {
         .unwrap();
     assert_eq!(resp.status(), StatusCode::SEE_OTHER);
     let c = state.store.find_channel("ch_t").await.unwrap().unwrap();
-    assert!(!c.last_error.is_empty(), "a failed test must record its error");
+    assert!(
+        !c.last_error.is_empty(),
+        "a failed test must record its error"
+    );
 
     // The dashboard renders the failing pill.
-    let req = Request::get("/admin")
+    let req = Request::get("/admin/providers")
         .header("x-auth-groups", "admins")
         .body(Body::empty())
         .unwrap();
     let page = body_string(router.clone().oneshot(req).await.unwrap()).await;
-    assert!(page.contains("fail ·"), "the last-test pill must surface the failure");
+    assert!(
+        page.contains("fail ·"),
+        "the last-test pill must surface the failure"
+    );
 }

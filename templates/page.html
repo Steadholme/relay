@@ -8,24 +8,54 @@
   <style>{{CSS}}</style>
 </head>
 <body class="page-console">
-  <header class="appbar">
-    <a class="appbar__brand" href="/" aria-label="HOLDFAST Relay">
-      <span class="app-tile" style="--app:var(--brand);--app-soft:var(--brand-soft)" aria-hidden="true">{{ICON}}</span>
-      <span class="appbar__name"><b>Relay</b><span>ai.w33d.xyz</span></span>
-    </a>
-    <nav class="appbar__nav" aria-label="Relay sections">{{NAV}}</nav>
-    <span class="appbar__spacer"></span>
-    <div class="appbar__right">{{USERBOX}}</div>
-  </header>
+  <a class="skip-link" href="#relay-main">Skip to content</a>
+  <div class="relay-shell">
+    <aside class="relay-rail" aria-label="Relay product navigation">
+      <a class="appbar__brand relay-rail__brand" href="/" aria-label="Relay overview">
+        <span class="app-tile" style="--app:var(--brand);--app-soft:var(--brand-soft)" aria-hidden="true">{{ICON}}</span>
+        <span class="appbar__name"><b>Relay</b><span>AI Gateway</span></span>
+      </a>
+      <nav class="appbar__nav relay-rail__nav" aria-label="Relay sections">{{NAV}}</nav>
+      <section class="relay-rail__traffic" aria-label="Gateway routing path">
+        <div class="relay-rail__traffic-head"><span class="relay-path-dot" aria-hidden="true"></span><span>Traffic path</span></div>
+        <div class="relay-rail__pipeline" aria-hidden="true">
+          <span>Request</span><i></i><span>Model</span><i></i><span>Provider</span>
+        </div>
+        <p>OpenAI-compatible edge with policy-aware routing.</p>
+      </section>
+      <a class="relay-rail__all" href="https://w33d.xyz">HOLDFAST products <span aria-hidden="true">↗</span></a>
+    </aside>
 
-  <main class="console">
-    {{BODY}}
-  </main>
+    <div class="relay-stage">
+      <header class="appbar relay-contextbar">
+        <a class="relay-contextbar__mobile-brand" href="/" aria-label="Relay overview">
+          <span class="app-tile" style="--app:var(--brand);--app-soft:var(--brand-soft)" aria-hidden="true">{{ICON}}</span>
+          <b>Relay</b>
+        </a>
+        <div class="relay-contextbar__scope">
+          <span>{{WORKSPACE}}</span>
+          <strong>{{CONTEXT}}</strong>
+        </div>
+        <div class="relay-contextbar__route" aria-label="Data plane path: request to model to provider">
+          <span>Request</span><i aria-hidden="true"></i><span>Model</span><i aria-hidden="true"></i><span>Provider</span>
+          <b><span class="relay-path-dot" aria-hidden="true"></span>Data plane</b>
+        </div>
+        <span class="appbar__spacer"></span>
+        <div class="appbar__right">{{USERBOX}}</div>
+      </header>
 
-  <footer class="site-foot">
-    <span>HOLDFAST · Relay — sovereign LLM gateway</span>
-    <span><a href="/">Console</a> · <a href="https://w33d.xyz">All apps</a></span>
-  </footer>
+      <main class="console relay-canvas" id="relay-main">
+        {{BODY}}
+      </main>
+
+      <footer class="site-foot relay-foot">
+        <span>HOLDFAST · Relay — sovereign LLM gateway</span>
+        <span><a href="/">Overview</a> · <a href="https://w33d.xyz">All apps</a></span>
+      </footer>
+    </div>
+  </div>
+
+  <nav class="relay-bottomnav" aria-label="Relay mobile navigation">{{MOBILE_NAV}}</nav>
 
   <!-- Live region for optimistic-action feedback (progressive enhancement; empty without JS). -->
   <div id="relay-toasts" class="toast-region" role="status" aria-live="polite" aria-atomic="false" data-toast-host></div>

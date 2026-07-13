@@ -220,7 +220,14 @@ pub async fn logs(
     let csrf = auth::new_csrf_token();
     Ok(html_with_csrf(
         StatusCode::OK,
-        page(Section::Admin, "Relay Admin", Some(&who.email), theme, loc, &body),
+        page(
+            Section::AdminLogs,
+            "Request Logs",
+            Some(&who.email),
+            theme,
+            loc,
+            &body,
+        ),
         &csrf,
     ))
 }
@@ -373,7 +380,14 @@ pub async fn create_redemptions(
     let body = render_codes_reveal(&codes, amount);
     Ok(html_with_csrf(
         StatusCode::OK,
-        page(Section::Admin, "Relay Admin", Some(&who.email), theme, loc, &body),
+        page(
+            Section::Admin,
+            "Relay Admin",
+            Some(&who.email),
+            theme,
+            loc,
+            &body,
+        ),
         &csrf,
     ))
 }
@@ -460,7 +474,7 @@ pub async fn upsert_ratio(
         &group,
         &format!("set group multiplier to {multiplier_milli} milli"),
     ));
-    Ok(redirect("/admin"))
+    Ok(redirect("/admin/routing"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -490,7 +504,7 @@ pub async fn delete_ratio(
             "admin removed a group multiplier",
         ));
     }
-    Ok(redirect("/admin"))
+    Ok(redirect("/admin/routing"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -533,7 +547,7 @@ pub async fn upsert_alias(
         &alias,
         &format!("aliased model to {target}"),
     ));
-    Ok(redirect("/admin"))
+    Ok(redirect("/admin/routing"))
 }
 
 #[derive(Debug, Deserialize)]
@@ -563,7 +577,7 @@ pub async fn delete_alias(
             "admin removed a model alias",
         ));
     }
-    Ok(redirect("/admin"))
+    Ok(redirect("/admin/routing"))
 }
 
 // ===========================================================================

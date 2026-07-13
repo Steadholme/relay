@@ -1,10 +1,10 @@
 //! The SSO web console (`ai.w33d.xyz/`): API-key management + usage at a glance.
 //!
-//! Mounted behind the gateway `auth=sso` route — the identity is taken from the injected
-//! `X-Auth-Subject` / `X-Auth-Email` (Relay trusts these; it is internal-only). The console shows
-//! the signed-in user's keys (create / revoke), recent request log, cache hit-rate, and the
-//! upstream status. A freshly minted key's plaintext is shown EXACTLY ONCE; only its SHA-256 hash
-//! is stored. Every POST is double-submit CSRF protected.
+//! Mounted behind the gateway `auth=sso` route — in production the injected identity must carry
+//! Sluice's valid HMAC signature before these handlers run. The workspace shows the signed-in
+//! user's keys, usage, request evidence, model contract, and live Provider readiness. A freshly
+//! minted key's plaintext is shown EXACTLY ONCE; only its SHA-256 hash is stored. Every POST is
+//! double-submit CSRF protected.
 
 use axum::extract::{Path, Query, State};
 use axum::http::{HeaderMap, StatusCode};
@@ -20,9 +20,10 @@ use crate::handlers::dashboard::{self, RankRow};
 use crate::handlers::rl_chart::rl_cat_index;
 use crate::handlers::v1::window_secs;
 use crate::handlers::{
-    esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect, short, Section,
+    esc, fmt_ts, html_with_csrf, json_error, json_ok, page, provider_is_verified, redirect, short,
+    Section,
 };
-use crate::model::{ApiKey, KeyUsage, RequestLog};
+use crate::model::{ApiKey, Channel, KeyUsage, ModelAlias, RequestLog};
 use crate::{now_secs, random_alnum, AppState};
 
 const KEY_ID_LEN: usize = 16;
@@ -51,7 +52,17 @@ pub async fn index(
             .and_then(|v| v.to_str().ok()),
     );
     let csrf = auth::new_csrf_token();
-    render_msg(&state, &who, theme, loc, &csrf, Reveal::None, &q.window, &q.chart).await
+    render_msg(
+        &state,
+        &who,
+        theme,
+        loc,
+        &csrf,
+        Reveal::None,
+        &q.window,
+        &q.chart,
+    )
+    .await
 }
 
 #[derive(Debug, Deserialize)]
@@ -60,6 +71,68 @@ pub struct DashboardQuery {
     pub window: String,
     #[serde(default)]
     pub chart: String,
+}
+
+// ===========================================================================
+// GET /keys — developer credential workspace
+// ===========================================================================
+
+pub async fn keys(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let locale = odyssey::resolve_locale(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+        headers
+            .get(axum::http::header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let csrf = auth::new_csrf_token();
+    render_keys_msg(&state, &who, theme, locale, &csrf, Reveal::None).await
+}
+
+// ===========================================================================
+// GET /usage — owner-scoped analytics and request history
+// ===========================================================================
+
+pub async fn usage(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(q): Query<DashboardQuery>,
+) -> Response {
+    let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let locale = odyssey::resolve_locale(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|v| v.to_str().ok()),
+        headers
+            .get(axum::http::header::ACCEPT_LANGUAGE)
+            .and_then(|v| v.to_str().ok()),
+    );
+    let csrf = auth::new_csrf_token();
+    let body = build_usage(&state, &who, &q.window, &q.chart).await;
+    html_with_csrf(
+        StatusCode::OK,
+        page(
+            Section::Usage,
+            "Usage",
+            Some(&who.email),
+            theme,
+            locale,
+            &body,
+        ),
+        &csrf,
+    )
 }
 
 // ===========================================================================
@@ -111,15 +184,13 @@ pub async fn create_key(
     let name = form.name.trim();
     let csrf = auth::new_csrf_token();
     if name.is_empty() {
-        return Ok(render_msg(
+        return Ok(render_keys_msg(
             &state,
             &who,
             theme,
             loc,
             &csrf,
             Reveal::Error("Key name cannot be empty."),
-            "",
-            "",
         )
         .await);
     }
@@ -159,7 +230,7 @@ pub async fn create_key(
         "api key minted",
     ));
 
-    Ok(render_msg(&state, &who, theme, loc, &csrf, Reveal::Secret(&secret), "", "").await)
+    Ok(render_keys_msg(&state, &who, theme, loc, &csrf, Reveal::Secret(&secret)).await)
 }
 
 // ===========================================================================
@@ -197,7 +268,7 @@ pub async fn revoke_key(
             "api key revoked",
         ));
     }
-    Ok(redirect("/"))
+    Ok(redirect("/keys"))
 }
 
 /// `POST /keys/{id}/revoke.json` — JSON sibling of [`revoke_key`] (progressive enhancement). Same
@@ -285,7 +356,7 @@ pub async fn set_budget(
             "api key budget updated",
         ));
     }
-    Ok(redirect("/"))
+    Ok(redirect("/keys"))
 }
 
 // ===========================================================================
@@ -299,37 +370,99 @@ enum Reveal<'a> {
     Error(&'a str),
 }
 
-/// Render the dashboard with a freshly minted secret / error banner.
-async fn render_msg(
+async fn render_keys_msg(
     state: &AppState,
     who: &Identity,
     theme: &str,
     locale: odyssey::Locale,
     csrf: &str,
     reveal: Reveal<'_>,
-    window: &str,
-    chart: &str,
 ) -> Response {
     let status = match reveal {
         Reveal::Error(_) => StatusCode::BAD_REQUEST,
         _ => StatusCode::OK,
     };
-    let body = build_dashboard(state, who, csrf, &reveal, window, chart).await;
+    let keys = state
+        .store
+        .list_api_keys(&who.subject)
+        .await
+        .unwrap_or_default();
+    let usage = usage_for_keys_since(state, &keys, now_secs() - DAY_SECS * 30).await;
+    let body = render_keys_page(&keys, &usage, csrf, &reveal);
     html_with_csrf(
         status,
-        page(Section::Console, "Relay", Some(&who.email), theme, locale, &body),
+        page(
+            Section::Keys,
+            "API Keys",
+            Some(&who.email),
+            theme,
+            locale,
+            &body,
+        ),
         csrf,
     )
 }
 
-async fn build_dashboard(
-    state: &AppState,
-    who: &Identity,
+fn render_keys_page(
+    keys: &[ApiKey],
+    usage: &[KeyUsage],
     csrf: &str,
     reveal: &Reveal<'_>,
-    window: &str,
-    chart: &str,
 ) -> String {
+    let active = keys.iter().filter(|key| key.is_active()).count();
+    let banner = render_banner(reveal);
+    let key_list = render_keys(keys, usage, csrf);
+    let create = render_key_create(csrf);
+    let quickstart = if keys.is_empty() {
+        r##"<section class="rl-quickstart" aria-labelledby="first-call-title">
+  <div class="rl-quickstart__head"><span class="eyebrow">FIRST API CALL</span><h2 id="first-call-title">From zero to a metered request</h2><p>Create a scoped credential, copy it once, then verify it against the real Relay data plane.</p></div>
+  <ol>
+    <li class="rl-quickstart__step"><span>01</span><div><b>Create a key</b><small>Choose its group, spend cap, and expiry before the secret exists.</small></div></li>
+    <li class="rl-quickstart__step"><span>02</span><div><b>Store the secret</b><small>Relay keeps only its SHA-256 hash and will not show the plaintext again.</small></div></li>
+    <li class="rl-quickstart__step"><span>03</span><div><b>Run the request</b><small>Open Playground or use the generated curl against ai.w33d.xyz.</small></div></li>
+  </ol>
+</section>"##
+            .to_string()
+    } else {
+        String::new()
+    };
+    format!(
+        r##"<header class="rl-pagehead">
+  <div><span class="eyebrow">DEVELOPER WORKSPACE</span><h1>API Keys</h1><p>Issue least-privilege credentials for applications and people. Secrets are revealed exactly once.</p></div>
+  <div class="rl-pagehead__meta"><span><b>{active}</b> active</span><span><b>{total}</b> total</span></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/playground">Open Playground</a><a class="btn btn-primary" href="#create-key">Create key</a></div>
+</header>
+{banner}{quickstart}
+<div class="rl-key-grid">
+  <section class="card"><div class="card__head"><h2>Your credentials</h2><span class="muted">Last 30 days</span></div><div class="card__body"><ul class="key-list">{key_list}</ul></div></section>
+  <section class="card" id="create-key"><div class="card__head"><h2>Create key</h2></div><div class="card__body">{create}</div></section>
+</div>"##,
+        active = active,
+        total = keys.len(),
+        banner = banner,
+        quickstart = quickstart,
+        key_list = key_list,
+        create = create,
+    )
+}
+
+fn render_key_create(csrf: &str) -> String {
+    format!(
+        r##"<form method="post" action="/keys" class="rl-create-key">
+  <input type="hidden" name="csrf_token" value="{csrf}">
+  <div class="field"><label for="name">Key name</label><input type="text" id="name" name="name" maxlength="100" placeholder="e.g. production-agent" autocomplete="off" required><p class="hint">Use one key per application or environment so usage and revocation stay attributable.</p></div>
+  <div class="rl-create-key__scope">
+    <div class="field"><label for="group">Routing group</label><input type="text" id="group" name="group" maxlength="64" placeholder="blank = default pool" autocomplete="off"><p class="hint">Restrict traffic to Providers in the same group.</p></div>
+    <div class="field"><label for="quota">Lifetime spend cap <span class="key-item__meta">(micro-USD)</span></label><input type="number" id="quota" name="quota" min="0" step="1" placeholder="blank = unlimited" autocomplete="off"><p class="hint">1,000,000 micro-USD equals $1.00.</p></div>
+    <div class="field"><label for="expires_days">Expiry <span class="key-item__meta">(days)</span></label><input type="number" id="expires_days" name="expires_days" min="0" step="1" placeholder="blank = never" autocomplete="off"><p class="hint">Short-lived keys reduce recovery cost after accidental disclosure.</p></div>
+  </div>
+  <div class="actions"><button class="btn btn-primary" type="submit">Create and reveal key</button></div>
+</form>"##,
+        csrf = esc(csrf),
+    )
+}
+
+async fn build_usage(state: &AppState, who: &Identity, window: &str, chart: &str) -> String {
     let keys = state
         .store
         .list_api_keys(&who.subject)
@@ -345,17 +478,10 @@ async fn build_dashboard(
         .usage_by_key(&who.subject)
         .await
         .unwrap_or_default();
-    let credit = state
-        .store
-        .find_user_credit(&who.subject)
-        .await
-        .ok()
-        .flatten();
-
-    let (win_label, win_secs) = window_secs(window);
+    let (window_label, window_seconds) = window_secs(window);
     let now = now_secs();
-    let since = now - win_secs;
-    let chart_since = if win_label == "24h" {
+    let since = now - window_seconds;
+    let chart_since = if window_label == "24h" {
         now - DAY_SECS * 7
     } else {
         since
@@ -382,6 +508,115 @@ async fn build_dashboard(
         .unwrap_or_default();
     let key_rollup = usage_for_keys_since(state, &keys, since).await;
     let minute = usage_for_keys_since(state, &keys, now - 60).await;
+    let mut metrics = dashboard::metrics_from_daily(&window_daily);
+    metrics.rpm = minute.iter().map(|row| row.requests).sum();
+    metrics.tpm = minute
+        .iter()
+        .map(|row| row.prompt_tokens + row.completion_tokens)
+        .sum();
+    let model_rows = dashboard::model_rank_rows_from_daily(&rank_daily_model);
+    let consumer_rows = key_rank_rows(&key_rollup, &keys);
+    let stats = dashboard::render_stat_tiles(window_label, &spark_daily, &metrics, now);
+    let analytics = dashboard::render_analytics_panel(
+        "/usage",
+        window_label,
+        chart,
+        &chart_daily_model,
+        &model_rows,
+        &consumer_rows,
+        now,
+    );
+    let request_log = render_log(&log);
+    let per_key = render_usage(&usage, &keys);
+    format!(
+        r##"<header class="rl-pagehead">
+  <div><span class="eyebrow">USAGE EXPLORER</span><h1>Traffic, cost, and failures</h1><p>Owner-scoped telemetry without prompt or completion content. Relay stores hashes, tokens, latency, outcome, and cost metadata only.</p></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/models">Review model pricing</a><a class="btn btn-primary" href="/playground">Run a request</a></div>
+</header>
+{stats}{analytics}
+<div class="rl-usage-layout">
+  <section class="card"><div class="card__head"><h2>Recent requests</h2><span class="muted">Prompt content is never stored</span></div><div class="card__body--list">{request_log}</div></section>
+  <section class="card"><div class="card__head"><h2>Per-key totals</h2><a href="/keys">Manage keys</a></div><div class="card__body--list">{per_key}</div></section>
+</div>"##,
+        stats = stats,
+        analytics = analytics,
+        request_log = request_log,
+        per_key = per_key,
+    )
+}
+
+/// Render the dashboard with a freshly minted secret / error banner.
+#[allow(clippy::too_many_arguments)] // Rendering context mirrors the GET query + reveal state.
+async fn render_msg(
+    state: &AppState,
+    who: &Identity,
+    theme: &str,
+    locale: odyssey::Locale,
+    csrf: &str,
+    reveal: Reveal<'_>,
+    window: &str,
+    chart: &str,
+) -> Response {
+    let status = match reveal {
+        Reveal::Error(_) => StatusCode::BAD_REQUEST,
+        _ => StatusCode::OK,
+    };
+    let body = build_dashboard(state, who, csrf, &reveal, window, chart).await;
+    html_with_csrf(
+        status,
+        page(
+            Section::Console,
+            "Relay",
+            Some(&who.email),
+            theme,
+            locale,
+            &body,
+        ),
+        csrf,
+    )
+}
+
+async fn build_dashboard(
+    state: &AppState,
+    who: &Identity,
+    csrf: &str,
+    reveal: &Reveal<'_>,
+    window: &str,
+    _chart: &str,
+) -> String {
+    let keys = state
+        .store
+        .list_api_keys(&who.subject)
+        .await
+        .unwrap_or_default();
+    let log = state
+        .store
+        .list_request_log(&who.subject)
+        .await
+        .unwrap_or_default();
+    let credit = state
+        .store
+        .find_user_credit(&who.subject)
+        .await
+        .ok()
+        .flatten();
+    let channels = state.store.list_channels().await.unwrap_or_default();
+    let aliases = state.store.list_model_aliases().await.unwrap_or_default();
+
+    let (win_label, win_secs) = window_secs(window);
+    let now = now_secs();
+    let since = now - win_secs;
+    let window_daily = state
+        .store
+        .daily_usage_since(since, Some(&who.subject))
+        .await
+        .unwrap_or_default();
+    let spark_daily = state
+        .store
+        .daily_usage_since(now - DAY_SECS * 14, Some(&who.subject))
+        .await
+        .unwrap_or_default();
+    let minute = usage_for_keys_since(state, &keys, now - 60).await;
 
     let mut metrics = dashboard::metrics_from_daily(&window_daily);
     metrics.rpm = minute.iter().map(|u| u.requests).sum();
@@ -391,96 +626,68 @@ async fn build_dashboard(
         .sum();
 
     let banner = render_banner(reveal);
-    let stat_grid = dashboard::render_stat_tiles(win_label, &spark_daily, &metrics, now);
-    let model_rows = dashboard::model_rank_rows_from_daily(&rank_daily_model);
-    let consumer_rows = key_rank_rows(&key_rollup, &keys);
-    let analytics_panel = dashboard::render_analytics_panel(
-        "/",
-        win_label,
-        chart,
-        &chart_daily_model,
-        &model_rows,
-        &consumer_rows,
-        now,
-    );
-    let key_list = render_keys(&keys, &key_rollup, csrf);
+    let stat_grid = dashboard::render_overview_tiles(win_label, &spark_daily, &metrics, now);
+    let gateway_map =
+        render_gateway_map(&keys, &aliases, &channels, state.config.upstream.is_some());
+    let readiness = render_provider_readiness(&channels, state.config.upstream.is_some());
+    let quickstart = render_overview_quickstart(keys.is_empty(), metrics.requests == 0);
     let log_table = render_log(&log);
-    let usage_table = render_usage(&usage, &keys);
     let wallet = render_wallet(credit.as_ref(), csrf);
 
     let upstream = esc(&state.config.upstream_label());
-    let model_hint = match &state.config.upstream {
-        Some(_) => "Calls forward to the configured upstream model gateway.".to_string(),
-        None => format!(
-            "No upstream configured — requests are served by the deterministic <code>{}</code> \
-             stub so the estate stays functional offline.",
-            esc(STUB_MODEL)
-        ),
+    let model_hint = if !channels.is_empty() {
+        "Provider routing is controlled by the channel table. Environment upstream and stub fallback are inactive while any channel rows exist.".to_string()
+    } else {
+        match &state.config.upstream {
+            Some(_) => "No Provider rows exist, so calls forward to the configured environment upstream.".to_string(),
+            None => format!(
+                "No Provider rows or environment upstream are configured. Relay serves the deterministic <code>{}</code> offline model.",
+                esc(STUB_MODEL)
+            ),
+        }
     };
 
     let main_col = odyssey::raw(format!(
         r##"<section class="card">
-  <div class="card__head"><h2>Recent requests</h2></div>
+  <div class="card__head"><h2>Recent requests</h2><a href="/usage">Open Usage Explorer</a></div>
   <div class="card__body--list">{log_table}</div>
-</section>
-<section class="card">
-  <div class="card__head"><h2>Per-key usage</h2></div>
-  <div class="card__body--list">{usage_table}</div>
 </section>"##,
         log_table = log_table,
-        usage_table = usage_table,
     ));
+    let active_keys = keys.iter().filter(|key| key.is_active()).count();
     let side_col = odyssey::raw(format!(
         r##"{wallet}
 <section class="card">
-  <div class="card__head"><h2>Your API keys</h2></div>
+  <div class="card__head"><h2>Gateway endpoint</h2><span class="pill pill-ok">OpenAI compatible</span></div>
   <div class="card__body">
-    <ul class="key-list">{key_list}</ul>
+    <p class="upstream-line"><span class="upstream-line__label">Base URL</span><code data-copy>{base_url}</code></p>
+    <p class="muted">Use a Relay bearer key with Chat Completions, Anthropic Messages, Embeddings, Models, and Usage.</p>
+    <div class="actions"><a class="btn btn-primary" href="/playground">Test in Playground</a><a class="btn btn-secondary" href="/models">Browse models</a></div>
   </div>
 </section>
 <section class="card">
-  <div class="card__head"><h2>Create key</h2></div>
+  <div class="card__head"><h2>Credential posture</h2><a href="/keys">Manage</a></div>
   <div class="card__body">
-    <form method="post" action="/keys">
-      <input type="hidden" name="csrf_token" value="{csrf}">
-      <div class="field">
-        <label for="name">Key name</label>
-        <input type="text" id="name" name="name" maxlength="100" placeholder="e.g. grimoire" autocomplete="off" required>
-      </div>
-      <details class="rl-adv">
-        <summary>Advanced scope</summary>
-        <div class="field">
-          <label for="group">Token group <span class="key-item__meta">(optional)</span></label>
-          <input type="text" id="group" name="group" maxlength="64" placeholder="blank = any channel" autocomplete="off">
-          <p class="hint">Restrict this key to channels in the same group. Blank = unrestricted.</p>
-        </div>
-        <div class="field">
-          <label for="quota">Spend cap <span class="key-item__meta">(µ$, optional)</span></label>
-          <input type="number" id="quota" name="quota" min="0" step="1" placeholder="blank = unlimited" autocomplete="off">
-          <p class="hint">Per-token lifetime cap in micro-USD (1 000 000 = $1). Blank = unlimited.</p>
-        </div>
-        <div class="field">
-          <label for="expires_days">Expires in <span class="key-item__meta">(days, optional)</span></label>
-          <input type="number" id="expires_days" name="expires_days" min="0" step="1" placeholder="blank = never" autocomplete="off">
-          <p class="hint">Auto-expire this key after N days. Blank = never expires.</p>
-        </div>
-      </details>
-      <div class="actions"><button class="btn btn-primary" type="submit">Create key</button></div>
-    </form>
+    <div class="rl-posture"><strong>{active_keys}</strong><span>active of {total_keys} total keys</span></div>
+    <p class="muted">Keep one credential per application or environment, then use group, expiry, and budget scopes to contain failures.</p>
+    <a class="btn btn-secondary" href="/keys#create-key">Create scoped key</a>
   </div>
 </section>
 <section class="card">
-  <div class="card__head"><h2>Upstream</h2></div>
+  <div class="card__head"><h2>Fallback contract</h2></div>
   <div class="card__body">
     <p class="upstream-line"><span class="upstream-line__label">Target</span> {upstream_chip} <code>{upstream}</code></p>
     <p class="muted">{model_hint}</p>
   </div>
 </section>"##,
         wallet = wallet,
-        key_list = key_list,
-        csrf = esc(csrf),
+        base_url = esc(&format!("{}/v1", state.config.public_base_url)),
+        active_keys = active_keys,
+        total_keys = keys.len(),
         upstream = upstream,
-        upstream_chip = if state.config.upstream.is_some() {
+        upstream_chip = if !channels.is_empty() {
+            r#"<span class="chip chip--dot pill-warn">channel mode</span>"#.to_string()
+        } else if state.config.upstream.is_some() {
             r#"<span class="chip chip--dot pill-ok">live</span>"#.to_string()
         } else {
             r#"<span class="chip chip--dot pill-neutral">stub</span>"#.to_string()
@@ -490,21 +697,160 @@ async fn build_dashboard(
     let layout = odyssey::layout_split(main_col, side_col);
 
     format!(
-        r##"<div class="masthead">
-  <p class="masthead__eyebrow">SOVEREIGN LLM GATEWAY</p>
-  <h1 class="masthead__title">Relay</h1>
-  <p class="masthead__tagline">Sovereign OpenAI-compatible LLM gateway for {email}. Call <code>POST /v1/chat/completions</code> with one of your keys as <code>Authorization: Bearer …</code>.</p>
-  <div class="masthead__actions"><a class="btn btn-primary" href="#name">Create key</a><button class="copy-btn" type="button" data-copy="curl -s https://relay.w33d.xyz/v1/chat/completions -H 'Authorization: Bearer relay_sk_...' -H 'Content-Type: application/json'">Copy curl</button></div>
-</div>
-		{banner}
-		{stat_grid}
-		{analytics_panel}
-		{layout}"##,
+        r##"<header class="rl-pagehead rl-pagehead--overview">
+  <div><span class="eyebrow">AI TRAFFIC CONTROL</span><h1>Gateway overview</h1><p>One OpenAI-compatible edge for models, credentials, policy, metering, and provider failover.</p><span class="rl-pagehead__identity">Workspace · {email}</span></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/usage">Explore usage</a><a class="btn btn-primary" href="/keys#create-key">Create key</a></div>
+</header>
+{banner}{readiness}{quickstart}{gateway_map}{stat_grid}{layout}"##,
         email = esc(&who.email),
         banner = banner,
+        readiness = readiness,
+        quickstart = quickstart,
+        gateway_map = gateway_map,
         stat_grid = stat_grid,
-        analytics_panel = analytics_panel,
         layout = layout,
+    )
+}
+
+fn render_provider_readiness(channels: &[Channel], env_upstream: bool) -> String {
+    let now = now_secs();
+    let enabled = channels.iter().filter(|channel| channel.enabled).count();
+    let verified = channels
+        .iter()
+        .filter(|channel| provider_is_verified(channel, now))
+        .count();
+    let (class, title, detail) = if channels.is_empty() && env_upstream {
+        (
+            "rl-health-banner--warn",
+            "Environment upstream configured",
+            "Provider rows are empty. Relay will use the configured environment upstream, but no recent health probe is recorded here.",
+        )
+    } else if channels.is_empty() {
+        (
+            "rl-health-banner--warn",
+            "Offline stub mode",
+            "No Providers are configured. Relay is intentionally serving deterministic local stub models.",
+        )
+    } else if enabled == 0 {
+        (
+            "rl-health-banner--danger",
+            "No enabled Provider",
+            "Channel mode is active, but every Provider is disabled. Model requests have no route.",
+        )
+    } else if verified == 0 {
+        (
+            "rl-health-banner--danger",
+            "No verified Provider route",
+            "Channel mode disables the stub fallback, but no enabled Provider has a fresh passing health test.",
+        )
+    } else if verified < enabled {
+        (
+            "rl-health-banner--warn",
+            "Provider pool degraded",
+            "At least one route is verified, but part of the enabled Provider pool is stale, untested, or failing.",
+        )
+    } else {
+        (
+            "rl-health-banner--ok",
+            "Provider pool ready",
+            "Every enabled Provider has a passing health test from the last 15 minutes.",
+        )
+    };
+    format!(
+        r##"<section class="rl-health-banner {class}" role="status">
+  <span class="rl-health-banner__pulse" aria-hidden="true"></span>
+  <div><strong>{title}</strong><span>{detail}</span></div>
+  <div class="rl-health-banner__metric"><b>{verified}/{enabled}</b><small>verified / enabled</small></div>
+</section>"##,
+        class = class,
+        title = title,
+        detail = detail,
+        verified = verified,
+        enabled = enabled,
+    )
+}
+
+fn render_gateway_map(
+    keys: &[ApiKey],
+    aliases: &[ModelAlias],
+    channels: &[Channel],
+    env_upstream: bool,
+) -> String {
+    let now = now_secs();
+    let active_keys = keys.iter().filter(|key| key.is_active()).count();
+    let enabled_channels = channels.iter().filter(|channel| channel.enabled).count();
+    let verified_channels = channels
+        .iter()
+        .filter(|channel| provider_is_verified(channel, now))
+        .count();
+    let mut models = std::collections::BTreeSet::new();
+    for channel in channels.iter().filter(|channel| channel.enabled) {
+        models.extend(channel.model_list());
+    }
+    for alias in aliases {
+        models.insert(alias.alias.clone());
+    }
+    if channels.is_empty() && !env_upstream {
+        models.insert(STUB_MODEL.to_string());
+    }
+    let provider_class =
+        if channels.is_empty() && env_upstream {
+            " rl-route-map__node--warn"
+        } else if enabled_channels == 0 || (verified_channels == 0 && !channels.is_empty()) {
+            " rl-route-map__node--danger"
+        } else if verified_channels < enabled_channels {
+            " rl-route-map__node--warn"
+        } else {
+            " rl-route-map__node--ok"
+        };
+    format!(
+        r##"<section class="rl-route-map" aria-labelledby="traffic-map-title">
+  <div class="rl-route-map__head"><div><span class="eyebrow">LIVE ROUTING CONTRACT</span><h2 id="traffic-map-title">Request → model → Provider</h2></div><a href="/models">Inspect model catalog</a></div>
+  <div class="rl-route-map__flow">
+    <a class="rl-route-map__node" href="/keys"><small>Credentials</small><b>{keys}</b><span>active keys</span></a>
+    <span class="rl-route-map__edge" aria-hidden="true">→</span>
+    <a class="rl-route-map__node" href="/models"><small>Model contract</small><b>{models}</b><span>{aliases} aliases</span></a>
+    <span class="rl-route-map__edge" aria-hidden="true">→</span>
+    <div class="rl-route-map__node"><small>Routing policy</small><b>priority</b><span>weight · group · failover</span></div>
+    <span class="rl-route-map__edge" aria-hidden="true">→</span>
+    <div class="rl-route-map__node{provider_class}"><small>Providers</small><b>{verified}/{enabled}</b><span>verified routes</span></div>
+  </div>
+</section>"##,
+        keys = active_keys,
+        models = models.len(),
+        aliases = aliases.len(),
+        provider_class = provider_class,
+        verified = verified_channels,
+        enabled = enabled_channels,
+    )
+}
+
+fn render_overview_quickstart(no_keys: bool, no_requests: bool) -> String {
+    if !no_keys && !no_requests {
+        return String::new();
+    }
+    let (title, detail) = if no_keys {
+        (
+            "Make the first governed call",
+            "Create a scoped key before choosing a model and sending traffic.",
+        )
+    } else {
+        (
+            "Your key is ready — verify the data plane",
+            "Run one real request to populate traffic, latency, token, and cost telemetry.",
+        )
+    };
+    format!(
+        r##"<section class="rl-quickstart rl-quickstart--compact">
+  <div class="rl-quickstart__head"><span class="eyebrow">GET STARTED</span><h2>{title}</h2><p>{detail}</p></div>
+  <ol>
+    <li class="rl-quickstart__step"><span>01</span><div><b>Issue</b><small><a href="/keys#create-key">Create a scoped API key</a></small></div></li>
+    <li class="rl-quickstart__step"><span>02</span><div><b>Select</b><small><a href="/models">Choose a routed model</a></small></div></li>
+    <li class="rl-quickstart__step"><span>03</span><div><b>Verify</b><small><a href="/playground">Run it through Playground</a></small></div></li>
+  </ol>
+</section>"##,
+        title = title,
+        detail = detail,
     )
 }
 

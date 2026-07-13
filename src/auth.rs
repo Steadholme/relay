@@ -1,9 +1,9 @@
 //! Two authentication surfaces + double-submit CSRF, deliberately split at the Sluice gateway.
 //!
-//! - The WEB console (`ai.w33d.xyz/`) is `auth=sso`: the gateway runs the OIDC browser login
-//!   against Keystone, STRIPS any inbound `X-Auth-*`, and injects the verified `X-Auth-Subject` /
-//!   `X-Auth-Email` / `X-Auth-Scope`. Relay is internal-only, so it TRUSTS those headers as the
-//!   authenticated user. State-changing POSTs additionally carry a double-submit CSRF token.
+//! - The browser workspaces (`ai.w33d.xyz/` and `/admin`) are `auth=sso`: the gateway runs OIDC,
+//!   STRIPS inbound `X-Auth-*`, injects the verified identity, and signs the subject/groups tuple.
+//!   When `GATEWAY_HMAC_KEY` is configured, Relay rejects browser requests that lack that signed
+//!   subject. State-changing POSTs additionally carry a double-submit CSRF token.
 //!
 //! - The OpenAI-compatible gateway (`ai.w33d.xyz/v1/...`) is `auth=public` at the gateway — an SDK
 //!   / `curl` client cannot speak the browser OIDC/cookie SSO — so Relay does its OWN bearer auth
@@ -26,8 +26,9 @@ pub const HEADER_GROUPS: &str = "x-auth-groups";
 /// is configured). See [`gateway_identity_ok`].
 pub const HEADER_SIG: &str = "x-auth-sig";
 
-/// Dev/test fallback identity used ONLY when no gateway headers are present (local `cargo run` or
-/// the DB-free test suite). In production every console request arrives with `X-Auth-*` injected.
+/// Dev/test fallback identity used ONLY when signing is disabled and no gateway headers are
+/// present (local `cargo run` or the DB-free test suite). Production browser routes reject this
+/// fallback before handlers run.
 pub const DEV_SUBJECT: &str = "dev-user";
 pub const DEV_EMAIL: &str = "dev@relay.local";
 
@@ -99,9 +100,7 @@ pub fn has_group(headers: &HeaderMap, group: &str) -> bool {
 /// Whether the authenticated user is in ANY [`ADMIN_GROUPS`] entry.
 pub fn is_admin(headers: &HeaderMap) -> bool {
     let groups = author_groups(headers);
-    ADMIN_GROUPS
-        .iter()
-        .any(|a| groups.iter().any(|g| g == a))
+    ADMIN_GROUPS.iter().any(|a| groups.iter().any(|g| g == a))
 }
 
 /// Require admin group membership for the `/admin` subtree. `Forbidden` (403) when the
@@ -140,18 +139,44 @@ pub fn gateway_identity_ok(headers: &HeaderMap) -> bool {
     if key.is_empty() {
         return true;
     }
+    verify_gateway_identity(key, headers, false, now_unix())
+}
+
+/// Require a signed gateway identity for the browser console when identity signing is enabled.
+///
+/// Relay deliberately exposes `/v1/*` without browser SSO because SDK clients authenticate with a
+/// Relay bearer key. The browser workspace is different: in production it must never fall back to
+/// [`DEV_SUBJECT`] merely because an internal peer bypassed Sluice. Dev/test remains zero-config
+/// because an unset `GATEWAY_HMAC_KEY` still disables verification.
+pub fn gateway_console_identity_ok(headers: &HeaderMap) -> bool {
+    let key = gateway_key();
+    if key.is_empty() {
+        return true;
+    }
+    verify_gateway_identity(key, headers, true, now_unix())
+}
+
+fn verify_gateway_identity(
+    key: &str,
+    headers: &HeaderMap,
+    require_subject: bool,
+    now: i64,
+) -> bool {
     let Some(subject) = header_value(headers, HEADER_SUBJECT) else {
-        return true; // no injected identity to verify (public route / local dev)
+        return !require_subject;
     };
     let groups = header_value(headers, HEADER_GROUPS).unwrap_or_default();
     let Some(sig) = header_value(headers, HEADER_SIG) else {
         return false; // identity present but unsigned — reject
     };
-    let win = now_unix() / 60;
+    let win = now / 60;
     // Accept the current and previous minute (clock skew + minute-boundary tolerance).
-    [win, win - 1]
-        .iter()
-        .any(|&w| ct_eq(sig.as_bytes(), sign_identity(key, &subject, &groups, w).as_bytes()))
+    [win, win - 1].iter().any(|&w| {
+        ct_eq(
+            sig.as_bytes(),
+            sign_identity(key, &subject, &groups, w).as_bytes(),
+        )
+    })
 }
 
 /// Recompute the gateway signature — byte-identical to Sluice's `auth.SignIdentity` (Go).
@@ -306,6 +331,28 @@ mod tests {
         let mut h = HeaderMap::new();
         h.insert(HEADER_SUBJECT, HeaderValue::from_static("u_admin"));
         assert!(gateway_identity_ok(&h));
+        assert!(gateway_console_identity_ok(&HeaderMap::new()));
+    }
+
+    #[test]
+    fn console_identity_requires_a_subject_and_valid_signature_when_signing_is_enabled() {
+        let key = "test-key";
+        let now = 120;
+        assert!(!verify_gateway_identity(key, &HeaderMap::new(), true, now));
+        assert!(verify_gateway_identity(key, &HeaderMap::new(), false, now));
+
+        let mut signed = HeaderMap::new();
+        signed.insert(HEADER_SUBJECT, HeaderValue::from_static("usr_bob"));
+        signed.insert(
+            HEADER_SIG,
+            HeaderValue::from_static(
+                "930f82fb1224e69c9c5bc46e545c3b108b1eeb6c9078c7a33fc24f30c595f658",
+            ),
+        );
+        assert!(verify_gateway_identity(key, &signed, true, now));
+
+        signed.insert(HEADER_SIG, HeaderValue::from_static("forged"));
+        assert!(!verify_gateway_identity(key, &signed, true, now));
     }
 
     #[test]
@@ -324,7 +371,10 @@ mod tests {
     #[test]
     fn bearer_parses_token() {
         let mut h = HeaderMap::new();
-        h.insert(header::AUTHORIZATION, "Bearer relay_sk_abc".parse().unwrap());
+        h.insert(
+            header::AUTHORIZATION,
+            "Bearer relay_sk_abc".parse().unwrap(),
+        );
         assert_eq!(parse_bearer(&h).as_deref(), Some("relay_sk_abc"));
         assert!(parse_bearer(&HeaderMap::new()).is_none());
         let mut empty = HeaderMap::new();
@@ -344,7 +394,10 @@ mod tests {
 
         // comma-separated groups, with whitespace, parse and match by exact name.
         let mut admins = HeaderMap::new();
-        admins.insert(HEADER_GROUPS, HeaderValue::from_static("dev, infra-admins ,x"));
+        admins.insert(
+            HEADER_GROUPS,
+            HeaderValue::from_static("dev, infra-admins ,x"),
+        );
         assert!(has_group(&admins, "infra-admins"));
         assert!(has_group(&admins, "dev"));
         assert!(!has_group(&admins, "admins"));
@@ -365,7 +418,10 @@ mod tests {
     fn csrf_double_submit() {
         let token = new_csrf_token();
         let mut h = HeaderMap::new();
-        h.insert(header::COOKIE, format!("{CSRF_COOKIE}={token}").parse().unwrap());
+        h.insert(
+            header::COOKIE,
+            format!("{CSRF_COOKIE}={token}").parse().unwrap(),
+        );
         assert!(verify_csrf(&h, &token));
         assert!(!verify_csrf(&h, "not-the-token"));
         assert!(!verify_csrf(&HeaderMap::new(), &token));

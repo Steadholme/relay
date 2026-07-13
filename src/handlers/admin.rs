@@ -33,7 +33,8 @@ use crate::handlers::assets;
 use crate::handlers::dashboard::{self, RankRow};
 use crate::handlers::v1::window_secs;
 use crate::handlers::{
-    esc, fmt_ts, html_with_csrf, json_error, json_ok, page, redirect, short, Section,
+    esc, fmt_ts, html_with_csrf, json_error, json_ok, page, provider_is_verified, redirect, short,
+    Section,
 };
 use crate::model::{ApiKey, Channel, KeyUsage, ModelPrice, ModelUsage, OwnerUsage};
 use crate::{now_secs, random_alnum, AppState};
@@ -74,6 +75,107 @@ pub struct AdminQuery {
     pub window: String,
     #[serde(default)]
     pub chart: String,
+}
+
+/// `GET /admin/providers` — focused Provider inventory and onboarding surface. All existing
+/// channel mutation endpoints remain the no-JavaScript authority.
+pub async fn providers(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|value| value.to_str().ok()),
+    );
+    let locale = odyssey::resolve_locale(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|value| value.to_str().ok()),
+        headers
+            .get(axum::http::header::ACCEPT_LANGUAGE)
+            .and_then(|value| value.to_str().ok()),
+    );
+    let csrf = auth::new_csrf_token();
+    let channels = state.store.list_channels().await.unwrap_or_default();
+    let body = render_providers_workspace(&channels, &csrf);
+    Ok(html_with_csrf(
+        StatusCode::OK,
+        page(
+            Section::Providers,
+            "Providers",
+            Some(&who.email),
+            theme,
+            locale,
+            &body,
+        ),
+        &csrf,
+    ))
+}
+
+/// `GET /admin/routing` — focused model alias, group policy, and price publication surface.
+pub async fn routing(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+) -> Result<Response, AppError> {
+    auth::require_admin(&headers)?;
+    let who = auth::identity(&headers);
+    let theme = odyssey::resolve_theme(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|value| value.to_str().ok()),
+    );
+    let locale = odyssey::resolve_locale(
+        headers
+            .get(axum::http::header::COOKIE)
+            .and_then(|value| value.to_str().ok()),
+        headers
+            .get(axum::http::header::ACCEPT_LANGUAGE)
+            .and_then(|value| value.to_str().ok()),
+    );
+    let csrf = auth::new_csrf_token();
+    let channels = state.store.list_channels().await.unwrap_or_default();
+    let prices = state.store.list_model_prices().await.unwrap_or_default();
+    let ratios = state.store.list_group_ratios().await.unwrap_or_default();
+    let aliases = state.store.list_model_aliases().await.unwrap_or_default();
+    let enabled_providers = channels.iter().filter(|channel| channel.enabled).count();
+    let body = format!(
+        r##"<header class="rl-pagehead">
+  <div><span class="eyebrow">OPERATOR CONTROL PLANE</span><h1>Routing policies</h1><p>Publish the model contract clients see, then bind it to Provider pools, access groups, and metered prices.</p></div>
+  <div class="rl-pagehead__meta"><span><b>{providers}</b> enabled Providers</span><span><b>{aliases_count}</b> aliases</span><span><b>{prices_count}</b> prices</span></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/models">Preview catalog</a><a class="btn btn-primary" href="/admin/providers">Review Providers</a></div>
+</header>
+<section class="rl-route-map" aria-labelledby="policy-flow-title">
+  <div class="rl-route-map__head"><div><span class="eyebrow">POLICY ORDER</span><h2 id="policy-flow-title">Client model → alias → group → Provider</h2></div></div>
+  <div class="rl-route-map__flow">
+    <div class="rl-route-map__node"><small>Client contract</small><b>model</b><span>OpenAI-compatible name</span></div><span class="rl-route-map__edge" aria-hidden="true">→</span>
+    <div class="rl-route-map__node"><small>Normalization</small><b>{aliases_count}</b><span>model aliases</span></div><span class="rl-route-map__edge" aria-hidden="true">→</span>
+    <div class="rl-route-map__node"><small>Access &amp; cost</small><b>{ratios_count}</b><span>group multipliers</span></div><span class="rl-route-map__edge" aria-hidden="true">→</span>
+    <div class="rl-route-map__node"><small>Execution</small><b>{providers}</b><span>enabled Providers</span></div>
+  </div>
+</section>
+{pricing}{ratios_aliases}"##,
+        providers = enabled_providers,
+        aliases_count = aliases.len(),
+        prices_count = prices.len(),
+        ratios_count = ratios.len(),
+        pricing = render_pricing(&prices, &csrf),
+        ratios_aliases = assets::render_ratios_aliases(&ratios, &aliases, &csrf),
+    );
+    Ok(html_with_csrf(
+        StatusCode::OK,
+        page(
+            Section::Routing,
+            "Routing",
+            Some(&who.email),
+            theme,
+            locale,
+            &body,
+        ),
+        &csrf,
+    ))
 }
 
 // ===========================================================================
@@ -291,7 +393,7 @@ pub async fn upsert_price(
         &price.model,
         "admin set per-model price",
     ));
-    Ok(redirect("/admin"))
+    Ok(redirect("/admin/routing"))
 }
 
 /// The delete-price form body (model + CSRF; `model` in the body avoids URL-encoding a `/` in a
@@ -327,7 +429,7 @@ pub async fn delete_price(
             "admin removed per-model price",
         ));
     }
-    Ok(redirect("/admin"))
+    Ok(redirect("/admin/routing"))
 }
 
 // ===========================================================================
@@ -454,7 +556,7 @@ pub async fn create_channel(
         &channel.id,
         "admin created upstream channel",
     ));
-    Ok(redirect("/admin"))
+    Ok(redirect("/admin/providers"))
 }
 
 /// `GET /admin/channels/{id}` — the edit form for one channel.
@@ -487,7 +589,14 @@ pub async fn edit_channel(
     let body = render_channel_edit(&channel, &csrf);
     Ok(html_with_csrf(
         StatusCode::OK,
-        page(Section::Admin, "Relay Admin", Some(&who.email), theme, loc, &body),
+        page(
+            Section::Providers,
+            "Edit Provider",
+            Some(&who.email),
+            theme,
+            loc,
+            &body,
+        ),
         &csrf,
     ))
 }
@@ -536,7 +645,7 @@ pub async fn update_channel(
             "admin updated upstream channel",
         ));
     }
-    Ok(redirect("/admin"))
+    Ok(redirect("/admin/providers"))
 }
 
 /// `POST /admin/channels/{id}/delete` — remove a channel.
@@ -562,7 +671,7 @@ pub async fn delete_channel(
             "admin deleted upstream channel",
         ));
     }
-    Ok(redirect("/admin"))
+    Ok(redirect("/admin/providers"))
 }
 
 /// `POST /admin/channels/{id}/toggle` — flip enabled/disabled. Re-enabling resets the
@@ -600,7 +709,7 @@ pub async fn toggle_channel(
             detail,
         ));
     }
-    Ok(redirect("/admin"))
+    Ok(redirect("/admin/providers"))
 }
 
 /// `POST /admin/channels/{id}/test` — fire a 1-token chat completion at the channel's FIRST model
@@ -656,7 +765,7 @@ pub async fn test_channel(
         &id,
         &detail,
     ));
-    Ok(redirect("/admin"))
+    Ok(redirect("/admin/providers"))
 }
 
 /// A bare CSRF-token form body (delete / toggle / test buttons).
@@ -855,7 +964,14 @@ async fn render(
     let body = build_dashboard(state, who, csrf, window, chart).await;
     html_with_csrf(
         StatusCode::OK,
-        page(Section::Admin, "Relay Admin", Some(&who.email), theme, locale, &body),
+        page(
+            Section::Admin,
+            "Relay Admin",
+            Some(&who.email),
+            theme,
+            locale,
+            &body,
+        ),
         csrf,
     )
 }
@@ -932,8 +1048,6 @@ async fn build_dashboard(
 
     let adminbar = render_adminbar(&channels, &metrics, now);
     let stat_grid = dashboard::render_stat_tiles(win_label, &spark_daily, &metrics, now);
-    let channel_table = render_channels(&channels, csrf);
-    let channel_create = render_channel_create(csrf);
     let key_rows = render_all_keys(&keys, &usage_by_id, csrf);
     let cache_admin = render_cache_admin(csrf);
     let model_rows = model_rank_rows(&model_rollup);
@@ -947,54 +1061,81 @@ async fn build_dashboard(
         &consumer_rows,
         now,
     );
-    let pricing = render_pricing(&prices, csrf);
     let analytics = assets::render_analytics(&owner_rollup);
     let credits_admin = assets::render_credits_admin(&credits, csrf);
     let redemptions_card = assets::render_redemptions(&redemptions, csrf);
-    let ratios_aliases = assets::render_ratios_aliases(&ratios, &aliases, csrf);
+    let control_plane = render_control_plane_cards(
+        &channels,
+        prices.len(),
+        ratios.len(),
+        aliases.len(),
+        metrics.requests,
+        cache_size,
+    );
 
     format!(
-        r##"<div class="console__head">
-  <h1>Relay Admin</h1>
-  <p class="sub">Estate-wide operator view for {email}. Credits, redemption codes, upstream channels, per-model pricing, usage &amp; cost rollups, every owner's keys, and the shared response cache. <a href="/">Back to your console</a> · <a href="/admin/logs">Request logs</a>.</p>
-</div>
-{adminbar}
-{stat_grid}
-<section class="card">
-  <div class="card__head"><h2>Channels</h2></div>
-  <div class="card__body--list">{channel_table}</div>
-</section>
+        r##"<header class="rl-pagehead">
+  <div><span class="eyebrow">OPERATOR CONTROL PLANE</span><h1>Relay operations</h1><p>Estate-wide traffic, spend, Provider readiness, customer assets, credentials, and cache authority for {email}.</p></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin/logs">Audit requests</a><a class="btn btn-primary" href="/admin/providers">Review Providers</a></div>
+</header>
+{adminbar}{control_plane}{stat_grid}
 {usage_panel}
 {analytics}
 <div class="layout">
   {credits_admin}
   {redemptions_card}
 </div>
-{pricing}
-{ratios_aliases}
 <div class="layout">
   <section class="card">
     <div class="card__head"><h2>All API keys</h2></div>
     <div class="card__body--list">{key_rows}</div>
   </section>
   <div>
-    {channel_create}
     {cache_admin}
   </div>
 </div>"##,
         email = esc(&who.email),
         adminbar = adminbar,
+        control_plane = control_plane,
         stat_grid = stat_grid,
         usage_panel = usage_panel,
         analytics = analytics,
         credits_admin = credits_admin,
         redemptions_card = redemptions_card,
-        channel_table = channel_table,
-        pricing = pricing,
-        ratios_aliases = ratios_aliases,
-        channel_create = channel_create,
         key_rows = key_rows,
         cache_admin = cache_admin,
+    )
+}
+
+fn render_control_plane_cards(
+    channels: &[Channel],
+    prices: usize,
+    ratios: usize,
+    aliases: usize,
+    requests: i64,
+    cache_size: i64,
+) -> String {
+    let now = now_secs();
+    let enabled = channels.iter().filter(|channel| channel.enabled).count();
+    let verified = channels
+        .iter()
+        .filter(|channel| provider_is_verified(channel, now))
+        .count();
+    format!(
+        r##"<nav class="rl-control-grid" aria-label="Operator control-plane areas">
+  <a class="rl-control-card" href="/admin/providers"><span class="rl-control-card__icon" aria-hidden="true">P</span><span class="rl-control-card__meta"><small>TRAFFIC SUPPLY</small><h2>Providers</h2><p>{verified}/{enabled} verified routes</p></span><span class="rl-control-card__metric"><b>{configured}</b><span>configured</span></span></a>
+  <a class="rl-control-card" href="/admin/routing"><span class="rl-control-card__icon" aria-hidden="true">R</span><span class="rl-control-card__meta"><small>MODEL CONTRACT</small><h2>Routing &amp; pricing</h2><p>{aliases} aliases · {ratios} groups</p></span><span class="rl-control-card__metric"><b>{prices}</b><span>prices</span></span></a>
+  <a class="rl-control-card" href="/admin/logs"><span class="rl-control-card__icon" aria-hidden="true">L</span><span class="rl-control-card__meta"><small>REQUEST EVIDENCE</small><h2>Audit logs</h2><p>Filter by owner, key, model, status</p></span><span class="rl-control-card__metric"><b>{requests}</b><span>requests</span></span></a>
+  <a class="rl-control-card" href="#cache-admin"><span class="rl-control-card__icon" aria-hidden="true">C</span><span class="rl-control-card__meta"><small>SYSTEM</small><h2>Response cache</h2><p>Owner-scoped or global purge</p></span><span class="rl-control-card__metric"><b>{cache_size}</b><span>entries</span></span></a>
+</nav>"##,
+        verified = verified,
+        enabled = enabled,
+        configured = channels.len(),
+        aliases = aliases,
+        ratios = ratios,
+        prices = prices,
+        requests = requests,
+        cache_size = cache_size,
     )
 }
 
@@ -1032,16 +1173,16 @@ fn render_adminbar(
     let total = channels.len();
     let healthy = channels
         .iter()
-        .filter(|c| c.enabled && c.last_error.is_empty() && !c.is_auto_banned())
+        .filter(|channel| provider_is_verified(channel, now))
         .count();
-    let failing = channels
+    let unready = channels
         .iter()
-        .filter(|c| c.is_auto_banned() || !c.last_error.is_empty())
+        .filter(|channel| channel.enabled && !provider_is_verified(channel, now))
         .count();
     let cooling = channels.iter().filter(|c| c.cooldown_until > now).count();
     let err_rate = pct(metrics.errors, metrics.requests);
     format!(
-        r#"<div class="rl-adminbar"><span class="chip">channels {total}</span><span class="chip pill-ok">healthy {healthy}</span><span class="chip pill-down">failing {failing}</span><span class="chip pill-warn">cooling {cooling}</span><span class="chip chip--outline">spend {spend}</span><span class="chip chip--outline">errors {err_rate}%</span></div>"#,
+        r#"<div class="rl-adminbar"><span class="chip">channels {total}</span><span class="chip pill-ok">verified {healthy}</span><span class="chip pill-down">unready {unready}</span><span class="chip pill-warn">cooling {cooling}</span><span class="chip chip--outline">spend {spend}</span><span class="chip chip--outline">errors {err_rate}%</span></div>"#,
         spend = dashboard::usd(metrics.cost_micro),
     )
 }
@@ -1062,6 +1203,82 @@ fn latency_class(ms: i64) -> &'static str {
     } else {
         "rl-lat--slow"
     }
+}
+
+fn render_providers_workspace(channels: &[Channel], csrf: &str) -> String {
+    let now = now_secs();
+    let enabled = channels.iter().filter(|channel| channel.enabled).count();
+    let verified = channels
+        .iter()
+        .filter(|channel| provider_is_verified(channel, now))
+        .count();
+    let unready = channels
+        .iter()
+        .filter(|channel| channel.enabled && !provider_is_verified(channel, now))
+        .count();
+    let models = channels
+        .iter()
+        .filter(|channel| channel.enabled)
+        .flat_map(Channel::model_list)
+        .collect::<std::collections::BTreeSet<_>>()
+        .len();
+    let (health_class, health_title, health_detail) = if channels.is_empty() {
+        (
+            "rl-health-banner--warn",
+            "Provider control plane is empty",
+            "Relay is using its environment upstream or deterministic offline stub until the first Provider is published.",
+        )
+    } else if enabled == 0 {
+        (
+            "rl-health-banner--danger",
+            "No Provider can receive traffic",
+            "Channel mode is active, but every configured Provider is disabled.",
+        )
+    } else if verified == 0 {
+        (
+            "rl-health-banner--danger",
+            "No Provider route is verified",
+            "Enabled rows activate channel mode and disable stub fallback. Test or disable stale Providers before sending traffic.",
+        )
+    } else if verified < enabled {
+        (
+            "rl-health-banner--warn",
+            "Provider pool is degraded",
+            "At least one Provider is ready, but another enabled route is stale, failing, or has never been tested.",
+        )
+    } else {
+        (
+            "rl-health-banner--ok",
+            "Provider pool is ready",
+            "Every enabled Provider has a passing verification result from the last 15 minutes.",
+        )
+    };
+    format!(
+        r##"<header class="rl-pagehead">
+  <div><span class="eyebrow">OPERATOR CONTROL PLANE</span><h1>Providers</h1><p>Connect upstream model services, verify credentials and latency, then publish them into priority and weighted failover pools.</p></div>
+  <div class="rl-pagehead__meta"><span><b>{enabled}</b> enabled</span><span><b>{verified}</b> verified</span><span><b>{models}</b> routed models</span></div>
+  <div class="rl-pagehead__actions"><a class="btn btn-secondary" href="/admin/routing">Routing policies</a><a class="btn btn-primary" href="#ch_name">Add Provider</a></div>
+</header>
+<section class="rl-health-banner {health_class}" role="status"><span class="rl-health-banner__pulse" aria-hidden="true"></span><div><strong>{health_title}</strong><span>{health_detail}</span></div><div class="rl-health-banner__metric"><b>{verified}/{enabled}</b><small>verified / enabled</small></div></section>
+<div class="rl-kpi-grid rl-provider-summary">
+  <div class="rl-kpi"><span class="rl-kpi__label">Configured</span><strong class="rl-kpi__val">{configured}</strong><span class="rl-kpi__sub">Provider records</span></div>
+  <div class="rl-kpi"><span class="rl-kpi__label">Enabled</span><strong class="rl-kpi__val">{enabled}</strong><span class="rl-kpi__sub">eligible for routing</span></div>
+  <div class="rl-kpi"><span class="rl-kpi__label">Unready</span><strong class="rl-kpi__val">{unready}</strong><span class="rl-kpi__sub">stale, unchecked, or failing</span></div>
+  <div class="rl-kpi"><span class="rl-kpi__label">Models</span><strong class="rl-kpi__val">{models}</strong><span class="rl-kpi__sub">unique client names</span></div>
+</div>
+<section class="card"><div class="card__head"><h2>Provider inventory</h2><span class="muted">Test results are operational evidence, not decorative status.</span></div><div class="card__body">{providers}</div></section>
+{create}"##,
+        enabled = enabled,
+        verified = verified,
+        models = models,
+        health_class = health_class,
+        health_title = health_title,
+        health_detail = health_detail,
+        configured = channels.len(),
+        unready = unready,
+        providers = render_channels(channels, csrf),
+        create = render_channel_create(csrf),
+    )
 }
 
 /// The channels table: routing facts (models, priority/weight), health (status pill, failure
@@ -1097,8 +1314,10 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
                 String::new()
             };
             // Live health pill (last probe outcome) + when it was last checked.
-            let health = if c.last_test_ms > 0 && c.last_error.is_empty() {
-                format!(r#"<span class="pill pill-ok">healthy · {} ms</span>"#, c.last_test_ms)
+            let health = if provider_is_verified(c, now) {
+                format!(r#"<span class="pill pill-ok">verified · {} ms</span>"#, c.last_test_ms)
+            } else if c.last_test_at > 0 && c.last_error.is_empty() {
+                format!(r#"<span class="pill pill-warn">stale · {} ms</span>"#, c.last_test_ms)
             } else if c.last_test_ms > 0 {
                 format!(
                     r#"<span class="pill pill-down" title="{err}">fail · {ms} ms</span>"#,
@@ -1136,16 +1355,28 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
                 String::new()
             };
             let toggle_label = if c.enabled { "Disable" } else { "Enable" };
+            let model_chips = c
+                .model_list()
+                .into_iter()
+                .map(|model| format!(r#"<span class="chip chip--outline">{}</span>"#, esc(&model)))
+                .collect::<Vec<_>>()
+                .join("");
             format!(
-                r##"<tr class="quiet-host" data-channel-row="{id}">
-  <td><div class="rl-key">{tile}<div><span class="strong">{name}</span><br><span class="key-item__meta"><code>{id}</code></span></div></div></td>
-  <td><code>{base_url}</code><br><span class="key-item__meta">key <code>{masked}</code></span></td>
-  <td>{models}<br><span class="chip chip--outline">{fmt}</span> <span class="chip chip--outline">group {group_label}</span></td>
-  <td><span class="rl-tier"><b>{priority}</b> / {weight}</span></td>
-  <td data-channel-status>{status}{cooldown}{latency}<br><span class="key-item__meta"><span data-channel-failures>{failures}</span> fails</span></td>
-  <td data-channel-health>{last_test}</td>
-  <td>
-    <div class="rowactions rowactions--quiet">
+                r##"<article class="rl-provider" data-channel-row="{id}">
+  <header class="rl-provider__head">
+    <div class="rl-provider__identity">{tile}<div><h3>{name}</h3><p><code>{id}</code></p></div></div>
+    <div class="rl-provider__status" data-channel-status>{status}{cooldown}{latency}<small><span data-channel-failures>{failures}</span> consecutive failures</small></div>
+  </header>
+  <div class="rl-provider__endpoint"><span>Endpoint</span><code>{base_url}</code><small>credential {masked}</small></div>
+  <div class="rl-provider__models"><span>Models</span><div>{model_chips}</div></div>
+  <dl class="rl-provider__facts">
+    <div><dt>Adapter</dt><dd>{fmt}</dd></div>
+    <div><dt>Routing group</dt><dd>{group_label}</dd></div>
+    <div><dt>Priority</dt><dd>{priority}</dd></div>
+    <div><dt>Weight</dt><dd>{weight}</dd></div>
+  </dl>
+  <div class="rl-provider__health" data-channel-health><span>Last verification</span><div>{last_test}</div></div>
+  <footer class="rl-provider__actions">
       <a class="btn btn-ghost btn-sm" href="/admin/channels/{id}">Edit</a>
       <form class="inline-form" method="post" action="/admin/channels/{id}/test" data-relay-test>
         <input type="hidden" name="csrf_token" value="{csrf}">
@@ -1155,19 +1386,18 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
         <input type="hidden" name="csrf_token" value="{csrf}">
         <button class="btn btn-ghost btn-sm" type="submit" data-toggle-btn>{toggle_label}</button>
       </form>
-      <form class="inline-form" method="post" action="/admin/channels/{id}/delete" data-relay-delete onsubmit="return confirm('Delete this channel? Traffic will fail over to the remaining channels.');">
+      <form class="inline-form" method="post" action="/admin/channels/{id}/delete" data-relay-delete onsubmit="return confirm('Delete this Provider? Traffic will fail over to the remaining Providers.');">
         <input type="hidden" name="csrf_token" value="{csrf}">
         <button class="btn btn-danger btn-sm" type="submit">Delete</button>
       </form>
-    </div>
-  </td>
-</tr>"##,
+  </footer>
+</article>"##,
                 tile = tile,
                 name = esc(&c.name),
                 id = esc(&c.id),
                 base_url = esc(&c.base_url),
                 masked = esc(&mask_key(&c.api_key)),
-                models = esc(&c.models),
+                model_chips = model_chips,
                 fmt = fmt,
                 group_label = group_label,
                 priority = c.priority,
@@ -1183,25 +1413,19 @@ fn render_channels(channels: &[Channel], csrf: &str) -> String {
         })
         .collect::<Vec<_>>()
         .join("");
-    format!(
-        r##"<table class="data">
-  <thead><tr><th>Channel</th><th>Upstream</th><th>Models</th><th>Prio / weight</th><th>Status</th><th>Last test</th><th></th></tr></thead>
-  <tbody>{rows}</tbody>
-</table>"##,
-        rows = rows,
-    )
+    format!(r#"<div class="rl-provider-grid">{rows}</div>"#)
 }
 
 /// The "create channel" card (CSRF-protected).
 fn render_channel_create(csrf: &str) -> String {
     format!(
         r##"<section class="card">
-  <div class="card__head"><h2>Create channel</h2></div>
+  <div class="card__head"><h2>Add Provider</h2></div>
   <div class="card__body">
     <form method="post" action="/admin/channels">
       <input type="hidden" name="csrf_token" value="{csrf}">
       {fields}
-      <div class="actions"><button class="btn btn-primary" type="submit">Create channel</button></div>
+      <div class="actions"><button class="btn btn-primary" type="submit">Add Provider</button></div>
     </form>
   </div>
 </section>"##,
@@ -1214,16 +1438,16 @@ fn render_channel_create(csrf: &str) -> String {
 fn render_channel_edit(channel: &Channel, csrf: &str) -> String {
     format!(
         r##"<div class="console__head">
-  <h1>Edit channel</h1>
-  <p class="sub">{name} · <code>{id}</code> · created {created}. <a href="/admin">Back to admin</a>.</p>
+  <h1>Edit Provider</h1>
+  <p class="sub">{name} · <code>{id}</code> · created {created}. <a href="/admin/providers">Back to Providers</a>.</p>
 </div>
 <section class="card">
-  <div class="card__head"><h2>Channel settings</h2></div>
+  <div class="card__head"><h2>Provider settings</h2></div>
   <div class="card__body">
     <form method="post" action="/admin/channels/{id}">
       <input type="hidden" name="csrf_token" value="{csrf}">
       {fields}
-      <div class="actions"><button class="btn btn-primary" type="submit">Save channel</button> <a class="btn btn-ghost" href="/admin">Cancel</a></div>
+      <div class="actions"><button class="btn btn-primary" type="submit">Save Provider</button> <a class="btn btn-ghost" href="/admin/providers">Cancel</a></div>
     </form>
   </div>
 </section>"##,
@@ -1585,7 +1809,7 @@ fn render_group_form(k: &ApiKey, csrf: &str) -> String {
 /// CSRF-protected and confirm before firing.
 fn render_cache_admin(csrf: &str) -> String {
     format!(
-        r##"<section class="card">
+        r##"<section class="card" id="cache-admin">
   <div class="card__head"><h2>Cache admin</h2></div>
   <div class="card__body">
     <p class="muted">Purge cached completions for one owner, or the entire shared response cache.</p>

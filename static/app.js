@@ -140,7 +140,7 @@
     cell.textContent = "";
     var pill = document.createElement("span");
     pill.className = passed ? "pill pill-ok" : "pill pill-down";
-    pill.textContent = passed ? ("healthy · " + ms + " ms") : ("fail · " + ms + " ms");
+    pill.textContent = passed ? ("verified · " + ms + " ms") : ("fail · " + ms + " ms");
     if (!passed && error) pill.title = error; // remote-safe (title, not markup)
     cell.appendChild(pill);
     cell.appendChild(document.createElement("br"));
@@ -148,6 +148,12 @@
     meta.className = "key-item__meta";
     meta.textContent = "checked " + checkedAt;
     cell.appendChild(meta);
+  }
+
+  // Provider mutations also change aggregate readiness and KPI cards. Reload after a successful
+  // enhanced action so the server remains the single source of truth for the entire workspace.
+  function refreshProviderWorkspace() {
+    window.setTimeout(function () { window.location.reload(); }, 180);
   }
 
   // ---- action handlers -----------------------------------------------------
@@ -165,10 +171,11 @@
     setBusy(btn, false);
     if (r.ok) {
       renderChannelState(row, form, r.data.enabled, r.data.failures);
-      toast(r.data.enabled ? "Channel enabled" : "Channel disabled", "ok");
+      toast(r.data.enabled ? "Provider enabled" : "Provider disabled", "ok");
+      refreshProviderWorkspace();
     } else {
       renderChannelState(row, form, wasEnabled, prevFailures); // roll back
-      toast(r.data.error || "Could not update the channel.", "err");
+      toast(r.data.error || "Could not update the Provider.", "err");
     }
   }
   async function handleTest(form) {
@@ -180,20 +187,21 @@
     setBusy(btn, false); if (btn) btn.textContent = label;
     if (r.ok) {
       renderHealth(row, r.data.passed, r.data.ms, r.data.error, r.data.checked_at);
-      toast(r.data.passed ? ("Channel healthy · " + r.data.ms + " ms") : "Channel test failed", r.data.passed ? "ok" : "err");
+      toast(r.data.passed ? ("Provider verified · " + r.data.ms + " ms") : "Provider test failed", r.data.passed ? "ok" : "err");
+      refreshProviderWorkspace();
     } else {
       toast(r.data.error || "Test could not run.", "err");
     }
   }
   async function handleDeleteChannel(form) {
-    if (!window.confirm("Delete this channel? Traffic will fail over to the remaining channels.")) return;
+    if (!window.confirm("Delete this Provider? Traffic will fail over to the remaining Providers.")) return;
     var row = form.closest("[data-channel-row]");
     var parent = row && row.parentNode, next = row && row.nextSibling;
     var action = form.action, csrf = csrfOf(form);
     if (row) row.remove(); // optimistic
     var r = await postJson(action, { csrf_token: csrf });
-    if (r.ok) { toast("Channel deleted", "ok"); }
-    else { if (parent && row) parent.insertBefore(row, next); toast(r.data.error || "Could not delete the channel.", "err"); }
+    if (r.ok) { toast("Provider deleted", "ok"); refreshProviderWorkspace(); }
+    else { if (parent && row) parent.insertBefore(row, next); toast(r.data.error || "Could not delete the Provider.", "err"); }
   }
   async function handleRevoke(form) {
     if (!window.confirm("Revoke this key? Clients using it will immediately get 401.")) return;
