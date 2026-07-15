@@ -274,10 +274,10 @@ pub async fn build_state_from_env() -> Result<AppState, String> {
             // Durability guard: under the prod profile (or an explicit REQUIRE_PERSISTENCE) the
             // volatile in-memory store would silently drop every API key + request log on restart.
             // Refuse at STARTUP naming the exact vars to set (never panic mid-request). Dev, with
-            // HOLDFAST_PROFILE unset, is untouched and stays memory-friendly.
+            // STEADHOLME_PROFILE unset, is untouched and stays memory-friendly.
             if require_persistence {
                 return Err(
-                    "HOLDFAST_PROFILE=prod (or REQUIRE_PERSISTENCE) refuses the volatile in-memory \
+                    "STEADHOLME_PROFILE=prod (or REQUIRE_PERSISTENCE) refuses the volatile in-memory \
                      store: set RELAY_STORE=postgres and RELAY_DATABASE_URL (or DATABASE_URL) to \
                      persist api keys + request logs"
                         .to_string(),
@@ -380,10 +380,10 @@ fn build_http_client() -> reqwest::Client {
 }
 
 /// Whether this boot must refuse a volatile (in-memory) store. True under the prod profile
-/// (`HOLDFAST_PROFILE=prod`, case-insensitive) or an explicit truthy `REQUIRE_PERSISTENCE`.
+/// (`STEADHOLME_PROFILE=prod`, case-insensitive) or an explicit truthy `REQUIRE_PERSISTENCE`.
 /// When both are unset the dev in-memory path is preserved unchanged.
 fn require_persistence() -> bool {
-    env_nonempty("HOLDFAST_PROFILE")
+    env_nonempty("STEADHOLME_PROFILE")
         .map(|p| p.trim().eq_ignore_ascii_case("prod"))
         .unwrap_or(false)
         || env_truthy("REQUIRE_PERSISTENCE")
@@ -395,7 +395,7 @@ fn require_persistence() -> bool {
 fn validate_identity_posture(production: bool, hmac_key: Option<&str>) -> Result<(), String> {
     if production && hmac_key.map(str::trim).unwrap_or_default().is_empty() {
         return Err(
-            "HOLDFAST_PROFILE=prod (or REQUIRE_PERSISTENCE) requires a non-empty \
+            "STEADHOLME_PROFILE=prod (or REQUIRE_PERSISTENCE) requires a non-empty \
              GATEWAY_HMAC_KEY for signed browser identity"
                 .to_string(),
         );

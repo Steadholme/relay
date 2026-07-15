@@ -237,7 +237,7 @@ async fn build_provider_client_with_timeouts(
     if resolved.is_empty() {
         return Err("Provider hostname resolved to no addresses.".to_string());
     }
-    let production = std::env::var("HOLDFAST_PROFILE")
+    let production = std::env::var("STEADHOLME_PROFILE")
         .map(|value| value.trim().eq_ignore_ascii_case("prod"))
         .unwrap_or(false);
     let allow_private = !production
