@@ -1,4 +1,4 @@
-//! Relay — sovereign OpenAI-compatible LLM gateway for the HOLDFAST stack.
+//! Relay — sovereign OpenAI-compatible LLM gateway for the Steadholme stack.
 //!
 //! Library root: defines [`AppState`], wires the routes via [`app`], and provides
 //! [`build_dev_state`] (in-memory store, no upstream, audit off) and [`build_state_from_env`]

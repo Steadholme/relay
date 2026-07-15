@@ -2,7 +2,7 @@
 name = "relay"
 version = "0.1.0"
 edition = "2021"
-description = "Relay — sovereign OpenAI-compatible LLM gateway for the HOLDFAST stack (audited, cached, rate-limited)."
+description = "Relay — sovereign OpenAI-compatible LLM gateway for the Steadholme stack (audited, cached, rate-limited)."
 license = "MIT OR Apache-2.0"
 
 [lib]

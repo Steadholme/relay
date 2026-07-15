@@ -6,7 +6,7 @@
 //! - [`v1`] — the OpenAI-compatible gateway (`/v1/...`) with Relay's OWN bearer-key auth.
 //!
 //! Odyssey canonical CSS plus Relay service CSS are embedded and inlined into every console page,
-//! matching the HOLDFAST enterprise brand. All producer-supplied text (key names) is HTML-escaped
+//! matching the Steadholme enterprise brand. All producer-supplied text (key names) is HTML-escaped
 //! on render — the console injects NO raw HTML.
 
 pub mod admin;

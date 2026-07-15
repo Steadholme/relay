@@ -1,6 +1,6 @@
-# Relay — HOLDFAST AI Gateway
+# Relay — Steadholme AI Gateway
 
-Relay is the sovereign, OpenAI-compatible AI traffic plane for the HOLDFAST estate. It gives
+Relay is the sovereign, OpenAI-compatible AI traffic plane for the Steadholme estate. It gives
 developers one endpoint and one metered credential contract while operators control Providers,
 model aliases, routing groups, failover, pricing, and request evidence. With no Provider rows or
 environment upstream configured it serves a deterministic **offline stub** so local development
