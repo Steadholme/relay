@@ -1,10 +1,12 @@
-# Build artifacts and VCS — never needed in the build context.
-target/
-.git/
-.gitignore
-.dockerignore
-Dockerfile
-README.md
-**/*.rs.bk
-.DS_Store
-*.swp
+.git
+.workflow
+.env
+/data
+/logs
+/cpa-auth
+upstream/new-api/.git
+upstream/new-api/web/node_modules
+upstream/new-api/web/dist
+upstream/cli-proxy-api/.git
+upstream/cli-proxy-api/auths
+upstream/cli-proxy-api/logs

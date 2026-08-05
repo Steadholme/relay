@@ -1,11 +1,7 @@
-# Rust
-/target
-**/*.rs.bk
-Cargo.lock.orig
-
-# Editor / OS
-.DS_Store
-*.swp
-
-# Agent scratch
 .workflow/
+.env
+/data/
+/logs/
+/cpa-auth/
+upstream/new-api/web/node_modules/
+upstream/new-api/web/dist/

@@ -1,52 +1,38 @@
-# syntax=docker/dockerfile:1
-#
-# Multi-stage build for Relay (sovereign OpenAI-compatible LLM gateway).
-#   - builder: rust:1.96-slim (Debian trixie).
-#   - runtime: debian:trixie-slim (matching glibc), non-root, ca-certificates.
-#
-# Like loom/sanctum, Relay links NO OpenSSL: reqwest uses `rustls-tls` and sqlx uses `rustls`, so
-# the binary depends only on glibc — no libssl in either stage. `ca-certificates` is present so the
-# rustls client can verify the upstream model gateway's TLS chain. The container HEALTHCHECK uses
-# the built-in `relay healthcheck` subcommand, so no extra HTTP tool is needed in the image.
+FROM oven/bun:1@sha256:0733e50325078969732ebe3b15ce4c4be5082f18c4ac1a0f0ca4839c2e4e42a7 AS web-builder
 
-FROM rust:1.96-slim AS builder
+WORKDIR /build/web
+COPY upstream/new-api/web/package.json upstream/new-api/web/bun.lock ./
+RUN bun install --frozen-lockfile
+COPY upstream/new-api/web/ ./
+COPY upstream/new-api/VERSION /build/VERSION
+RUN DISABLE_ESLINT_PLUGIN=true VITE_REACT_APP_VERSION=$(cat /build/VERSION) bun run build
+
+FROM golang:1.26.1-alpine@sha256:2389ebfa5b7f43eeafbd6be0c3700cc46690ef842ad962f6c5bd6be49ed82039 AS go-builder
+ENV GO111MODULE=on CGO_ENABLED=0 GOWORK=off GOEXPERIMENT=greenteagc
+ARG TARGETOS
+ARG TARGETARCH
+ENV GOOS=${TARGETOS:-linux} GOARCH=${TARGETARCH:-amd64}
+
 WORKDIR /build
+COPY upstream/new-api/go.mod upstream/new-api/go.sum ./
+COPY upstream/new-api/relaykit/go.mod ./relaykit/go.mod
+RUN go mod download
+COPY upstream/new-api/ ./
+COPY --from=web-builder /build/web/dist ./web/dist
+RUN go build -ldflags "-s -w -X 'github.com/QuantumNous/new-api/common.Version=$(cat VERSION)'" -o /out/new-api \
+    && go build -ldflags "-s -w" -o /out/steadholme-migrate ./cmd/steadholme-migrate
 
-# Cache the dependency graph first: build a throwaway lib/bin against the real manifest so
-# `cargo build` only recompiles our crate when src/ changes, not the whole tree.
-COPY Cargo.toml Cargo.lock ./
-COPY crates ./crates
-RUN mkdir -p src \
-    && echo 'fn main() {}' > src/main.rs \
-    && echo '' > src/lib.rs \
-    && cargo build --release --bin relay \
-    && rm -rf src
-
-# Now build the real binary. static/ + templates/ are include_str!'d into the binary, so they must
-# be present at compile time.
-COPY src ./src
-COPY static ./static
-COPY templates ./templates
-RUN touch src/main.rs src/lib.rs \
-    && cargo build --release --bin relay \
-    && strip target/release/relay
-
-FROM debian:trixie-slim AS runtime
+FROM debian:bookworm-slim@sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends ca-certificates \
-    && rm -rf /var/lib/apt/lists/*
-
-# Non-root runtime user (no shell, no home writes needed).
-RUN useradd --system --uid 10001 --user-group --no-create-home relay
-COPY --from=builder /build/target/release/relay /usr/local/bin/relay
-
-USER relay
-# Default in-container bind; overridable at runtime.
-ENV BIND_ADDR=0.0.0.0:9080
+    && apt-get install -y --no-install-recommends ca-certificates tzdata wget \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /data /app/logs /licenses \
+    && chown -R 65532:65532 /data /app
+COPY --from=go-builder /out/new-api /new-api
+COPY --from=go-builder /out/steadholme-migrate /steadholme-migrate
+COPY upstream/new-api/LICENSE upstream/new-api/NOTICE upstream/new-api/THIRD-PARTY-LICENSES.md /licenses/
+USER 65532:65532
 EXPOSE 9080
-
-# Dependency-free liveness probe -> GET /healthz on the loopback, exit 0/1.
-HEALTHCHECK --interval=10s --timeout=5s --start-period=5s --retries=3 \
-    CMD ["relay", "healthcheck"]
-
-ENTRYPOINT ["relay"]
+WORKDIR /data
+ENTRYPOINT ["/new-api"]
+CMD ["--port", "9080", "--log-dir", "/app/logs"]

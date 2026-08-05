@@ -1,0 +1,27 @@
+FROM golang:1.26-bookworm@sha256:f5b1ea492ad3e465d57c79dcea9393c2f0710ca2dce326078691851fd4307737 AS builder
+
+WORKDIR /build
+COPY upstream/cli-proxy-api/go.mod upstream/cli-proxy-api/go.sum ./
+RUN go mod download
+COPY upstream/cli-proxy-api/ ./
+ARG VERSION=v7.2.119-steadholme
+ARG COMMIT=6e92e3e60e64e99b6d41a08388340e7435493350
+ARG BUILD_DATE=unknown
+RUN CGO_ENABLED=1 GOOS=linux go build -buildvcs=false \
+    -ldflags="-s -w -X 'main.Version=${VERSION}' -X 'main.Commit=${COMMIT}' -X 'main.BuildDate=${BUILD_DATE}'" \
+    -o /out/CLIProxyAPI ./cmd/server/
+
+FROM debian:bookworm-slim@sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata wget \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/cpa /var/lib/cpa/auth /run/cpa /licenses \
+    && chown -R 65532:65532 /opt/cpa /var/lib/cpa /run/cpa
+COPY --from=builder /out/CLIProxyAPI /opt/cpa/CLIProxyAPI
+COPY integration/cpa-entrypoint.sh /opt/cpa/entrypoint.sh
+COPY upstream/cli-proxy-api/LICENSE /licenses/CLIProxyAPI-LICENSE
+RUN chmod 0555 /opt/cpa/CLIProxyAPI /opt/cpa/entrypoint.sh
+USER 65532:65532
+EXPOSE 8317
+WORKDIR /var/lib/cpa
+ENTRYPOINT ["/opt/cpa/entrypoint.sh"]
