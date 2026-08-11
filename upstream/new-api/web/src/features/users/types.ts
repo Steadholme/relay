@@ -62,6 +62,11 @@ export const userSchema = z.object({
   admin_permissions: z
     .record(z.string(), z.record(z.string(), z.boolean()))
     .optional(),
+  // Managed-identity projection for the target user (backend-owned, always
+  // populated on admin user DTOs): when true, local role/admin-permission
+  // editing stays inert in the UI. Mandatory — a missing value fails closed.
+  identity_managed: z.boolean(),
+  auth_source: z.string(),
 })
 export type User = z.infer<typeof userSchema>
 

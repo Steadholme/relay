@@ -204,7 +204,7 @@ func Enable2FA(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "两步验证启用成功",
-		"data":    authRotationData(bundle),
+		"data":    authRotationData(c, bundle),
 	})
 }
 
@@ -287,7 +287,7 @@ func Disable2FA(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "两步验证已禁用",
-		"data":    authRotationData(bundle),
+		"data":    authRotationData(c, bundle),
 	})
 }
 
@@ -414,7 +414,7 @@ func RegenerateBackupCodes(c *gin.Context) {
 	// 记录操作日志
 	model.RecordLog(userId, model.LogTypeSystem, "重新生成两步验证备用码")
 
-	data := authRotationData(bundle)
+	data := authRotationData(c, bundle)
 	data["backup_codes"] = backupCodes
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -559,8 +559,7 @@ func AdminDisable2FA(c *gin.Context) {
 		return
 	}
 
-	myRole := c.GetInt("role")
-	if !canManageTargetRole(myRole, targetUser.Role) {
+	if !canManageTargetRole(c, targetUser.Role) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": false,
 			"message": "无权操作同级或更高级用户的2FA设置",

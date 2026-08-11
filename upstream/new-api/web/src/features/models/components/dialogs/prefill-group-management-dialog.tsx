@@ -52,6 +52,8 @@ import {
   EmptyTitle,
 } from '@/components/ui/empty'
 import { useIsMobile } from '@/hooks/use-mobile'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 
 import { deletePrefillGroup, getPrefillGroups } from '../../api'
@@ -84,6 +86,16 @@ export function PrefillGroupManagementDialog({
     group: PrefillGroup | null
   }>({ open: false, group: null })
   const [isDeleting, setIsDeleting] = useState(false)
+  const canRead = useSurfaceAllowed(SURFACE_REQUIREMENTS.prefillGroups)
+  const canCreate = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.prefillGroups.actions.create
+  )
+  const canWrite = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.prefillGroups.actions.write
+  )
+  const canDelete = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.prefillGroups.actions.delete
+  )
 
   const {
     data,
@@ -94,7 +106,7 @@ export function PrefillGroupManagementDialog({
   } = useQuery({
     queryKey: prefillGroupsQueryKeys.list(),
     queryFn: () => getPrefillGroups(),
-    enabled: open,
+    enabled: open && canRead,
   })
 
   const groups = useMemo(() => data?.data ?? [], [data?.data])
@@ -134,10 +146,12 @@ export function PrefillGroupManagementDialog({
   }, [open])
 
   const handleDeleteClick = (group: PrefillGroup) => {
+    if (!canDelete) return
     setDeleteState({ open: true, group })
   }
 
   const handleDeleteConfirm = async () => {
+    if (!canDelete) return
     if (!deleteState.group) return
     setIsDeleting(true)
     try {
@@ -215,25 +229,34 @@ export function PrefillGroupManagementDialog({
                 )}
               </div>
 
-              <div className='flex items-center gap-2'>
-                <Button
-                  size='icon'
-                  variant='outline'
-                  onClick={() => onEditGroup(group)}
-                >
-                  <Pencil className='h-4 w-4' />
-                  <span className='sr-only'>{t('Edit group')}</span>
-                </Button>
-                <Button
-                  size='icon'
-                  variant='ghost'
-                  className='text-destructive hover:text-destructive'
-                  onClick={() => handleDeleteClick(group)}
-                >
-                  <Trash2 className='h-4 w-4' />
-                  <span className='sr-only'>{t('Delete group')}</span>
-                </Button>
-              </div>
+              {(canWrite || canDelete) && (
+                <div className='flex items-center gap-2'>
+                  {canWrite && (
+                    <Button
+                      size='icon'
+                      variant='outline'
+                      onClick={() => {
+                        if (!canWrite) return
+                        onEditGroup(group)
+                      }}
+                    >
+                      <Pencil className='h-4 w-4' />
+                      <span className='sr-only'>{t('Edit group')}</span>
+                    </Button>
+                  )}
+                  {canDelete && (
+                    <Button
+                      size='icon'
+                      variant='ghost'
+                      className='text-destructive hover:text-destructive'
+                      onClick={() => handleDeleteClick(group)}
+                    >
+                      <Trash2 className='h-4 w-4' />
+                      <span className='sr-only'>{t('Delete group')}</span>
+                    </Button>
+                  )}
+                </div>
+              )}
             </CardHeader>
             <CardContent className='space-y-3'>
               <div className='text-muted-foreground flex flex-wrap items-center gap-2 text-xs font-medium tracking-wide uppercase'>
@@ -365,15 +388,25 @@ export function PrefillGroupManagementDialog({
             header: t('Actions'),
             className: 'text-right',
             cellClassName: 'align-top',
-            cell: ({ group }) => (
-              <StaticRowActions
-                editLabel={t('Edit group')}
-                deleteLabel={t('Delete group')}
-                menuLabel={t('Open menu')}
-                onEdit={() => onEditGroup(group)}
-                onDelete={() => handleDeleteClick(group)}
-              />
-            ),
+            cell: ({ group }) =>
+              canWrite || canDelete ? (
+                <StaticRowActions
+                  editLabel={t('Edit group')}
+                  deleteLabel={t('Delete group')}
+                  menuLabel={t('Open menu')}
+                  onEdit={
+                    canWrite
+                      ? () => {
+                          if (!canWrite) return
+                          onEditGroup(group)
+                        }
+                      : undefined
+                  }
+                  onDelete={
+                    canDelete ? () => handleDeleteClick(group) : undefined
+                  }
+                />
+              ) : null,
           },
         ]}
       />
@@ -408,15 +441,26 @@ export function PrefillGroupManagementDialog({
       >
         <div className='bg-muted/30 flex flex-wrap items-center justify-between gap-3 rounded-md border p-2 text-sm'>
           <div className='flex flex-wrap items-center gap-2'>
-            <Button size='sm' onClick={onCreateGroup}>
-              <Plus className='mr-2 h-4 w-4' />
-              {t('New Group')}
-            </Button>
+            {canCreate && (
+              <Button
+                size='sm'
+                onClick={() => {
+                  if (!canCreate) return
+                  onCreateGroup()
+                }}
+              >
+                <Plus className='mr-2 h-4 w-4' />
+                {t('New Group')}
+              </Button>
+            )}
             <Button
               size='sm'
               variant='ghost'
-              onClick={() => refetchGroups()}
-              disabled={isFetching}
+              onClick={() => {
+                if (!canRead) return
+                refetchGroups()
+              }}
+              disabled={!canRead || isFetching}
             >
               {isFetching ? (
                 <Loader2 className='mr-2 h-4 w-4 animate-spin' />

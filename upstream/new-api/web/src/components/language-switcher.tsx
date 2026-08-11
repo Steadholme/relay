@@ -27,22 +27,29 @@ import {
   DropdownMenuItem,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import {
   INTERFACE_LANGUAGE_OPTIONS,
   normalizeInterfaceLanguage,
 } from '@/i18n/languages'
 import { api } from '@/lib/api'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
 export function LanguageSwitcher() {
   const { i18n, t } = useTranslation()
   const user = useAuthStore((s) => s.auth.user)
+  // Language switching always works locally; persisting it to the profile is
+  // a governed self-write that denied sessions skip silently.
+  const canPersistLanguage = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.profile.actions.selfWrite
+  )
   const currentLanguage = normalizeInterfaceLanguage(i18n.language)
   const handleChangeLanguage = useCallback(
     async (code: string) => {
       await i18n.changeLanguage(code)
-      if (user) {
+      if (user && canPersistLanguage) {
         try {
           await api.put('/api/user/self', { language: code })
         } catch {
@@ -50,7 +57,7 @@ export function LanguageSwitcher() {
         }
       }
     },
-    [i18n, user]
+    [i18n, user, canPersistLanguage]
   )
 
   return (

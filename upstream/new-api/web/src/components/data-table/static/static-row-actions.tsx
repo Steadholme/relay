@@ -30,36 +30,43 @@ type StaticRowActionsProps = {
   editLabel: string
   deleteLabel: string
   menuLabel: string
-  onEdit: () => void
-  onDelete: () => void
+  /** Omit to hide the edit affordance (governed away). */
+  onEdit?: () => void
+  /** Omit to hide the delete affordance (governed away). */
+  onDelete?: () => void
   editDisabled?: boolean
   deleteDisabled?: boolean
 }
 
 export function StaticRowActions(props: StaticRowActionsProps) {
+  if (!props.onEdit && !props.onDelete) return null
   return (
     <div className='flex justify-end gap-1'>
-      <Button
-        variant='ghost'
-        size='icon-sm'
-        onClick={props.onEdit}
-        disabled={props.editDisabled}
-        aria-label={props.editLabel}
-      >
-        <Pencil />
-      </Button>
-      <DataTableRowActionMenu ariaLabel={props.menuLabel}>
-        <DropdownMenuItem
-          onClick={props.onDelete}
-          disabled={props.deleteDisabled}
-          className='text-destructive focus:text-destructive'
+      {props.onEdit && (
+        <Button
+          variant='ghost'
+          size='icon-sm'
+          onClick={props.onEdit}
+          disabled={props.editDisabled}
+          aria-label={props.editLabel}
         >
-          {props.deleteLabel}
-          <DropdownMenuShortcut>
-            <Trash2 size={16} />
-          </DropdownMenuShortcut>
-        </DropdownMenuItem>
-      </DataTableRowActionMenu>
+          <Pencil />
+        </Button>
+      )}
+      {props.onDelete && (
+        <DataTableRowActionMenu ariaLabel={props.menuLabel}>
+          <DropdownMenuItem
+            onClick={props.onDelete}
+            disabled={props.deleteDisabled}
+            className='text-destructive focus:text-destructive'
+          >
+            {props.deleteLabel}
+            <DropdownMenuShortcut>
+              <Trash2 size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        </DataTableRowActionMenu>
+      )}
     </div>
   )
 }

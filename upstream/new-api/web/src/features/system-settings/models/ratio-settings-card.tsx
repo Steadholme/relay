@@ -26,6 +26,8 @@ import * as z from 'zod'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { resetModelRatios } from '../api'
 import { SettingsPageTitleStatusPortal } from '../components/settings-page-context'
@@ -164,6 +166,10 @@ export function RatioSettingsCard({
   const updateOption = useUpdateOption()
   const queryClient = useQueryClient()
   const [confirmOpen, setConfirmOpen] = useState(false)
+  // Resetting every model ratio is a governed destructive action.
+  const canResetPricing = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsPricing.actions.write
+  )
 
   const resetMutation = useMutation({
     mutationFn: resetModelRatios,
@@ -399,8 +405,9 @@ export function RatioSettingsCard({
 
   const { mutate: resetMutate } = resetMutation
   const handleConfirmReset = useCallback(() => {
+    if (!canResetPricing) return
     resetMutate()
-  }, [resetMutate])
+  }, [resetMutate, canResetPricing])
 
   const tabLabels: Record<RatioTabId, string> = {
     models: 'Model prices',
@@ -426,7 +433,7 @@ export function RatioSettingsCard({
           form={modelForm}
           savedValues={savedModelValues}
           onSave={saveModelRatios}
-          onReset={handleResetRatios}
+          onReset={canResetPricing ? handleResetRatios : undefined}
           isSaving={updateOption.isPending}
           isResetting={resetMutation.isPending}
           variant={tab === 'unset-models' ? 'unset' : 'default'}

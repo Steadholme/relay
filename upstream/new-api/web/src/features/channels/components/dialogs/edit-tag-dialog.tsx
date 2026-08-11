@@ -39,6 +39,8 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Separator } from '@/components/ui/separator'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   editTagChannels,
@@ -67,6 +69,11 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
   const [modelMapping, setModelMapping] = useState('')
   const [selectedGroups, setSelectedGroups] = useState<string[]>([])
   const [isSubmitting, setIsSubmitting] = useState(false)
+  // Ancillary option lists only load with their own capability.
+  const canReadGroups = useSurfaceAllowed(SURFACE_REQUIREMENTS.groupOptions)
+  const canReadChannelModels = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.channels.queries.channelModels
+  )
 
   // Fetch tag models
   const { data: tagModelsData, isLoading: isLoadingTagModels } = useQuery({
@@ -79,14 +86,14 @@ export function EditTagDialog({ open, onOpenChange }: EditTagDialogProps) {
   const { data: allModelsData } = useQuery({
     queryKey: ['all-models'],
     queryFn: getAllModels,
-    enabled: open,
+    enabled: open && canReadChannelModels,
   })
 
   // Fetch groups
   const { data: groupsData } = useQuery({
     queryKey: ['groups'],
     queryFn: getGroups,
-    enabled: open,
+    enabled: open && canReadGroups,
   })
 
   const availableModels =

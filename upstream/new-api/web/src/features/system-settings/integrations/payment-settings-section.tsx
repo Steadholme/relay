@@ -46,6 +46,8 @@ import {
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { Tabs, TabsContent, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 
 import { confirmPaymentCompliance } from '../api'
@@ -246,6 +248,14 @@ export function PaymentSettingsSection({
   const [creemProductsVisualMode, setCreemProductsVisualMode] =
     React.useState(true)
   const [showComplianceDialog, setShowComplianceDialog] = React.useState(false)
+  // Confirming compliance terms and writing payment-provider config are
+  // separately governed finance surfaces.
+  const canWriteCompliance = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsPayment.actions.complianceWrite
+  )
+  const canWritePaymentProvider = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsPayment.actions.providerWrite
+  )
   const [waffoPayMethods, setWaffoPayMethods] = React.useState<PayMethod[]>(
     () => parseWaffoPayMethods(waffoDefaultValues.WaffoPayMethods)
   )
@@ -332,7 +342,14 @@ export function PaymentSettingsSection({
     complianceDefaults.termsVersion === CURRENT_COMPLIANCE_TERMS_VERSION
 
   const confirmComplianceMutation = useMutation({
-    mutationFn: confirmPaymentCompliance,
+    mutationFn: () => {
+      if (!canWriteCompliance) {
+        return Promise.reject(
+          new Error(t('Your current access does not include this action.'))
+        )
+      }
+      return confirmPaymentCompliance()
+    },
     onSuccess: (data) => {
       if (data.success) {
         toast.success(t('Compliance confirmed successfully'))
@@ -713,6 +730,14 @@ export function PaymentSettingsSection({
       return
     }
 
+    // The Waffo Pancake binding saves through the payment-provider endpoint,
+    // which is governed separately from generic option writes. Block the whole
+    // save before any request fires so the update never lands partially.
+    if (hasWaffoPancakeChanges && !canWritePaymentProvider) {
+      toast.error(t('Your current access does not include this action.'))
+      return
+    }
+
     for (const update of updates) {
       await updateOption.mutateAsync(update)
     }
@@ -817,14 +842,16 @@ export function PaymentSettingsSection({
             </div>
           </AlertDescription>
           <AlertAction>
-            <Button
-              type='button'
-              size='sm'
-              variant='destructive'
-              onClick={() => setShowComplianceDialog(true)}
-            >
-              {t('Confirm compliance')}
-            </Button>
+            {canWriteCompliance && (
+              <Button
+                type='button'
+                size='sm'
+                variant='destructive'
+                onClick={() => setShowComplianceDialog(true)}
+              >
+                {t('Confirm compliance')}
+              </Button>
+            )}
           </AlertAction>
         </Alert>
       ) : (

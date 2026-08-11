@@ -33,6 +33,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { handleEnableTagChannels, handleDisableTagChannels } from '../lib'
 import type { Channel } from '../types'
@@ -47,8 +49,17 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
   const tag = row.original.tag
   const { setOpen, setCurrentTag } = useChannels()
   const queryClient = useQueryClient()
+  // Tag edits are channel writes; enable/disable is channel operate. Managed
+  // sessions resolve both from the capability projection.
+  const canOperate = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.channels.actions.operate
+  )
+  const canWrite = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.channels.actions.write
+  )
 
   if (!tag) return null
+  if (!canOperate && !canWrite) return null
 
   const handleEnableAll = () => {
     handleEnableTagChannels(tag, queryClient)
@@ -70,48 +81,56 @@ export function DataTableTagRowActions({ row }: DataTableTagRowActionsProps) {
 
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              variant='ghost'
-              size='icon-sm'
-              onClick={handleEditTag}
-              aria-label={t('Edit Tag')}
-            />
-          }
-        >
-          <Edit />
-        </TooltipTrigger>
-        <TooltipContent>{t('Edit Tag')}</TooltipContent>
-      </Tooltip>
+      {canWrite && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant='ghost'
+                size='icon-sm'
+                onClick={handleEditTag}
+                aria-label={t('Edit Tag')}
+              />
+            }
+          >
+            <Edit />
+          </TooltipTrigger>
+          <TooltipContent>{t('Edit Tag')}</TooltipContent>
+        </Tooltip>
+      )}
 
       <DataTableRowActionMenu ariaLabel={t('Open menu')}>
         {/* Batch Edit */}
-        <DropdownMenuItem onClick={handleBatchEdit}>
-          {t('Batch Edit')}
-          <DropdownMenuShortcut>
-            <Pencil size={16} />
-          </DropdownMenuShortcut>
-        </DropdownMenuItem>
+        {canWrite && (
+          <DropdownMenuItem onClick={handleBatchEdit}>
+            {t('Batch Edit')}
+            <DropdownMenuShortcut>
+              <Pencil size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
 
-        <DropdownMenuSeparator />
+        {canWrite && canOperate && <DropdownMenuSeparator />}
 
         {/* Enable All */}
-        <DropdownMenuItem onClick={handleEnableAll}>
-          {t('Enable All')}
-          <DropdownMenuShortcut>
-            <Power size={16} />
-          </DropdownMenuShortcut>
-        </DropdownMenuItem>
+        {canOperate && (
+          <DropdownMenuItem onClick={handleEnableAll}>
+            {t('Enable All')}
+            <DropdownMenuShortcut>
+              <Power size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
 
         {/* Disable All */}
-        <DropdownMenuItem onClick={handleDisableAll}>
-          {t('Disable All')}
-          <DropdownMenuShortcut>
-            <PowerOff size={16} />
-          </DropdownMenuShortcut>
-        </DropdownMenuItem>
+        {canOperate && (
+          <DropdownMenuItem onClick={handleDisableAll}>
+            {t('Disable All')}
+            <DropdownMenuShortcut>
+              <PowerOff size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
       </DataTableRowActionMenu>
     </div>
   )

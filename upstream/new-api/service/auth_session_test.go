@@ -32,7 +32,13 @@ func setupAuthSessionTestDB(t *testing.T) *model.User {
 	sqlDB, err := db.DB()
 	require.NoError(t, err)
 	sqlDB.SetMaxOpenConns(1)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.AuthFlow{}))
+	require.NoError(t, db.AutoMigrate(
+		&model.User{},
+		&model.UserSession{},
+		&model.AuthFlow{},
+		&model.ExternalIdentityClaim{},
+		&model.SluiceSubjectLifecycle{},
+	))
 	model.DB = db
 	common.RedisEnabled = false
 	common.UserSessionActiveLimit = common.DefaultUserSessionActiveLimit
@@ -330,6 +336,7 @@ func TestLoginSessionCreateRefreshAndRevoke(t *testing.T) {
 
 	bundle, err := CreateLoginSession(user.Id, "password", "127.0.0.1", "test-agent")
 	require.NoError(t, err)
+	assert.Equal(t, AuthorizationModeLegacy, bundle.AuthorizationMode)
 	assert.NotEmpty(t, bundle.RefreshToken)
 	identity, err := ParseAccessToken(bundle.AccessToken)
 	require.NoError(t, err)
@@ -342,6 +349,7 @@ func TestLoginSessionCreateRefreshAndRevoke(t *testing.T) {
 
 	refreshed, _, err := RefreshLoginSession(bundle.RefreshToken, bundle.Session.SID, "127.0.0.2", "test-agent-2")
 	require.NoError(t, err)
+	assert.Equal(t, AuthorizationModeLegacy, refreshed.AuthorizationMode)
 	assert.NotEqual(t, bundle.RefreshToken, refreshed.RefreshToken)
 	recovered, _, err := RefreshLoginSession(bundle.RefreshToken, bundle.Session.SID, "127.0.0.2", "test-agent-2")
 	require.NoError(t, err)

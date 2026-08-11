@@ -74,7 +74,11 @@ interface UsageLogsTableProps {
 
 export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
   const { t } = useTranslation()
-  const { isAdminView: isAdmin } = useLogsViewScope()
+  const {
+    isAdminView: isAdmin,
+    canManageScope: canAll,
+    canSelfScope: canSelf,
+  } = useLogsViewScope(logCategory)
   const isMobile = useMediaQuery('(max-width: 640px)')
   const searchParams = route.useSearch()
 
@@ -127,6 +131,10 @@ export function UsageLogsTable({ logCategory }: UsageLogsTableProps) {
       searchParams,
       t,
     ],
+    // Zero requests without an applicable capability: all-scope sessions hit
+    // the admin endpoint, self-only sessions the self endpoint, and a session
+    // with neither sends nothing.
+    enabled: isAdmin ? canAll : canSelf,
     queryFn: async () => {
       const result = await fetchLogsByCategory({
         logCategory,

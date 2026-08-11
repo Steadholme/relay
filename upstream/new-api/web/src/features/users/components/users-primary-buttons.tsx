@@ -20,17 +20,22 @@ import { Plus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { useUsers } from './users-provider'
 
 export function UsersPrimaryButtons() {
   const { t } = useTranslation()
   const { setOpen, setCurrentRow } = useUsers()
+  const canCreate = useSurfaceAllowed(SURFACE_REQUIREMENTS.users.actions.create)
 
   const handleCreate = () => {
     setCurrentRow(null)
     setOpen('create')
   }
+
+  if (!canCreate) return null
 
   return (
     <div className='flex gap-2'>

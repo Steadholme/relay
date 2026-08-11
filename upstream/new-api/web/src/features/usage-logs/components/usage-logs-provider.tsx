@@ -19,11 +19,26 @@ For commercial licensing, please contact support@quantumnous.com
 /* eslint-disable react-refresh/only-export-components */
 import { createContext, useContext, useState, type ReactNode } from 'react'
 
-import { useIsAdmin } from '@/hooks/use-admin'
+import { useScopeAccess, useSurfaceAllowed } from '@/hooks/use-route-access'
+import {
+  SCOPE_REQUIREMENTS,
+  SURFACE_REQUIREMENTS,
+  type ScopeSpec,
+} from '@/lib/surface-requirements'
 
-import type { ChannelAffinityInfo } from '../types'
+import type { ChannelAffinityInfo, LogCategory } from '../types'
 
 export type LogsViewScope = 'all' | 'self'
+
+// Per-category all/self data scopes. Managed sessions resolve these against
+// the capability projection (e.g. newapi.log.read vs newapi.log.self-read);
+// legacy sessions resolve all-scope to role >= ADMIN, preserving the pre-wire
+// behavior exactly.
+const LOG_CATEGORY_SCOPES: Record<LogCategory, ScopeSpec> = {
+  common: SCOPE_REQUIREMENTS.usageLogs,
+  drawing: SCOPE_REQUIREMENTS.midjourneyLogs,
+  task: SCOPE_REQUIREMENTS.taskLogs,
+}
 
 interface UsageLogsContextValue {
   selectedUserId: number | null
@@ -38,6 +53,9 @@ interface UsageLogsContextValue {
   setSensitiveVisible: (visible: boolean) => void
   viewScope: LogsViewScope
   setViewScope: (scope: LogsViewScope) => void
+  // Admin user-detail drill-in (GET /api/user/:id): denied sessions render
+  // usernames as plain text and the dialog fires no request.
+  canViewUserDetail: boolean
 }
 
 const UsageLogsContext = createContext<UsageLogsContextValue | undefined>(
@@ -52,6 +70,9 @@ export function UsageLogsProvider({ children }: { children: ReactNode }) {
   const [affinityDialogOpen, setAffinityDialogOpen] = useState(false)
   const [sensitiveVisible, setSensitiveVisible] = useState(true)
   const [viewScope, setViewScope] = useState<LogsViewScope>('all')
+  const canViewUserDetail = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.usageLogUserDetail
+  )
 
   return (
     <UsageLogsContext.Provider
@@ -68,6 +89,7 @@ export function UsageLogsProvider({ children }: { children: ReactNode }) {
         setSensitiveVisible,
         viewScope,
         setViewScope,
+        canViewUserDetail,
       }}
     >
       {children}
@@ -84,21 +106,25 @@ export function useUsageLogsContext() {
 }
 
 /**
- * Resolves the effective admin scope for usage logs: whether the current
- * user is allowed to view all users' logs (`canManageScope`), and whether
- * their current view preference (`viewScope`) has that scope active
+ * Resolves the effective admin scope for a usage-log category: whether the
+ * current session is allowed to view all users' logs (`canManageScope`), and
+ * whether their current view preference (`viewScope`) has that scope active
  * (`isAdminView`). Data fetching and admin-only UI should key off
- * `isAdminView` rather than raw role, so an admin who switches to "only
+ * `isAdminView` rather than raw role, so a session that switches to "only
  * mine" is treated exactly like a regular user for that view.
+ *
+ * `canSelfScope` tracks the exact self-read capability; a session with
+ * neither all- nor self-scope must never issue a log request.
  */
-export function useLogsViewScope() {
-  const canManageScope = useIsAdmin()
+export function useLogsViewScope(logCategory: LogCategory) {
+  const { canAll, canSelf } = useScopeAccess(LOG_CATEGORY_SCOPES[logCategory])
   const { viewScope, setViewScope } = useUsageLogsContext()
 
   return {
-    canManageScope,
+    canManageScope: canAll,
+    canSelfScope: canSelf,
     viewScope,
     setViewScope,
-    isAdminView: canManageScope && viewScope === 'all',
+    isAdminView: canAll && viewScope === 'all',
   }
 }

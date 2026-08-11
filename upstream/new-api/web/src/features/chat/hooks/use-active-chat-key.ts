@@ -17,12 +17,39 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
+import { t } from 'i18next'
 
 import { fetchTokenKey, getApiKeys } from '@/features/keys/api'
 import { API_KEY_STATUS } from '@/features/keys/constants'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import {
+  buildAccessContext,
+  evaluateSurface,
+} from '@/lib/enterprise-route-guard'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { useAuthStore } from '@/stores/auth-store'
 
+// Chat key access resolves through the central chat surface: a managed
+// session needs BOTH newapi.token.read (list keys) and newapi.token.key-view
+// (reveal one); an explicit legacy session keeps the pre-wire behavior.
+function chatKeyAccessAllowed(): boolean {
+  const { auth } = useAuthStore.getState()
+  return (
+    evaluateSurface(
+      SURFACE_REQUIREMENTS.chat,
+      buildAccessContext(auth),
+      auth.user
+    ) === 'allow'
+  )
+}
+
 export async function fetchActiveChatKey() {
+  // Fail closed even when a caller forgets the UI gate: without the exact
+  // capabilities neither the list nor the reveal request may fire.
+  if (!chatKeyAccessAllowed()) {
+    throw new Error(t('Your current access does not include this action.'))
+  }
+
   const result = await getApiKeys({ p: 1, size: 50 })
   if (!result.success) {
     throw new Error(result.message || 'Failed to load API keys')
@@ -47,11 +74,14 @@ export async function fetchActiveChatKey() {
  */
 export function useActiveChatKey(enabled: boolean) {
   const userId = useAuthStore((state) => state.auth.user?.id)
+  // The query stays inert unless the session resolves the exact chat surface,
+  // so a managed session without token read+reveal never issues the requests.
+  const canUseChatKey = useSurfaceAllowed(SURFACE_REQUIREMENTS.chat)
 
   return useQuery({
     queryKey: ['chat-active-key', userId],
     queryFn: fetchActiveChatKey,
-    enabled: enabled && Boolean(userId),
+    enabled: enabled && canUseChatKey && Boolean(userId),
     staleTime: 5 * 60 * 1000,
     gcTime: 10 * 60 * 1000,
   })

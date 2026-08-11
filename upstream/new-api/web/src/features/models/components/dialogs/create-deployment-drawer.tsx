@@ -60,6 +60,8 @@ import {
   SheetHeader,
   SheetTitle,
 } from '@/components/ui/sheet'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   checkClusterNameAvailability,
@@ -109,6 +111,9 @@ export function CreateDeploymentDrawer({
 }) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  const canCreateDeployment = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsDeployments.actions.create
+  )
 
   const form = useForm<FormValues>({
     resolver: zodResolver(schema),
@@ -243,6 +248,9 @@ export function CreateDeploymentDrawer({
 
   const createMutation = useMutation({
     mutationFn: async (values: FormValues) => {
+      if (!canCreateDeployment) {
+        throw new Error(t('Operation failed'))
+      }
       const env =
         values.env_json && values.env_json.trim()
           ? (JSON.parse(values.env_json) as Record<string, unknown>)

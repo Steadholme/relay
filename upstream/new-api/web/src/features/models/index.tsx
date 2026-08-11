@@ -25,6 +25,8 @@ import { useTranslation } from 'react-i18next'
 import { SectionPageLayout } from '@/components/layout'
 import { Button } from '@/components/ui/button'
 import { Tabs, TabsList, TabsTrigger } from '@/components/ui/tabs'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { listDeployments } from './api'
 import { DeploymentAccessGuard } from './components/deployment-access-guard'
@@ -36,6 +38,7 @@ import { ModelsProvider, useModels } from './components/models-provider'
 import { ModelsTable } from './components/models-table'
 import { useModelDeploymentSettings } from './hooks/use-model-deployment-settings'
 import { deploymentsQueryKeys } from './lib'
+import { SECTION_SURFACES } from './lib/section-access'
 import {
   type ModelsSectionId,
   MODELS_DEFAULT_SECTION,
@@ -63,6 +66,16 @@ function ModelsContent() {
 
   // Deployment create dialog state
   const [createDeploymentOpen, setCreateDeploymentOpen] = useState(false)
+  const canCreateDeployment = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsDeployments.actions.create
+  )
+  // Section tabs follow the same per-section surfaces as the route guard —
+  // a section the session cannot read stays hidden rather than dead-ending.
+  const canSeeMetadata = useSurfaceAllowed(SECTION_SURFACES.metadata)
+  const canSeeDeployments = useSurfaceAllowed(SECTION_SURFACES.deployments)
+  const visibleSections = MODELS_SECTION_IDS.filter((section) =>
+    section === 'metadata' ? canSeeMetadata : canSeeDeployments
+  )
 
   // keep context state in sync (for components that rely on it)
   useEffect(() => {
@@ -91,17 +104,19 @@ function ModelsContent() {
           {activeSection === 'metadata' ? (
             <ModelsPrimaryButtons />
           ) : (
-            <Button onClick={() => setCreateDeploymentOpen(true)} size='sm'>
-              <Plus className='h-4 w-4' />
-              {t('Create deployment')}
-            </Button>
+            canCreateDeployment && (
+              <Button onClick={() => setCreateDeploymentOpen(true)} size='sm'>
+                <Plus className='h-4 w-4' />
+                {t('Create deployment')}
+              </Button>
+            )
           )}
         </SectionPageLayout.Actions>
         <SectionPageLayout.Content>
           <div className='flex h-full min-h-0 flex-col gap-4'>
             <Tabs value={activeSection} onValueChange={handleSectionChange}>
               <TabsList className='max-w-full flex-wrap justify-start group-data-horizontal/tabs:h-auto'>
-                {MODELS_SECTION_IDS.map((section) => (
+                {visibleSections.map((section) => (
                   <TabsTrigger key={section} value={section}>
                     {t(SECTION_META[section].titleKey)}
                   </TabsTrigger>
@@ -138,6 +153,8 @@ function DeploymentsSection() {
     connectionOk,
     connectionError,
     testConnection,
+    settingsDenied,
+    testDenied,
   } = useModelDeploymentSettings()
 
   // Prefetch deployments list while connection check is in progress.
@@ -161,6 +178,8 @@ function DeploymentsSection() {
       connectionOk={connectionOk}
       connectionError={connectionError}
       onRetry={testConnection}
+      settingsDenied={settingsDenied}
+      testDenied={testDenied}
     >
       <DeploymentsTable />
     </DeploymentAccessGuard>

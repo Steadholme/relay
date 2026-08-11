@@ -22,7 +22,10 @@ func TestAuthLogoutRejectsRefreshCookieSessionMismatch(t *testing.T) {
 	previousSecret := common.SessionSecret
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}))
+	require.NoError(t, db.AutoMigrate(
+		&model.User{}, &model.UserSession{},
+		&model.ExternalIdentityClaim{}, &model.SluiceSubjectLifecycle{},
+	))
 	model.DB = db
 	common.RedisEnabled = false
 	common.SessionSecret = "auth-logout-mismatch-test-secret"
@@ -107,6 +110,40 @@ func TestWriteAuthSessionErrorMapsSessionGrowthLimits(t *testing.T) {
 	}
 }
 
+func TestSetupLoginReturnsMandatoryLegacyAuthorizationMode(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	previousMode := common.SSOOnlyMode
+	previousSecret := common.SessionSecret
+	common.SSOOnlyMode = false
+	common.SessionSecret = "mandatory-authorization-mode-test-secret"
+	t.Cleanup(func() {
+		common.SSOOnlyMode = previousMode
+		common.SessionSecret = previousSecret
+	})
+
+	user := &model.User{
+		Username: "legacy-mode-user", Password: "unused", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "legacy-mode-user",
+	}
+	require.NoError(t, db.Create(user).Error)
+
+	gin.SetMode(gin.TestMode)
+	router := gin.New()
+	router.POST("/api/user/login", func(c *gin.Context) { setupLogin(user, c) })
+	recorder := httptest.NewRecorder()
+	router.ServeHTTP(recorder, httptest.NewRequest(http.MethodPost, "/api/user/login", nil))
+	require.Equal(t, http.StatusOK, recorder.Code)
+	var response struct {
+		Success bool `json:"success"`
+		Data    struct {
+			AuthorizationMode service.AuthorizationMode `json:"authorization_mode"`
+		} `json:"data"`
+	}
+	require.NoError(t, common.Unmarshal(recorder.Body.Bytes(), &response))
+	require.True(t, response.Success)
+	require.Equal(t, service.AuthorizationModeLegacy, response.Data.AuthorizationMode)
+}
+
 func TestSessionLimitDoesNotRecordRejectedLoginAsSuccessful(t *testing.T) {
 	previousDB := model.DB
 	previousRedis := common.RedisEnabled
@@ -115,7 +152,10 @@ func TestSessionLimitDoesNotRecordRejectedLoginAsSuccessful(t *testing.T) {
 	previousIssuanceWindow := common.UserSessionIssuanceWindowSeconds
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}))
+	require.NoError(t, db.AutoMigrate(
+		&model.User{}, &model.UserSession{},
+		&model.ExternalIdentityClaim{}, &model.SluiceSubjectLifecycle{},
+	))
 	model.DB = db
 	common.RedisEnabled = false
 	common.UserSessionActiveLimit = 1

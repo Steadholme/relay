@@ -38,6 +38,8 @@ import {
 import { Input } from '@/components/ui/input'
 import { Switch } from '@/components/ui/switch'
 import { testDeploymentConnectionWithKey } from '@/features/models/api'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   SettingsForm,
@@ -66,6 +68,11 @@ export function IoNetDeploymentSettingsSection({
 }) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
+  // The connection test is a separately governed action: a denied session
+  // gets no Test button and fires zero unauthorized requests.
+  const canTestConnection = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsDeployments.actions.test
+  )
 
   const form = useForm<Values>({
     resolver: zodResolver(schema),
@@ -185,18 +192,20 @@ export function IoNetDeploymentSettingsSection({
                           {...field}
                         />
                       </FormControl>
-                      <Button
-                        type='button'
-                        variant='secondary'
-                        onClick={handleTestConnection}
-                        disabled={testState.loading || updateOption.isPending}
-                        className='shrink-0'
-                      >
-                        {testState.loading ? (
-                          <Loader2 className='me-2 size-4 animate-spin' />
-                        ) : null}
-                        {t('Test Connection')}
-                      </Button>
+                      {canTestConnection ? (
+                        <Button
+                          type='button'
+                          variant='secondary'
+                          onClick={handleTestConnection}
+                          disabled={testState.loading || updateOption.isPending}
+                          className='shrink-0'
+                        >
+                          {testState.loading ? (
+                            <Loader2 className='me-2 size-4 animate-spin' />
+                          ) : null}
+                          {t('Test Connection')}
+                        </Button>
+                      ) : null}
                     </div>
                     <FormDescription>
                       {t('Used to authenticate with io.net deployment API')}

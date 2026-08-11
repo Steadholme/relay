@@ -33,8 +33,10 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { copyToClipboard } from '@/lib/copy-to-clipboard'
 import { formatQuota } from '@/lib/format'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import type { ApiKey } from '../types'
 import { useApiKeys } from './api-keys-provider'
@@ -48,6 +50,9 @@ export function ApiKeyCell({ apiKey }: { apiKey: ApiKey }) {
     copiedKeyId,
     markKeyCopied,
   } = useApiKeys()
+  const canViewKey = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.actions.keyView
+  )
   const [popoverOpen, setPopoverOpen] = useState(false)
 
   const isLoading = !!loadingKeys[apiKey.id]
@@ -57,21 +62,23 @@ export function ApiKeyCell({ apiKey }: { apiKey: ApiKey }) {
 
   const handlePopoverOpen = useCallback(
     (open: boolean) => {
+      if (!canViewKey) return
       setPopoverOpen(open)
       if (open && !resolvedFullKey) {
         resolveRealKey(apiKey.id)
       }
     },
-    [resolvedFullKey, resolveRealKey, apiKey.id]
+    [canViewKey, resolvedFullKey, resolveRealKey, apiKey.id]
   )
 
   const handleCopy = useCallback(async () => {
+    if (!canViewKey) return
     const realKey = resolvedFullKey || (await resolveRealKey(apiKey.id))
     if (!realKey) return
 
     const ok = await copyToClipboard(realKey)
     if (ok) markKeyCopied(apiKey.id)
-  }, [resolvedFullKey, resolveRealKey, apiKey.id, markKeyCopied])
+  }, [canViewKey, resolvedFullKey, resolveRealKey, apiKey.id, markKeyCopied])
 
   let copyIcon = <Copy className='size-3.5' />
   let copyTooltip = t('Copy API key')
@@ -81,6 +88,16 @@ export function ApiKeyCell({ apiKey }: { apiKey: ApiKey }) {
   } else if (isCopied) {
     copyIcon = <Check className='size-3.5 text-green-600' />
     copyTooltip = t('Copied!')
+  }
+
+  if (!canViewKey) {
+    return (
+      <div className='flex max-w-full min-w-0 items-center'>
+        <span className='text-muted-foreground h-7 max-w-full min-w-0 truncate px-0 font-mono text-xs leading-7'>
+          {maskedKey}
+        </span>
+      </div>
+    )
   }
 
   return (

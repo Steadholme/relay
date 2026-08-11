@@ -23,6 +23,8 @@ import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
 import { Button } from '@/components/ui/button'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { deleteInvalidRedemptions } from '../api'
 import { ERROR_MESSAGES } from '../constants'
@@ -34,6 +36,12 @@ export function RedemptionsPrimaryButtons() {
   const [showDeleteInvalidConfirm, setShowDeleteInvalidConfirm] =
     useState(false)
   const [isDeleting, setIsDeleting] = useState(false)
+  const canCreate = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.redemptionCodes.actions.create
+  )
+  const canDelete = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.redemptionCodes.actions.delete
+  )
 
   const handleDeleteInvalid = async () => {
     setIsDeleting(true)
@@ -59,18 +67,22 @@ export function RedemptionsPrimaryButtons() {
   return (
     <>
       <div className='flex flex-wrap gap-2'>
-        <Button
-          size='sm'
-          variant='outline'
-          onClick={() => setShowDeleteInvalidConfirm(true)}
-        >
-          <Trash2 className='text-destructive h-4 w-4' />
-          {t('Delete Invalid')}
-        </Button>
-        <Button size='sm' onClick={() => setOpen('create')}>
-          <Plus className='h-4 w-4' />
-          {t('Create Code')}
-        </Button>
+        {canDelete && (
+          <Button
+            size='sm'
+            variant='outline'
+            onClick={() => setShowDeleteInvalidConfirm(true)}
+          >
+            <Trash2 className='text-destructive h-4 w-4' />
+            {t('Delete Invalid')}
+          </Button>
+        )}
+        {canCreate && (
+          <Button size='sm' onClick={() => setOpen('create')}>
+            <Plus className='h-4 w-4' />
+            {t('Create Code')}
+          </Button>
+        )}
       </div>
 
       <ConfirmDialog

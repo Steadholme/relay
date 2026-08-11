@@ -2,9 +2,22 @@
 set -eu
 
 : "${CPA_API_KEY:?CPA_API_KEY is required}"
+: "${CPA_MANAGEMENT_SECRET_BCRYPT:?CPA_MANAGEMENT_SECRET_BCRYPT is required}"
+: "${CPA_DISABLE_DIRECT_OAUTH_CALLBACKS:?CPA_DISABLE_DIRECT_OAUTH_CALLBACKS is required}"
+if [ "$CPA_DISABLE_DIRECT_OAUTH_CALLBACKS" != "true" ]; then
+  echo "CPA_DISABLE_DIRECT_OAUTH_CALLBACKS must be true in the W33D fleet image" >&2
+  exit 1
+fi
 case "$CPA_API_KEY" in
   *[!A-Za-z0-9._~+/=-]*)
     echo "CPA_API_KEY contains characters that cannot be represented safely" >&2
+    exit 1
+    ;;
+esac
+case "$CPA_MANAGEMENT_SECRET_BCRYPT" in
+  \$2a\$*|\$2b\$*|\$2y\$*) ;;
+  *)
+    echo "CPA_MANAGEMENT_SECRET_BCRYPT must be a bcrypt hash" >&2
     exit 1
     ;;
 esac
@@ -28,9 +41,9 @@ port: 8317
 tls:
   enable: false
 remote-management:
-  allow-remote: false
-  secret-key: ""
-  disable-control-panel: true
+  allow-remote: true
+  secret-key: '$CPA_MANAGEMENT_SECRET_BCRYPT'
+  disable-control-panel: false
   disable-auto-update-panel: true
 auth-dir: "$auth_dir"
 api-keys:
@@ -56,4 +69,5 @@ routing:
   session-affinity: false
 EOF
 
+export MANAGEMENT_STATIC_PATH=/opt/cpa/management.html
 exec /opt/cpa/CLIProxyAPI --config "$config_path" --local-model

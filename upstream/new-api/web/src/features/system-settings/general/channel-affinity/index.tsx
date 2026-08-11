@@ -36,6 +36,8 @@ import {
 import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Separator } from '@/components/ui/separator'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { SettingsSwitchField } from '../../components/settings-form-layout'
 import { SettingsPageActionsPortal } from '../../components/settings-page-context'
@@ -125,6 +127,10 @@ interface Props {
 export function ChannelAffinitySection(props: Props) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
+  // Clearing affinity cache entries is governed separately from reading them.
+  const canManageCache = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsCache.actions.manage
+  )
 
   const [enabled, setEnabled] = useState(
     props.defaultValues['channel_affinity_setting.enabled']
@@ -353,6 +359,7 @@ export function ChannelAffinitySection(props: Props) {
   }
 
   const handleClearAll = async () => {
+    if (!canManageCache) return
     const res = await clearAllCache()
     if (res.success) {
       toast.success(t('Cleared'))
@@ -362,7 +369,7 @@ export function ChannelAffinitySection(props: Props) {
   }
 
   const handleClearRule = async () => {
-    if (!clearRuleName) return
+    if (!canManageCache || !clearRuleName) return
     const res = await clearRuleCache(clearRuleName)
     if (res.success) {
       toast.success(t('Cleared'))
@@ -529,13 +536,15 @@ export function ChannelAffinitySection(props: Props) {
             />
             {t('Refresh Cache')}
           </Button>
-          <Button
-            variant='destructive'
-            size='sm'
-            onClick={() => setClearAllDialogOpen(true)}
-          >
-            {t('Clear All Cache')}
-          </Button>
+          {canManageCache && (
+            <Button
+              variant='destructive'
+              size='sm'
+              onClick={() => setClearAllDialogOpen(true)}
+            >
+              {t('Clear All Cache')}
+            </Button>
+          )}
           {cacheStats && (
             <span className='text-muted-foreground text-xs'>
               {t('Cache Entries')}: {cacheStats.total} /{' '}
@@ -623,7 +632,7 @@ export function ChannelAffinitySection(props: Props) {
                 cellClassName: 'text-right',
                 cell: (rule, idx) => (
                   <div className='flex justify-end gap-1'>
-                    {rule.include_rule_name && (
+                    {rule.include_rule_name && canManageCache && (
                       <Button
                         variant='ghost'
                         size='icon'

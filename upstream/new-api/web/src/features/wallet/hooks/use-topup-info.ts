@@ -18,6 +18,9 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useState, useEffect, useCallback } from 'react'
 
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
+
 import { getTopupInfo } from '../api'
 import {
   generatePresetAmounts,
@@ -167,8 +170,19 @@ export function useTopupInfo() {
   const [topupInfo, setTopupInfo] = useState<TopupInfo | null>(null)
   const [presetAmounts, setPresetAmounts] = useState<PresetAmount[]>([])
   const [loading, setLoading] = useState(true)
+  // GET /api/user/topup/info requires pricing.read for managed sessions;
+  // without it the query must not fire.
+  const canReadTopupInfo = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.wallet.queries.topupInfo
+  )
 
   const fetchTopupInfo = useCallback(async () => {
+    if (!canReadTopupInfo) {
+      setTopupInfo(null)
+      setPresetAmounts([])
+      setLoading(false)
+      return
+    }
     try {
       setLoading(true)
 
@@ -213,7 +227,7 @@ export function useTopupInfo() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [canReadTopupInfo])
 
   useEffect(() => {
     let cancelled = false

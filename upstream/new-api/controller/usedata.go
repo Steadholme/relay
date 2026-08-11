@@ -5,6 +5,7 @@ import (
 	"strconv"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 
 	"github.com/gin-gonic/gin"
@@ -91,7 +92,13 @@ func GetAllFlowQuotaDates(c *gin.Context) {
 		return
 	}
 	username := c.Query("username")
-	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, username, 0, c.GetInt("role"))
+	queryRole := c.GetInt("role")
+	if middleware.HasManagedEnterprisePermission(c, "newapi.quota.flow-read") {
+		// The strong route PEP already authorized the all-user quota view. This
+		// value selects the unscoped query shape; it is not an authorization input.
+		queryRole = common.RoleRootUser
+	}
+	dates, err := model.GetFlowQuotaData(startTimestamp, endTimestamp, username, 0, queryRole)
 	if err != nil {
 		common.ApiError(c, err)
 		return

@@ -21,7 +21,7 @@ import { SSE } from 'sse.js'
 
 import { getFreshAuthHeaders } from '@/lib/api'
 
-import { API_ENDPOINTS, ERROR_MESSAGES } from '../constants'
+import { ERROR_MESSAGES } from '../constants'
 import {
   getStreamReadyStateError,
   isStreamClosedReadyState,
@@ -192,7 +192,7 @@ export function useStreamRequest() {
     controllerRef.current = createStreamRequestController({
       getHeaders: getFreshAuthHeaders,
       createSource: (payload, headers) =>
-        new SSE(API_ENDPOINTS.CHAT_COMPLETIONS, {
+        new SSE('/pg/chat/completions', {
           headers,
           method: 'POST',
           payload: JSON.stringify(payload),

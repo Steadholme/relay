@@ -15,6 +15,13 @@ import (
 
 const RefreshCookieName = "new_api_refresh"
 
+type AuthorizationMode string
+
+const (
+	AuthorizationModeManaged AuthorizationMode = "managed"
+	AuthorizationModeLegacy  AuthorizationMode = "legacy"
+)
+
 var (
 	ErrLoginSessionInvalid  = errors.New("login session is invalid")
 	ErrLoginSessionRevoked  = errors.New("login session is revoked")
@@ -35,11 +42,13 @@ type LoginSessionView struct {
 }
 
 type AuthBundle struct {
-	AccessToken     string           `json:"access_token"`
-	TokenType       string           `json:"token_type"`
-	AccessExpiresAt int64            `json:"access_expires_at"`
-	Session         LoginSessionView `json:"session"`
-	RefreshToken    string           `json:"-"`
+	AccessToken       string                          `json:"access_token"`
+	TokenType         string                          `json:"token_type"`
+	AccessExpiresAt   int64                           `json:"access_expires_at"`
+	AuthorizationMode AuthorizationMode               `json:"authorization_mode"`
+	Session           LoginSessionView                `json:"session"`
+	Enterprise        *EnterpriseCapabilityProjection `json:"enterprise,omitempty"`
+	RefreshToken      string                          `json:"-"`
 }
 
 func CreateLoginSession(userID int, loginMethod, ip, userAgent string) (*AuthBundle, error) {
@@ -65,20 +74,6 @@ func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, 
 		return nil, ErrLoginSessionRevoked
 	}
 	now := time.Now().Unix()
-	activeCount, err := model.CountActiveUserSessions(userID, now)
-	if err != nil {
-		return nil, err
-	}
-	if activeCount >= int64(common.UserSessionActiveLimit) {
-		return nil, model.ErrUserSessionLimit
-	}
-	issuanceCount, err := model.CountUserSessionsCreatedSince(userID, now-common.UserSessionIssuanceWindowSeconds)
-	if err != nil {
-		return nil, err
-	}
-	if issuanceCount >= int64(common.UserSessionIssuanceLimit) {
-		return nil, model.ErrUserSessionIssuanceLimit
-	}
 	refreshSecret, err := common.GenerateRandomCharsKey(64)
 	if err != nil {
 		return nil, err
@@ -100,7 +95,10 @@ func createLoginSession(userID int, expectedAuthVersion int64, loginMethod, ip, 
 	if session.LoginMethod == "" {
 		session.LoginMethod = "unknown"
 	}
-	if err := model.CreateUserSession(session); err != nil {
+	if err := model.CreateLoginUserSession(session, expectedAuthVersion); err != nil {
+		if errors.Is(err, model.ErrUserSessionInactive) || errors.Is(err, model.ErrSluiceLifecycleInactive) {
+			return nil, ErrLoginSessionRevoked
+		}
 		return nil, err
 	}
 	bundle, err := issueAuthBundle(session, session.SID+"."+refreshSecret, true)
@@ -337,11 +335,12 @@ func issueAuthBundle(session *model.UserSession, rawRefreshToken string, current
 		return nil, err
 	}
 	return &AuthBundle{
-		AccessToken:     accessToken,
-		TokenType:       "Bearer",
-		AccessExpiresAt: accessExpiresAt,
-		Session:         sessionView(session, current),
-		RefreshToken:    rawRefreshToken,
+		AccessToken:       accessToken,
+		TokenType:         "Bearer",
+		AccessExpiresAt:   accessExpiresAt,
+		AuthorizationMode: AuthorizationModeLegacy,
+		Session:           sessionView(session, current),
+		RefreshToken:      rawRefreshToken,
 	}, nil
 }
 

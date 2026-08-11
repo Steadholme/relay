@@ -70,16 +70,24 @@ export const USER_FORM_DEFAULT_VALUES: UserFormValues = {
 
 /**
  * Transform form data to API payload
+ *
+ * `targetIdentityManaged` marks a managed (SSO-governed) target: local
+ * authority fields (password / role / admin-permission matrix) are
+ * Keystone-owned for such accounts and are never sent, regardless of form
+ * state — even if a stale component submits them.
  */
 export function transformFormDataToPayload(
   data: UserFormValues,
   userId?: number,
-  catalog?: PermissionCatalog
+  catalog?: PermissionCatalog,
+  opts?: { targetIdentityManaged?: boolean }
 ): UserFormData & { id?: number } {
   const payload: UserFormData & { id?: number } = {
     username: data.username,
     display_name: data.display_name || data.username,
-    password: data.password || undefined,
+    password: opts?.targetIdentityManaged
+      ? undefined
+      : data.password || undefined,
   }
 
   const role = userId === undefined ? data.role || 1 : (data.role ?? 0)
@@ -87,7 +95,7 @@ export function transformFormDataToPayload(
   // Only send the permission matrix when the target is an admin and the catalog
   // is available; without the catalog we cannot build a full matrix, so we omit
   // the field (the backend then leaves existing permissions untouched).
-  if (role >= ROLE.ADMIN && catalog) {
+  if (role >= ROLE.ADMIN && catalog && !opts?.targetIdentityManaged) {
     payload.admin_permissions = normalizeAdminPermissions(
       data.admin_permissions as AdminPermissionMatrix | undefined,
       catalog

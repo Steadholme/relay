@@ -16,43 +16,21 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { beforeAll as before, describe, test } from 'bun:test'
 import assert from 'node:assert/strict'
-import { after, describe, test } from 'node:test'
 
-import { Window } from 'happy-dom'
-import type React from 'react'
+// The DOM side-effect import must stay first: it installs happy-dom
+// globals before React and the component under test evaluate (see
+// lib/__tests__/dom-globals.ts).
+import '@/lib/__tests__/dom-globals'
+import { createInstance } from 'i18next'
+import { act, type ComponentProps } from 'react'
+import { I18nextProvider, initReactI18next } from 'react-i18next'
 
-const domWindow = new Window()
-const domGlobals = [
-  'window',
-  'document',
-  'navigator',
-  'HTMLElement',
-  'SVGElement',
-  'Node',
-  'Element',
-  'Event',
-  'CustomEvent',
-  'MutationObserver',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-  'getComputedStyle',
-] as const
-
-for (const key of domGlobals) {
-  Object.defineProperty(globalThis, key, {
-    configurable: true,
-    value: domWindow[key],
-  })
-}
-
-const { act } = await import('react')
-const { createRoot } = await import('react-dom/client')
-const { createInstance } = await import('i18next')
-const { I18nextProvider, initReactI18next } = await import('react-i18next')
+import { formatLogQuota } from '@/lib/format'
 
 const i18n = createInstance()
-await i18n.use(initReactI18next).init({
+void i18n.use(initReactI18next).init({
   lng: 'en',
   resources: {
     en: {
@@ -65,12 +43,16 @@ await i18n.use(initReactI18next).init({
   },
 })
 
-const { LogCostDisplay } = await import('../log-cost-display')
-const { formatLogQuota } = await import('@/lib/format')
-const reactTestGlobals = globalThis as typeof globalThis & {
-  IS_REACT_ACT_ENVIRONMENT?: boolean
-}
-reactTestGlobals.IS_REACT_ACT_ENVIRONMENT = true
+// react-dom and the components under test must not evaluate during Bun's
+// module-graph pass (it breaks controlled-input onChange dispatch
+// process-wide); load them in before().
+let createRoot: (typeof import('react-dom/client'))['createRoot']
+let LogCostDisplay: (typeof import('../log-cost-display'))['LogCostDisplay']
+
+before(async () => {
+  ;({ createRoot } = await import('react-dom/client'))
+  ;({ LogCostDisplay } = await import('../log-cost-display'))
+})
 
 type RenderedCost = {
   container: HTMLDivElement
@@ -78,7 +60,7 @@ type RenderedCost = {
 }
 
 async function renderCost(
-  props: React.ComponentProps<typeof LogCostDisplay>
+  props: ComponentProps<typeof LogCostDisplay>
 ): Promise<RenderedCost> {
   const container = document.createElement('div')
   document.body.append(container)
@@ -105,10 +87,6 @@ function normalizedText(value: string | null): string {
 }
 
 describe('log cost display', () => {
-  after(() => {
-    domWindow.close()
-  })
-
   test('keeps the regular cost visible and adds an accessible surcharge marker', async () => {
     const rendered = await renderCost({
       quota: 12500,

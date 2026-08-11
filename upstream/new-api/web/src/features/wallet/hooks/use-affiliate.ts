@@ -21,7 +21,9 @@ import { useState, useEffect, useCallback } from 'react'
 import { toast } from 'sonner'
 
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { getSelf } from '@/lib/api'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { getAffiliateCode, transferAffiliateQuota } from '../api'
 import { generateAffiliateLink } from '../lib'
@@ -36,9 +38,19 @@ export function useAffiliate() {
   const [loading, setLoading] = useState(true)
   const [transferring, setTransferring] = useState(false)
   const { copyToClipboard } = useCopyToClipboard()
+  // GET /api/user/aff requires affiliation-read for managed sessions.
+  const canReadAffiliation = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.wallet.queries.affiliation
+  )
 
   // Fetch affiliate code
   const fetchAffiliateCode = useCallback(async () => {
+    if (!canReadAffiliation) {
+      setAffiliateCode('')
+      setAffiliateLink('')
+      setLoading(false)
+      return
+    }
     try {
       setLoading(true)
       const response = await getAffiliateCode()
@@ -54,7 +66,7 @@ export function useAffiliate() {
     } finally {
       setLoading(false)
     }
-  }, [])
+  }, [canReadAffiliation])
 
   // Copy affiliate link
   const copyAffiliateLink = useCallback(() => {
@@ -92,6 +104,7 @@ export function useAffiliate() {
     affiliateLink,
     loading,
     transferring,
+    canReadAffiliation,
     copyAffiliateLink,
     transferQuota,
     refetch: fetchAffiliateCode,

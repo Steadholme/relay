@@ -41,6 +41,15 @@ var SessionCookieTrustedURLs []string
 // identity authority; relay API tokens under /v1 remain independent.
 var SSOOnlyMode bool
 var GatewayHMACKey string
+var TrustedMFAEnabled bool
+var MFAAssertionHMACKey string
+var MFAAssertionPreviousHMACKey string
+var MFAAssertionRoute string
+var MFAAssertionAudience string
+var AccessGovernanceURL string
+var AccessGovernanceServiceToken string
+var AccessGovernanceTimeout = 2 * time.Second
+var JMLServiceToken string
 var LegacyTokenCompatEnabled bool
 var RetryLockZero bool
 

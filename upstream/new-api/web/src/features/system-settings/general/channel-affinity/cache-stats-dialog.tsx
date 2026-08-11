@@ -21,7 +21,9 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { formatTimestampToDate } from '@/lib/format'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { getAffinityUsageCache } from './api'
 
@@ -48,9 +50,19 @@ export function CacheStatsDialog(props: Props) {
   const [loading, setLoading] = useState(false)
   const [stats, setStats] = useState<Record<string, unknown> | null>(null)
   const seqRef = useRef(0)
+  // The dialog reads /api/log/channel_affinity_usage_cache regardless of which
+  // surface opened it (system-settings cache panel or usage-logs drill-in).
+  const canReadAffinity = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.usageLogAffinity
+  )
 
   useEffect(() => {
-    if (!props.open || !props.target?.rule_name || !props.target?.key_fp) {
+    if (
+      !canReadAffinity ||
+      !props.open ||
+      !props.target?.rule_name ||
+      !props.target?.key_fp
+    ) {
       // eslint-disable-next-line react-hooks/set-state-in-effect
       setStats(null)
       return
@@ -76,7 +88,7 @@ export function CacheStatsDialog(props: Props) {
         if (seq !== seqRef.current) return
         setLoading(false)
       })
-  }, [props.open, props.target, t])
+  }, [canReadAffinity, props.open, props.target, t])
 
   const rows = useMemo(() => {
     if (!stats) return []

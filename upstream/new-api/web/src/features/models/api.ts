@@ -209,10 +209,9 @@ export async function previewUpstreamDiff(params?: {
     searchParams.set('source', params.source)
   }
   const queryString = searchParams.toString()
-  const url = queryString
-    ? `/api/models/sync_upstream/preview?${queryString}`
-    : '/api/models/sync_upstream/preview'
-  const res = await api.get(url)
+  const res = await api.get(
+    `/api/models/sync_upstream/preview${queryString ? `?${queryString}` : ''}`
+  )
   return res.data
 }
 

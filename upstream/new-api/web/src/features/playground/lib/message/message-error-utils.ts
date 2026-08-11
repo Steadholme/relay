@@ -32,17 +32,13 @@ type MessageErrorState = {
   showSettingsLink: boolean
 }
 
-export function isAdminRole(role?: number | null): boolean {
-  return role != null && role >= 10
-}
-
 export function isErrorMessage(message: Message): boolean {
   return message.status === MESSAGE_STATUS.ERROR
 }
 
 export function getMessageErrorState(
   message: Message,
-  isAdmin: boolean
+  canWritePricing: boolean
 ): MessageErrorState | null {
   if (!isErrorMessage(message)) {
     return null
@@ -54,6 +50,6 @@ export function getMessageErrorState(
   return {
     content,
     kind: isModelPriceError ? 'model-price' : 'generic',
-    showSettingsLink: isModelPriceError && isAdmin,
+    showSettingsLink: isModelPriceError && canWritePricing,
   }
 }

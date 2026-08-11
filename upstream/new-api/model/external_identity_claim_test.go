@@ -3,10 +3,36 @@ package model
 import (
 	"testing"
 
+	"github.com/QuantumNous/new-api/common"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestResolveOrCreateSluiceUserNeverDerivesAuthorityFromGroupsOrLocalRole(t *testing.T) {
+	truncateTables(t)
+
+	identity := common.GatewayIdentity{
+		Subject: "keystone-subject-1",
+		Email:   "operator@example.com",
+		Groups:  []string{"admins", "infra-admins"},
+	}
+	user, created, err := ResolveOrCreateSluiceUser(identity)
+	require.NoError(t, err)
+	require.True(t, created)
+	assert.Equal(t, common.RoleCommonUser, user.Role)
+
+	require.NoError(t, DB.Model(&User{}).Where("id = ?", user.Id).
+		Update("role", common.RoleRootUser).Error)
+	resolved, created, err := ResolveOrCreateSluiceUser(identity)
+	require.NoError(t, err)
+	require.False(t, created)
+	assert.Equal(t, common.RoleCommonUser, resolved.Role)
+
+	var persisted User
+	require.NoError(t, DB.First(&persisted, "id = ?", user.Id).Error)
+	assert.Equal(t, common.RoleCommonUser, persisted.Role)
+}
 
 func TestExternalIdentityClaimEnforcesSingleOwnerAtomically(t *testing.T) {
 	truncateTables(t)
@@ -41,6 +67,36 @@ func TestExternalIdentityClaimEnforcesSingleOwnerAtomically(t *testing.T) {
 	require.NoError(t, DB.Transaction(func(tx *gorm.DB) error {
 		return ClaimExternalIdentityWithTx(tx, ExternalIdentityProviderTelegram, "telegram-123", second.Id)
 	}))
+}
+
+func TestPopulateUserIdentityAuthorityUsesOnlySluiceOwnershipClaim(t *testing.T) {
+	truncateTables(t)
+
+	managed := User{Username: "managed-authority", Password: "password", Email: "managed@example.com", AffCode: "managed-authority"}
+	local := User{Username: "sso_looks_managed", Password: "password", Email: "operator@holdfast.local", AffCode: "local-authority"}
+	telegram := User{Username: "telegram-authority", Password: "password", Email: "telegram@example.com", AffCode: "telegram-authority"}
+	require.NoError(t, DB.Create(&managed).Error)
+	require.NoError(t, DB.Create(&local).Error)
+	require.NoError(t, DB.Create(&telegram).Error)
+	require.NoError(t, DB.Create(&ExternalIdentityClaim{
+		Provider: ExternalIdentityProviderSluice,
+		Subject:  "user:managed-authority",
+		UserId:   managed.Id,
+	}).Error)
+	require.NoError(t, DB.Create(&ExternalIdentityClaim{
+		Provider: ExternalIdentityProviderTelegram,
+		Subject:  "telegram-authority",
+		UserId:   telegram.Id,
+	}).Error)
+
+	users := []*User{&managed, &local, &telegram}
+	require.NoError(t, PopulateUserIdentityAuthority(users))
+	require.True(t, managed.IdentityManaged)
+	require.Equal(t, ExternalIdentityProviderSluice, managed.AuthSource)
+	require.False(t, local.IdentityManaged)
+	require.Equal(t, UserAuthSourceLocal, local.AuthSource)
+	require.False(t, telegram.IdentityManaged)
+	require.Equal(t, UserAuthSourceLocal, telegram.AuthSource)
 }
 
 func TestClearTelegramBindingReleasesIdentityClaim(t *testing.T) {

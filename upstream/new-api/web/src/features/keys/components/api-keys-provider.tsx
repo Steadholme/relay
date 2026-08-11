@@ -21,6 +21,8 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import useDialogState from '@/hooks/use-dialog'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { fetchTokenKey, fetchTokenKeysBatch } from '../api'
 import { ERROR_MESSAGES } from '../constants'
@@ -52,6 +54,16 @@ export function ApiKeysProvider({ children }: { children: React.ReactNode }) {
   const [refreshTrigger, setRefreshTrigger] = useState(0)
   const [resolvedKey, setResolvedKey] = useState('')
 
+  // Key-reveal resolutions fail closed at the provider level: without the
+  // exact key-view / batch-key-view capability the request is never fired,
+  // even if a stale component invokes the resolver directly.
+  const canViewKey = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.actions.keyView
+  )
+  const canViewKeysBatch = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.actions.batchKeyView
+  )
+
   const [resolvedKeys, setResolvedKeys] = useState<Record<number, string>>({})
   const [loadingKeys, setLoadingKeys] = useState<Record<number, boolean>>({})
   const pendingRequests = useRef<Record<number, Promise<string | null>>>({})
@@ -75,6 +87,7 @@ export function ApiKeysProvider({ children }: { children: React.ReactNode }) {
 
   const resolveRealKey = useCallback(
     async (id: number): Promise<string | null> => {
+      if (!canViewKey) return null
       if (resolvedKeys[id]) return resolvedKeys[id]
       if (id in pendingRequests.current) return pendingRequests.current[id]
 
@@ -105,11 +118,12 @@ export function ApiKeysProvider({ children }: { children: React.ReactNode }) {
       pendingRequests.current[id] = request
       return request
     },
-    [resolvedKeys, t]
+    [canViewKey, resolvedKeys, t]
   )
 
   const resolveRealKeysBatch = useCallback(
     async (ids: number[]): Promise<Record<number, string>> => {
+      if (!canViewKeysBatch) return {}
       const uncachedIds = ids.filter((id) => !resolvedKeys[id])
       if (uncachedIds.length === 0) {
         const result: Record<number, string> = {}
@@ -151,7 +165,7 @@ export function ApiKeysProvider({ children }: { children: React.ReactNode }) {
         }
       }
     },
-    [resolvedKeys, t]
+    [canViewKeysBatch, resolvedKeys, t]
   )
 
   return (

@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
+
 import { SystemBehaviorSection } from '../general/system-behavior-section'
 import { EmailSettingsSection } from '../integrations/email-settings-section'
 import { MonitoringSettingsSection } from '../integrations/monitoring-settings-section'
@@ -95,6 +97,7 @@ const OPERATIONS_SECTIONS = [
   {
     id: 'logs',
     titleKey: 'Log Maintenance',
+    surface: SURFACE_REQUIREMENTS.systemSettingsPerformance.actions.logRead,
     build: (settings: OperationsSettings) => (
       <LogSettingsSection
         defaultEnabled={Boolean(settings.LogConsumeEnabled)}
@@ -104,6 +107,7 @@ const OPERATIONS_SECTIONS = [
   {
     id: 'performance',
     titleKey: 'Performance',
+    surface: SURFACE_REQUIREMENTS.systemSettingsPerformance,
     build: (settings: OperationsSettings) => (
       <PerformanceSection
         defaultValues={{

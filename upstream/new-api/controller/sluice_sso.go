@@ -1,6 +1,7 @@
 package controller
 
 import (
+	"errors"
 	"net/http"
 
 	"github.com/QuantumNous/new-api/common"
@@ -26,12 +27,24 @@ func SluiceLogin(c *gin.Context) {
 	user, _, err := model.ResolveOrCreateSluiceUser(identity)
 	if err != nil {
 		common.SysLog("Sluice JIT provisioning failed: " + err.Error())
-		c.JSON(http.StatusInternalServerError, gin.H{
+		if errors.Is(err, model.ErrSluiceLifecycleInactive) {
+			c.JSON(http.StatusForbidden, gin.H{
+				"success": false,
+				"code":    "SSO_LIFECYCLE_INACTIVE",
+				"message": "the SSO account is not active",
+			})
+			return
+		}
+		c.Header("Retry-After", "1")
+		c.JSON(http.StatusServiceUnavailable, gin.H{
 			"success": false,
-			"code":    "SSO_PROVISIONING_FAILED",
-			"message": "failed to provision the SSO account",
+			"code":    "SSO_PROVISIONING_UNAVAILABLE",
+			"message": http.StatusText(http.StatusServiceUnavailable),
 		})
 		return
 	}
-	setupLogin(user, c)
+	// Carry the JIT-observed version into Session creation. A freeze/rehire
+	// transition between those operations advances auth_version, so this stale
+	// login attempt cannot create a post-rehire Session.
+	setupLoginAtAuthVersion(user, user.AuthVersion, c)
 }

@@ -16,6 +16,8 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
+
 import { ChannelAffinitySection } from '../general/channel-affinity'
 import { IoNetDeploymentSettingsSection } from '../integrations/ionet-deployment-settings-section'
 import type { ModelSettings } from '../types'
@@ -148,6 +150,7 @@ const MODELS_SECTIONS = [
   {
     id: 'channel-affinity',
     titleKey: 'Channel Affinity',
+    surface: SURFACE_REQUIREMENTS.systemSettingsCache,
     build: (settings: ModelSettings) => (
       <ChannelAffinitySection
         defaultValues={{
@@ -170,6 +173,7 @@ const MODELS_SECTIONS = [
   {
     id: 'model-deployment',
     titleKey: 'Model Deployment',
+    surface: SURFACE_REQUIREMENTS.modelsDeployments.queries.settings,
     build: (settings: ModelSettings) => (
       <IoNetDeploymentSettingsSection
         defaultValues={{

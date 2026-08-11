@@ -21,6 +21,8 @@ import z from 'zod'
 
 import { ApiKeys } from '@/features/keys'
 import { API_KEY_STATUS_OPTIONS } from '@/features/keys/constants'
+import { assertRouteAccess } from '@/lib/enterprise-route-guard'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 const apiKeySearchSchema = z.object({
   page: z.number().optional().catch(1),
@@ -34,6 +36,7 @@ const apiKeySearchSchema = z.object({
 })
 
 export const Route = createFileRoute('/_authenticated/keys/')({
+  beforeLoad: () => assertRouteAccess(SURFACE_REQUIREMENTS.apiKeys),
   validateSearch: apiKeySearchSchema,
   component: ApiKeys,
 })

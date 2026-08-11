@@ -2,6 +2,9 @@ package api
 
 import (
 	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"io"
@@ -9,6 +12,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -1098,6 +1102,20 @@ func TestManagementResponseExposesPluginSupportHeaderForCORS(t *testing.T) {
 
 func TestOAuthCallbackRouteSkipsManagementKeyMiddleware(t *testing.T) {
 	t.Setenv("MANAGEMENT_PASSWORD", "test-management-key")
+	t.Setenv("CPA_DISABLE_DIRECT_OAUTH_CALLBACKS", "true")
+	const delegationKey = "callback-route-test-key-0123456789abcdef"
+	verdict := httptest.NewServer(http.HandlerFunc(func(writer http.ResponseWriter, request *http.Request) {
+		if request.Header.Get("Authorization") != "Bearer test-decision-token" {
+			writer.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		writer.Header().Set("Content-Type", "application/json")
+		_, _ = writer.Write([]byte(`{"decision":"Allow","reason":"allow-direct","epoch":42,"evaluated_at":1800000030,"evidence":[]}`))
+	}))
+	defer verdict.Close()
+	t.Setenv("VERDICT_URL", verdict.URL)
+	t.Setenv("VERDICT_DECISION_TOKEN", "test-decision-token")
+	t.Setenv("CPA_CALLBACK_DELEGATION_HMAC_KEY", delegationKey)
 
 	server := newTestServer(t)
 	state := "server-plugin-oauth-state"
@@ -1107,6 +1125,15 @@ func TestOAuthCallbackRouteSkipsManagementKeyMiddleware(t *testing.T) {
 	defer managementHandlers.CompleteOAuthSession(state)
 
 	req := httptest.NewRequest(http.MethodGet, "/v0/management/oauth-callback?state="+state+"&code=test-code", nil)
+	timestamp := time.Now().Unix()
+	timestampRaw := strconv.FormatInt(timestamp, 10)
+	subject := "user:alice"
+	mac := hmac.New(sha256.New, []byte(delegationKey))
+	_, _ = mac.Write([]byte(strings.Join([]string{"holdfast.cpa-callback-delegation.v1", subject, state, timestampRaw}, "\n")))
+	req.Header.Set("X-CPA-Callback-Subject", subject)
+	req.Header.Set("X-CPA-Callback-State", state)
+	req.Header.Set("X-CPA-Callback-Timestamp", timestampRaw)
+	req.Header.Set("X-CPA-Callback-Signature", hex.EncodeToString(mac.Sum(nil)))
 	rr := httptest.NewRecorder()
 	server.engine.ServeHTTP(rr, req)
 
@@ -1117,6 +1144,59 @@ func TestOAuthCallbackRouteSkipsManagementKeyMiddleware(t *testing.T) {
 	callbackPath := filepath.Join(server.cfg.AuthDir, ".oauth-gemini-cli-"+state+".oauth")
 	if _, errRead := os.ReadFile(callbackPath); errRead != nil {
 		t.Fatalf("expected callback file to be written without management key: %v", errRead)
+	}
+}
+
+func TestDirectOAuthCallbackRoutesPreserveUpstreamDefault(t *testing.T) {
+	t.Setenv("CPA_DISABLE_DIRECT_OAUTH_CALLBACKS", "")
+	server := newTestServer(t)
+
+	for _, provider := range []string{"anthropic", "codex", "antigravity"} {
+		t.Run(provider, func(t *testing.T) {
+			state := "direct-default-" + provider
+			managementHandlers.RegisterOAuthSession(state, provider)
+			t.Cleanup(func() { managementHandlers.CompleteOAuthSession(state) })
+
+			req := httptest.NewRequest(http.MethodGet, "/"+provider+"/callback?state="+state+"&code=test-code", nil)
+			rr := httptest.NewRecorder()
+			server.engine.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusOK {
+				t.Fatalf("status = %d, want %d body=%s", rr.Code, http.StatusOK, rr.Body.String())
+			}
+			callbackPath := filepath.Join(server.cfg.AuthDir, ".oauth-"+provider+"-"+state+".oauth")
+			if _, errRead := os.ReadFile(callbackPath); errRead != nil {
+				t.Fatalf("expected default callback file: %v", errRead)
+			}
+		})
+	}
+}
+
+func TestDirectOAuthCallbackRoutesAreDisabledForFleet(t *testing.T) {
+	t.Setenv("CPA_DISABLE_DIRECT_OAUTH_CALLBACKS", "true")
+	server := newTestServer(t)
+
+	for _, provider := range []string{"anthropic", "codex", "antigravity"} {
+		t.Run(provider, func(t *testing.T) {
+			state := "direct-disabled-" + provider
+			managementHandlers.RegisterOAuthSession(state, provider)
+			t.Cleanup(func() { managementHandlers.CompleteOAuthSession(state) })
+
+			req := httptest.NewRequest(http.MethodGet, "/"+provider+"/callback?state="+state+"&code=test-code", nil)
+			rr := httptest.NewRecorder()
+			server.engine.ServeHTTP(rr, req)
+
+			if rr.Code != http.StatusNotFound {
+				t.Fatalf("status = %d, want %d body=%s", rr.Code, http.StatusNotFound, rr.Body.String())
+			}
+			callbackPath := filepath.Join(server.cfg.AuthDir, ".oauth-"+provider+"-"+state+".oauth")
+			if _, errStat := os.Stat(callbackPath); !errors.Is(errStat, os.ErrNotExist) {
+				t.Fatalf("legacy callback wrote a credential handoff file: %v", errStat)
+			}
+			if !managementHandlers.IsOAuthSessionPending(state, provider) {
+				t.Fatal("disabled legacy callback consumed the pending OAuth session")
+			}
+		})
 	}
 }
 

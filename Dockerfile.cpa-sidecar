@@ -1,0 +1,22 @@
+FROM golang:1.26-bookworm@sha256:f5b1ea492ad3e465d57c79dcea9393c2f0710ca2dce326078691851fd4307737 AS builder
+
+WORKDIR /build
+COPY cpa-sidecar/go.mod cpa-sidecar/go.sum ./
+RUN go mod download
+COPY cpa-sidecar/*.go ./
+RUN CGO_ENABLED=0 GOOS=linux go test ./... \
+    && CGO_ENABLED=0 GOOS=linux go build -buildvcs=false -trimpath -ldflags="-s -w" -o /out/cpa-sidecar .
+
+FROM debian:bookworm-slim@sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a
+RUN apt-get update \
+    && apt-get install -y --no-install-recommends ca-certificates tzdata \
+    && rm -rf /var/lib/apt/lists/* \
+    && mkdir -p /opt/cpa-sidecar \
+    && chown -R 65532:65532 /opt/cpa-sidecar
+COPY --from=builder /out/cpa-sidecar /opt/cpa-sidecar/cpa-sidecar
+RUN chmod 0555 /opt/cpa-sidecar/cpa-sidecar
+USER 65532:65532
+EXPOSE 8318
+HEALTHCHECK --interval=10s --timeout=5s --retries=12 --start-period=20s \
+    CMD ["/opt/cpa-sidecar/cpa-sidecar", "healthcheck"]
+ENTRYPOINT ["/opt/cpa-sidecar/cpa-sidecar"]

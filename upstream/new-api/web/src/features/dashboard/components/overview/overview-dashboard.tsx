@@ -50,9 +50,10 @@ import { IconBadge, type IconBadgeTone } from '@/components/ui/icon-badge'
 import { fetchTokenKey, getApiKeys } from '@/features/keys/api'
 import type { ApiKey } from '@/features/keys/types'
 import { useCopyToClipboard } from '@/hooks/use-copy-to-clipboard'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { getUserModels } from '@/lib/api'
 import { MOTION_TRANSITION } from '@/lib/motion'
-import { ROLE } from '@/lib/roles'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 import { useAuthStore } from '@/stores/auth-store'
 
@@ -62,7 +63,9 @@ import {
 } from '../../hooks/use-status-data'
 import { AnnouncementsPanel } from './announcements-panel'
 import { ApiInfoPanel } from './api-info-panel'
+import { EnterpriseAuthorizationNotice } from './enterprise-authorization-notice'
 import { FAQPanel } from './faq-panel'
+import { OperatorConsoleCard } from './operator-console-card'
 import { PerformanceHealthPanel } from './performance-health-panel'
 import { SummaryCards } from './summary-cards'
 import { UptimePanel } from './uptime-panel'
@@ -95,6 +98,8 @@ interface StartStep {
   to: DashboardActionPath
   icon: LucideIcon
   completed: boolean
+  // The step links into /keys and is meaningless without token read access.
+  requiresApiKeys?: boolean
 }
 
 interface QuickAction {
@@ -103,6 +108,8 @@ interface QuickAction {
   to: DashboardActionPath
   icon: LucideIcon
   adminOnly?: boolean
+  // The action links into /keys and requires token read access.
+  requiresApiKeys?: boolean
 }
 
 interface RequestExample {
@@ -278,6 +285,8 @@ function StartStepItem(props: {
 function RequestPreview(props: {
   example: RequestExample
   signals: HeroSignal[]
+  canReadKeys: boolean
+  canViewKey: boolean
 }) {
   const { t } = useTranslation()
   const shouldReduceMotion = useReducedMotion()
@@ -290,7 +299,9 @@ function RequestPreview(props: {
   })
   const previewLines = previewCurl.split('\n')
   const handleCopyRequest = async () => {
-    if (!props.example.keyId || isCopying) return
+    // Fail closed: without the exact key-view capability the reveal request
+    // never fires, even if a stale render somehow invokes the handler.
+    if (!props.canViewKey || !props.example.keyId || isCopying) return
 
     setIsCopying(true)
     try {
@@ -315,6 +326,41 @@ function RequestPreview(props: {
     } finally {
       setIsCopying(false)
     }
+  }
+
+  // The Copy reveal requires the exact key-view capability and the /keys
+  // shortcut requires token read access: without them the controls are absent
+  // entirely, not merely disabled.
+  let headerAction: React.ReactNode = null
+  if (props.example.ready && props.canViewKey) {
+    headerAction = (
+      <Button
+        variant='outline'
+        size='sm'
+        className='h-7 gap-1.5 px-2 text-xs'
+        disabled={isCopying}
+        onClick={handleCopyRequest}
+        aria-label={t('Copy ready-to-run curl')}
+      >
+        <Copy data-icon='inline-start' />
+        {isCopying ? t('Loading') : t('Copy')}
+      </Button>
+    )
+  } else if (!props.example.ready && props.canReadKeys) {
+    headerAction = (
+      <Button size='sm' variant='outline' render={<Link to='/keys' />}>
+        {t('Create API Key')}
+      </Button>
+    )
+  }
+
+  let subtitle: string
+  if (props.example.ready) {
+    subtitle = props.example.keyName
+  } else if (props.canReadKeys) {
+    subtitle = t('Create an API key to unlock the real request')
+  } else {
+    subtitle = t('Your current access does not include this action.')
   }
 
   return (
@@ -343,29 +389,11 @@ function RequestPreview(props: {
               {t('First API request')}
             </div>
             <div className='text-muted-foreground truncate text-xs'>
-              {props.example.ready
-                ? props.example.keyName
-                : t('Create an API key to unlock the real request')}
+              {subtitle}
             </div>
           </div>
         </div>
-        {props.example.ready ? (
-          <Button
-            variant='outline'
-            size='sm'
-            className='h-7 gap-1.5 px-2 text-xs'
-            disabled={isCopying}
-            onClick={handleCopyRequest}
-            aria-label={t('Copy ready-to-run curl')}
-          >
-            <Copy data-icon='inline-start' />
-            {isCopying ? t('Loading') : t('Copy')}
-          </Button>
-        ) : (
-          <Button size='sm' variant='outline' render={<Link to='/keys' />}>
-            {t('Create API Key')}
-          </Button>
-        )}
+        {headerAction}
       </div>
 
       <div className='bg-foreground/[0.035] my-3 rounded-xl p-3 font-mono text-xs'>
@@ -472,10 +500,27 @@ export function OverviewDashboard() {
   const requestCount = Number(user?.request_count ?? 0)
   const remainQuota = Number(user?.quota ?? 0)
   const usedQuota = Number(user?.used_quota ?? 0)
-  const isAdmin = Boolean(user?.role && user.role >= ROLE.ADMIN)
+  // Surface gates: each ancillary query/panel carries its own capability.
+  const canReadApiKeys = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.overview.queries.apiKeys
+  )
+  // Every /keys shortcut resolves the exact /keys route surface.
+  const canOpenKeys = useSurfaceAllowed(SURFACE_REQUIREMENTS.apiKeys)
+  // Reveal/copy of a real key requires the exact key-view capability.
+  const canViewKey = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.actions.keyView
+  )
+  const canReadUserModels = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.overview.queries.userModels
+  )
+  const canOpenChannels = useSurfaceAllowed(SURFACE_REQUIREMENTS.channels)
+  const canViewPerformance = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.dashboard.queries.performance
+  )
 
   const apiKeysQuery = useQuery({
     queryKey: ['dashboard', 'overview', 'api-keys'],
+    enabled: canReadApiKeys,
     queryFn: async () => {
       const result = await getApiKeys({ p: 1, size: 10 })
       return result.success ? (result.data?.items ?? []) : []
@@ -485,6 +530,7 @@ export function OverviewDashboard() {
 
   const modelsQuery = useQuery({
     queryKey: ['dashboard', 'overview', 'user-models'],
+    enabled: canReadUserModels,
     queryFn: async () => {
       const result = await getUserModels()
       return result.success ? (result.data ?? []) : []
@@ -505,6 +551,7 @@ export function OverviewDashboard() {
         to: '/keys',
         icon: KeyRound,
         completed: Boolean(preferredKey),
+        requiresApiKeys: true,
       },
       {
         title: t('Add credits'),
@@ -524,6 +571,12 @@ export function OverviewDashboard() {
     [preferredKey, remainQuota, requestCount, t, usedQuota]
   )
 
+  // Without token read access no /keys shortcut may render at all.
+  const visibleStartSteps = useMemo(
+    () => startSteps.filter((step) => !step.requiresApiKeys || canOpenKeys),
+    [canOpenKeys, startSteps]
+  )
+
   const quickActions = useMemo<QuickAction[]>(
     () => [
       {
@@ -531,6 +584,7 @@ export function OverviewDashboard() {
         description: t('Create a key for your app or service'),
         to: '/keys',
         icon: KeyRound,
+        requiresApiKeys: true,
       },
       {
         title: t('Channels'),
@@ -556,8 +610,13 @@ export function OverviewDashboard() {
   )
 
   const visibleQuickActions = useMemo(
-    () => quickActions.filter((action) => !action.adminOnly || isAdmin),
-    [isAdmin, quickActions]
+    () =>
+      quickActions.filter(
+        (action) =>
+          (!action.adminOnly || canOpenChannels) &&
+          (!action.requiresApiKeys || canOpenKeys)
+      ),
+    [canOpenChannels, canOpenKeys, quickActions]
   )
 
   const heroSignals = useMemo<HeroSignal[]>(
@@ -602,13 +661,20 @@ export function OverviewDashboard() {
     }
   }, [apiInfoItems, modelsQuery.data, preferredKey, t])
 
-  const completedStepCount = startSteps.filter((step) => step.completed).length
-  const setupComplete = completedStepCount === startSteps.length
+  const completedStepCount = visibleStartSteps.filter(
+    (step) => step.completed
+  ).length
+  const setupComplete =
+    visibleStartSteps.length > 0 &&
+    completedStepCount === visibleStartSteps.length
   const setupStatusReady = apiKeysQuery.isFetched && Boolean(user)
   const setupGuideExpanded =
     manualSetupGuideExpanded ?? (setupStatusReady && !setupComplete)
   const showLeftContentPanels =
-    isAdmin || showApiInfoPanel || showAnnouncementsPanel || showFAQPanel
+    canViewPerformance ||
+    showApiInfoPanel ||
+    showAnnouncementsPanel ||
+    showFAQPanel
   const showContentPanels = showLeftContentPanels || showUptimePanel
 
   const handleSetupGuideToggle = () => {
@@ -650,20 +716,22 @@ export function OverviewDashboard() {
                         <ChevronUp data-icon='inline-start' />
                         {t('Hide setup guide')}
                       </Button>
-                      <Button size='sm' render={<Link to='/keys' />}>
-                        <KeyRound data-icon='inline-start' />
-                        {t('Create API Key')}
-                      </Button>
+                      {canOpenKeys && (
+                        <Button size='sm' render={<Link to='/keys' />}>
+                          <KeyRound data-icon='inline-start' />
+                          {t('Create API Key')}
+                        </Button>
+                      )}
                     </div>
                   </div>
 
                   <ol className='bg-background/45 rounded-2xl border p-2 backdrop-blur'>
-                    {startSteps.map((step, index) => (
+                    {visibleStartSteps.map((step, index) => (
                       <StartStepItem
                         key={step.title}
                         step={step}
                         index={index}
-                        isLast={index === startSteps.length - 1}
+                        isLast={index === visibleStartSteps.length - 1}
                       />
                     ))}
                   </ol>
@@ -672,6 +740,8 @@ export function OverviewDashboard() {
                 <RequestPreview
                   example={requestExample}
                   signals={heroSignals}
+                  canReadKeys={canOpenKeys}
+                  canViewKey={canViewKey}
                 />
               </div>
             </div>
@@ -715,7 +785,7 @@ export function OverviewDashboard() {
                       <span className='text-muted-foreground bg-background/60 rounded-md border px-2 py-0.5 text-xs'>
                         {t('Setup progress: {{completed}}/{{total}}', {
                           completed: completedStepCount,
-                          total: startSteps.length,
+                          total: visibleStartSteps.length,
                         })}
                       </span>
                     </div>
@@ -751,6 +821,10 @@ export function OverviewDashboard() {
 
       <SummaryCards />
 
+      <EnterpriseAuthorizationNotice />
+
+      <OperatorConsoleCard />
+
       {showContentPanels && (
         <CardStaggerContainer
           className={cn(
@@ -768,7 +842,7 @@ export function OverviewDashboard() {
                   'lg:grid-cols-2'
               )}
             >
-              {isAdmin && (
+              {canViewPerformance && (
                 <CardStaggerItem className='lg:col-span-2'>
                   <PerformanceHealthPanel />
                 </CardStaggerItem>

@@ -41,8 +41,10 @@ import {
   TooltipTrigger,
   TooltipProvider,
 } from '@/components/ui/tooltip'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { formatQuotaWithCurrency } from '@/lib/currency'
 import dayjs from '@/lib/dayjs'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 
 import { getCheckinStatus, performCheckin } from '../api'
@@ -60,6 +62,14 @@ export function CheckinCalendarCard({
   turnstileSiteKey,
 }: CheckinCalendarCardProps) {
   const { t } = useTranslation()
+  // Check-in calendar read/write are separately governed; the feature flag
+  // stays an orthogonal display gate on top.
+  const canReadCheckin = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.profile.queries.checkin
+  )
+  const canWriteCheckin = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.profile.actions.checkin
+  )
   const [currentMonth, setCurrentMonth] = useState(() => {
     const now = new Date()
     return new Date(now.getFullYear(), now.getMonth(), 1)
@@ -91,7 +101,7 @@ export function CheckinCalendarCard({
       }
       throw new Error(res.message || t('Failed to fetch checkin status'))
     },
-    enabled: checkinEnabled,
+    enabled: checkinEnabled && canReadCheckin,
     staleTime: 30000,
   })
   /* eslint-enable @tanstack/query/exhaustive-deps */
@@ -140,6 +150,7 @@ export function CheckinCalendarCard({
 
   const doCheckin = useCallback(
     async (token?: string) => {
+      if (!canWriteCheckin) return
       setCheckinLoading(true)
       try {
         const res = await performCheckin(token)
@@ -169,7 +180,7 @@ export function CheckinCalendarCard({
         setCheckinLoading(false)
       }
     },
-    [refetch, shouldTriggerTurnstile, t, turnstileSiteKey]
+    [canWriteCheckin, refetch, shouldTriggerTurnstile, t, turnstileSiteKey]
   )
 
   const handlePrevMonth = () => {
@@ -322,14 +333,16 @@ export function CheckinCalendarCard({
                 </p>
               </div>
             </button>
-            <Button
-              onClick={() => doCheckin()}
-              disabled={checkinLoading || checkedToday}
-              size='sm'
-              className='w-full shrink-0 sm:w-auto'
-            >
-              {checkinButtonLabel}
-            </Button>
+            {canWriteCheckin && (
+              <Button
+                onClick={() => doCheckin()}
+                disabled={checkinLoading || checkedToday}
+                size='sm'
+                className='w-full shrink-0 sm:w-auto'
+              >
+                {checkinButtonLabel}
+              </Button>
+            )}
           </div>
         </div>
 

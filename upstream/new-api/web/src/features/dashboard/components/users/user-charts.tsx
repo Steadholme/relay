@@ -40,6 +40,8 @@ import type {
   ProcessedUserChartData,
   UserChartsFilters,
 } from '@/features/dashboard/types'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { getRollingDateRange, type TimeGranularity } from '@/lib/time'
 import { VCHART_OPTION } from '@/lib/vchart'
 
@@ -136,8 +138,15 @@ export function UserCharts(props: UserChartsProps) {
     updateTheme()
   }, [resolvedTheme])
 
+  // GET /api/data/users carries quota.user-read; never fire without it (e.g.
+  // when /dashboard/users is deep-linked past the hidden tab).
+  const canViewUsersAnalytics = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.dashboard.queries.usersData
+  )
+
   const { data: userData, isLoading } = useQuery({
     queryKey: ['dashboard', 'user-quota', timeRange],
+    enabled: canViewUsersAnalytics,
     queryFn: () => getUserQuotaDataByUsers(timeRange),
     select: (res) => (res.success ? res.data : []),
     staleTime: 60_000,
@@ -153,6 +162,10 @@ export function UserCharts(props: UserChartsProps) {
       ),
     [userData, isLoading, timeGranularity, t, topUserLimit]
   )
+
+  if (!canViewUsersAnalytics) {
+    return null
+  }
 
   return (
     <div className='space-y-3'>

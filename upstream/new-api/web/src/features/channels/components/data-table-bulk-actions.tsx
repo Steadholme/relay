@@ -32,13 +32,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import {
-  ADMIN_PERMISSION_ACTIONS,
-  ADMIN_PERMISSION_RESOURCES,
-  hasPermission,
-} from '@/lib/admin-permissions'
-import { cn } from '@/lib/utils'
-import { useAuthStore } from '@/stores/auth-store'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   handleBatchDelete,
@@ -60,11 +55,16 @@ export function DataTableBulkActions<TData>({
   const [showTagDialog, setShowTagDialog] = useState(false)
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [tagValue, setTagValue] = useState('')
-  const currentUser = useAuthStore((s) => s.auth.user)
-  const canEditSensitive = hasPermission(
-    currentUser,
-    ADMIN_PERMISSION_RESOURCES.CHANNEL,
-    ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
+  // Bulk actions resolve through the surface registry: managed sessions use
+  // the capability projection, legacy keeps the admin-permission matrix.
+  const canOperate = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.channels.actions.operate
+  )
+  const canWrite = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.channels.actions.write
+  )
+  const canEditSensitive = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.channels.actions.sensitiveWrite
   )
 
   const selectedRows = table.getFilteredSelectedRowModel().rows
@@ -109,106 +109,99 @@ export function DataTableBulkActions<TData>({
   return (
     <>
       <BulkActionsToolbar table={table} entityName='channel'>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='outline'
-                size='icon'
-                onClick={handleEnableAll}
-                className='size-8'
-                aria-label={t('Enable selected channels')}
-                title={t('Enable selected channels')}
-              />
-            }
-          >
-            <Power />
-            <span className='sr-only'>{t('Enable selected channels')}</span>
-          </TooltipTrigger>
-          <TooltipContent>
-            <p>{t('Enable selected channels')}</p>
-          </TooltipContent>
-        </Tooltip>
+        {canOperate && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant='outline'
+                  size='icon'
+                  onClick={handleEnableAll}
+                  className='size-8'
+                  aria-label={t('Enable selected channels')}
+                  title={t('Enable selected channels')}
+                />
+              }
+            >
+              <Power />
+              <span className='sr-only'>{t('Enable selected channels')}</span>
+            </TooltipTrigger>
+            <TooltipContent>
+              <p>{t('Enable selected channels')}</p>
+            </TooltipContent>
+          </Tooltip>
+        )}
 
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='outline'
-                size='icon'
-                onClick={handleDisableAll}
-                className='size-8'
-                aria-label={t('Disable selected channels')}
-                title={t('Disable selected channels')}
-              />
-            }
-          >
-            <PowerOff />
-            <span className='sr-only'>{t('Disable selected channels')}</span>
-          </TooltipTrigger>
-          <TooltipContent>
-            <p>{t('Disable selected channels')}</p>
-          </TooltipContent>
-        </Tooltip>
+        {canOperate && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant='outline'
+                  size='icon'
+                  onClick={handleDisableAll}
+                  className='size-8'
+                  aria-label={t('Disable selected channels')}
+                  title={t('Disable selected channels')}
+                />
+              }
+            >
+              <PowerOff />
+              <span className='sr-only'>{t('Disable selected channels')}</span>
+            </TooltipTrigger>
+            <TooltipContent>
+              <p>{t('Disable selected channels')}</p>
+            </TooltipContent>
+          </Tooltip>
+        )}
 
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='outline'
-                size='icon'
-                onClick={() => setShowTagDialog(true)}
-                className='size-8'
-                aria-label={t('Set tag for selected channels')}
-                title={t('Set tag for selected channels')}
-              />
-            }
-          >
-            <Tag />
-            <span className='sr-only'>
-              {t('Set tag for selected channels')}
-            </span>
-          </TooltipTrigger>
-          <TooltipContent>
-            <p>{t('Set tag for selected channels')}</p>
-          </TooltipContent>
-        </Tooltip>
+        {canWrite && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant='outline'
+                  size='icon'
+                  onClick={() => setShowTagDialog(true)}
+                  className='size-8'
+                  aria-label={t('Set tag for selected channels')}
+                  title={t('Set tag for selected channels')}
+                />
+              }
+            >
+              <Tag />
+              <span className='sr-only'>
+                {t('Set tag for selected channels')}
+              </span>
+            </TooltipTrigger>
+            <TooltipContent>
+              <p>{t('Set tag for selected channels')}</p>
+            </TooltipContent>
+          </Tooltip>
+        )}
 
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='destructive'
-                size='icon'
-                onClick={() => {
-                  if (!canEditSensitive) return
-                  setShowDeleteConfirm(true)
-                }}
-                aria-disabled={!canEditSensitive}
-                className={cn(
-                  'size-8',
-                  !canEditSensitive && 'cursor-not-allowed opacity-50'
-                )}
-                aria-label={t('Delete selected channels')}
-                title={
-                  canEditSensitive
-                    ? t('Delete selected channels')
-                    : t('No permission to perform this action')
-                }
-              />
-            }
-          >
-            <Trash2 />
-            <span className='sr-only'>{t('Delete selected channels')}</span>
-          </TooltipTrigger>
-          <TooltipContent>
-            <p>
-              {canEditSensitive
-                ? t('Delete selected channels')
-                : t('No permission to perform this action')}
-            </p>
-          </TooltipContent>
-        </Tooltip>
+        {canEditSensitive && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant='destructive'
+                  size='icon'
+                  onClick={() => setShowDeleteConfirm(true)}
+                  className='size-8'
+                  aria-label={t('Delete selected channels')}
+                  title={t('Delete selected channels')}
+                />
+              }
+            >
+              <Trash2 />
+              <span className='sr-only'>{t('Delete selected channels')}</span>
+            </TooltipTrigger>
+            <TooltipContent>
+              <p>{t('Delete selected channels')}</p>
+            </TooltipContent>
+          </Tooltip>
+        )}
       </BulkActionsToolbar>
 
       {/* Set Tag Dialog */}

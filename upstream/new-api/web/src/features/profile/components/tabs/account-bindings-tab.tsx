@@ -39,6 +39,7 @@ import {
 } from '@/features/auth/lib/oauth-callback-mode'
 import type { CustomOAuthProviderInfo } from '@/features/auth/types'
 import { useDialogs } from '@/hooks/use-dialog'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { useStatus } from '@/hooks/use-status'
 import { api } from '@/lib/api'
 import {
@@ -47,6 +48,7 @@ import {
   buildLinuxDOOAuthUrl,
   buildOIDCOAuthUrl,
 } from '@/lib/oauth'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   getSelfOAuthBindings,
@@ -98,6 +100,15 @@ export function AccountBindingsTab({
   )
   const [unbinding, setUnbinding] = useState(false)
   const pendingOAuthBinding = useRef<PendingOAuthBinding | null>(null)
+  // Listing own custom bindings requires oauth.binding-read; unbinding one
+  // requires oauth.binding-delete. Read-only users see no unbind controls and
+  // the DELETE handler never fires.
+  const canReadBindings = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.profile.queries.bindingsRead
+  )
+  const canDeleteBinding = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.profile.actions.bindingDelete
+  )
 
   const clearPendingOAuthBinding = useCallback(
     (expected?: PendingOAuthBinding) => {
@@ -114,6 +125,7 @@ export function AccountBindingsTab({
     | undefined
 
   const fetchCustomBindings = useCallback(async () => {
+    if (!canReadBindings) return
     if (!customProviders || customProviders.length === 0) return
     try {
       const res = await getSelfOAuthBindings()
@@ -123,13 +135,14 @@ export function AccountBindingsTab({
     } catch {
       // ignore
     }
-  }, [customProviders])
+  }, [canReadBindings, customProviders])
 
   useEffect(() => {
     fetchCustomBindings()
   }, [fetchCustomBindings])
 
   const handleUnbindCustom = async () => {
+    if (!canDeleteBinding) return
     if (!unbindTarget) return
     setUnbinding(true)
     try {
@@ -506,15 +519,20 @@ export function AccountBindingsTab({
                     </div>
                   </div>
                   {isBound ? (
-                    <Button
-                      variant='ghost'
-                      size='sm'
-                      className='text-destructive h-7 shrink-0 px-2.5 text-xs'
-                      onClick={() => setUnbindTarget(binding)}
-                    >
-                      <Unlink className='mr-1 h-3 w-3' />
-                      {t('Unbind')}
-                    </Button>
+                    canDeleteBinding && (
+                      <Button
+                        variant='ghost'
+                        size='sm'
+                        className='text-destructive h-7 shrink-0 px-2.5 text-xs'
+                        onClick={() => {
+                          if (!canDeleteBinding) return
+                          setUnbindTarget(binding)
+                        }}
+                      >
+                        <Unlink className='mr-1 h-3 w-3' />
+                        {t('Unbind')}
+                      </Button>
+                    )
                   ) : (
                     <Button
                       variant='outline'

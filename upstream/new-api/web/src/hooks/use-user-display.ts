@@ -20,7 +20,7 @@ import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { getRoleLabel } from '@/lib/roles'
-import type { AuthUser } from '@/stores/auth-store'
+import { useAuthStore, type AuthUser } from '@/stores/auth-store'
 
 /**
  * Custom hook to format user display information
@@ -28,6 +28,11 @@ import type { AuthUser } from '@/stores/auth-store'
  */
 export function useUserDisplay(user: AuthUser | null | undefined) {
   const { t } = useTranslation()
+  // A managed session's numeric local role is inert (pinned by the backend);
+  // the display must not present it as local authority.
+  const isManagedSession = useAuthStore(
+    (state) => state.auth.authorizationMode === 'managed'
+  )
   return useMemo(() => {
     if (!user) {
       return {
@@ -62,8 +67,9 @@ export function useUserDisplay(user: AuthUser | null | undefined) {
       .toUpperCase()
       .slice(0, 2)
 
-    // Get role label
-    const roleLabel = getRoleLabel(user.role)
+    // Role label: managed identities show a governance label, never the
+    // inert local numeric role.
+    const roleLabel = isManagedSession ? t('Managed') : getRoleLabel(user.role)
 
     return {
       displayName,
@@ -71,5 +77,5 @@ export function useUserDisplay(user: AuthUser | null | undefined) {
       initials,
       roleLabel,
     }
-  }, [user, t])
+  }, [user, t, isManagedSession])
 }

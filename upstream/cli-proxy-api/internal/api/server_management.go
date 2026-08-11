@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	managementHandlers "github.com/router-for-me/CLIProxyAPI/v7/internal/api/handlers/management"
 	"github.com/router-for-me/CLIProxyAPI/v7/internal/managementasset"
 	log "github.com/sirupsen/logrus"
 )
@@ -20,6 +21,9 @@ func (s *Server) registerManagementRoutes() {
 	}
 
 	log.Info("management routes registered after secret key configuration")
+	if err := managementHandlers.ConfigureOAuthCallbackAuthorizationFromEnv(); err != nil {
+		log.WithError(err).Warn("OAuth callback authorization is unavailable; callback writes will fail closed")
+	}
 
 	s.engine.POST("/v0/management/oauth-callback", s.managementAvailabilityMiddleware(), s.mgmt.PostOAuthCallback)
 	s.engine.GET("/v0/management/oauth-callback", s.managementAvailabilityMiddleware(), s.mgmt.GetOAuthCallback)
@@ -294,18 +298,13 @@ func (s *Server) serveManagementControlPanel(c *gin.Context) {
 	}
 
 	if _, err := os.Stat(filePath); err != nil {
-		if os.IsNotExist(err) {
-			// Synchronously ensure management.html is available with a detached context.
-			// Control panel bootstrap should not be canceled by client disconnects.
-			if !managementasset.EnsureLatestManagementHTML(context.Background(), managementasset.StaticDir(s.configFilePath), cfg.ProxyURL, cfg.RemoteManagement.PanelGitHubRepository) {
-				c.AbortWithStatus(http.StatusNotFound)
-				return
-			}
-		} else {
+		if !os.IsNotExist(err) {
 			log.WithError(err).Error("failed to stat management control panel asset")
-			c.AbortWithStatus(http.StatusInternalServerError)
-			return
 		}
+		// Production images pin the reviewed panel asset. Never fetch executable
+		// management UI from a mutable network source when that asset is missing.
+		c.AbortWithStatus(http.StatusNotFound)
+		return
 	}
 
 	c.File(filePath)

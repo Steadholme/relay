@@ -20,10 +20,11 @@ import { useQuery } from '@tanstack/react-query'
 
 import { getSystemOptions } from '../api'
 
-export function useSystemOptions() {
+export function useSystemOptions(options?: { enabled?: boolean }) {
   return useQuery({
     queryKey: ['system-options'],
     queryFn: getSystemOptions,
+    enabled: options?.enabled ?? true,
     staleTime: 5 * 60 * 1000,
   })
 }

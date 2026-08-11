@@ -21,11 +21,16 @@ import { afterEach, describe, test } from 'node:test'
 
 import { QueryClient } from '@tanstack/react-query'
 
-import { useAuthStore, type AuthBundle } from '../stores/auth-store'
+import {
+  useAuthStore,
+  markEnterpriseProjectionStale,
+  type AuthBundle,
+} from '../stores/auth-store'
 import {
   applyAuthRotation,
   bootstrapAuthentication,
   clearAuthenticatedClientState,
+  clearAuthentication,
   createRefreshRunner,
   isAuthBundle,
   type AuthRefreshRuntime,
@@ -35,6 +40,7 @@ const bundle: AuthBundle = {
   access_token: 'access-token',
   token_type: 'Bearer',
   access_expires_at: Math.floor(Date.now() / 1000) + 600,
+  authorization_mode: 'managed',
   user: {
     id: 42,
     username: 'test-user',
@@ -50,6 +56,15 @@ const bundle: AuthBundle = {
     last_active_at: 100,
     expires_at: 1000,
   },
+  enterprise: {
+    status: 'ready',
+    revision: 'rev-1',
+    policy_epoch: 1,
+    generated_at: 100,
+    expires_at: 1000,
+    source: 'access-governance',
+    capabilities: { newapi: { session: { refresh: true } } },
+  },
 }
 
 afterEach(() => {
@@ -62,6 +77,8 @@ describe('authentication session coordination', () => {
     assert.deepEqual(await bootstrapAuthentication(), { kind: 'anonymous' })
 
     useAuthStore.getState().auth.setBundle(bundle)
+    // The reconstructed bundle re-declares every wire field, including the
+    // mandatory authorization mode carried by the accepted session.
     assert.deepEqual(await bootstrapAuthentication(), {
       kind: 'authenticated',
       bundle,
@@ -251,11 +268,17 @@ describe('authentication session coordination', () => {
       access_token: 'rotated-token',
       token_type: 'Bearer',
       access_expires_at: bundle.access_expires_at + 60,
+      authorization_mode: 'managed',
       session: { ...bundle.session, last_active_at: 200 },
     })
 
     assert.equal(useAuthStore.getState().auth.accessToken, 'rotated-token')
     assert.strictEqual(useAuthStore.getState().auth.user, bundle.user)
+    // A rotation response without an enterprise payload drops the previous
+    // projection snapshot outright; it is never reused.
+    assert.equal(useAuthStore.getState().auth.enterprise, null)
+    // The mandatory mode is re-declared, never normalized away.
+    assert.equal(useAuthStore.getState().auth.authorizationMode, 'managed')
 
     assert.throws(
       () =>
@@ -263,6 +286,7 @@ describe('authentication session coordination', () => {
           access_token: 'non-bearer-token',
           token_type: 'Custom',
           access_expires_at: bundle.access_expires_at + 120,
+          authorization_mode: 'managed',
           session: bundle.session,
         }),
       /Invalid authentication rotation response/
@@ -273,6 +297,7 @@ describe('authentication session coordination', () => {
           access_token: 'non-current-token',
           token_type: 'Bearer',
           access_expires_at: bundle.access_expires_at + 120,
+          authorization_mode: 'managed',
           session: { ...bundle.session, current: false },
         }),
       /Invalid authentication rotation response/
@@ -284,11 +309,79 @@ describe('authentication session coordination', () => {
           access_token: 'wrong-session-token',
           token_type: 'Bearer',
           access_expires_at: bundle.access_expires_at + 120,
+          authorization_mode: 'managed',
           session: { ...bundle.session, sid: 'session-b' },
         }),
       /session mismatch/
     )
     assert.equal(useAuthStore.getState().auth.accessToken, 'rotated-token')
+  })
+
+  test('a rotation carrying a fresh projection replaces the previous snapshot', () => {
+    useAuthStore.getState().auth.setBundle(bundle)
+    const rotatedProjection = {
+      status: 'ready' as const,
+      revision: 'rev-2',
+      policy_epoch: 2,
+      generated_at: 200,
+      expires_at: 2000,
+      source: 'access-governance',
+      capabilities: { newapi: { channel: { read: true } } },
+    }
+
+    applyAuthRotation({
+      access_token: 'rotated-token',
+      token_type: 'Bearer',
+      access_expires_at: bundle.access_expires_at + 60,
+      authorization_mode: 'managed',
+      session: { ...bundle.session, last_active_at: 300 },
+      enterprise: rotatedProjection,
+    })
+
+    const auth = useAuthStore.getState().auth
+    assert.deepEqual(auth.enterprise, rotatedProjection)
+    assert.notDeepEqual(auth.enterprise, bundle.enterprise)
+    assert.equal(auth.authorizationMode, 'managed')
+  })
+
+  test('an invalid rotation response drops the managed projection outright', () => {
+    useAuthStore.getState().auth.setBundle(bundle)
+    assert.equal(useAuthStore.getState().auth.enterprise?.status, 'ready')
+
+    assert.throws(() => applyAuthRotation({ garbage: true }))
+    assert.equal(useAuthStore.getState().auth.enterprise, null)
+
+    // A well-formed rotation for another session is invalid too: the old
+    // snapshot must not stay actionable.
+    useAuthStore.getState().auth.setBundle(bundle)
+    assert.throws(() =>
+      applyAuthRotation({
+        access_token: 'other-session-token',
+        token_type: 'Bearer',
+        access_expires_at: bundle.access_expires_at + 120,
+        authorization_mode: 'managed',
+        session: { ...bundle.session, sid: 'session-b' },
+      })
+    )
+    assert.equal(useAuthStore.getState().auth.enterprise, null)
+  })
+
+  test('markEnterpriseProjectionStale synchronously revokes the ready status', () => {
+    useAuthStore.getState().auth.setBundle(bundle)
+    markEnterpriseProjectionStale()
+
+    const enterprise = useAuthStore.getState().auth.enterprise
+    assert.equal(enterprise?.status, 'stale')
+    // The rest of the snapshot is preserved for diagnostics, but a stale
+    // status fails closed on every governed surface.
+    assert.equal(enterprise?.revision, bundle.enterprise?.revision)
+
+    // Idempotent for already non-ready or absent snapshots.
+    markEnterpriseProjectionStale()
+    assert.equal(useAuthStore.getState().auth.enterprise?.status, 'stale')
+    useAuthStore.getState().auth.setEnterprise(null)
+    markEnterpriseProjectionStale()
+    assert.equal(useAuthStore.getState().auth.enterprise, null)
   })
 
   test('sign-out clears user-scoped query, mutation, and authentication state', () => {
@@ -324,5 +417,146 @@ describe('authentication session coordination', () => {
       queryClient.getQueryData(['account', bundle.user.id]),
       undefined
     )
+  })
+})
+
+describe('authorization mode wire contract', () => {
+  // Every acceptance path (login, sign-up, OAuth callback, Sluice exchange,
+  // refresh) narrows through isAuthBundle; rotations narrow through
+  // applyAuthRotation. A missing, null, or malformed mode must be rejected
+  // everywhere — no path may normalize it into a legacy session.
+  const modeLessBundle = (): Record<string, unknown> => {
+    const clone: Record<string, unknown> = { ...bundle }
+    delete clone.authorization_mode
+    return clone
+  }
+
+  test('isAuthBundle accepts only the two declared modes', () => {
+    assert.equal(isAuthBundle(bundle), true)
+    assert.equal(
+      isAuthBundle({ ...bundle, authorization_mode: 'legacy' }),
+      true
+    )
+  })
+
+  test('isAuthBundle rejects a missing, null, or malformed mode', () => {
+    assert.equal(isAuthBundle(modeLessBundle()), false)
+    assert.equal(isAuthBundle({ ...bundle, authorization_mode: null }), false)
+    for (const malformed of [
+      'Legacy',
+      'super',
+      'admin',
+      1,
+      true,
+      ['managed'],
+    ]) {
+      assert.equal(
+        isAuthBundle({ ...bundle, authorization_mode: malformed }),
+        false,
+        `mode ${JSON.stringify(malformed)} must not validate`
+      )
+    }
+  })
+
+  test('a local super admin cannot obtain a session without a declared mode', () => {
+    const superAdminBundle = {
+      ...modeLessBundle(),
+      user: { id: 1, username: 'root', role: 100 },
+    }
+    assert.equal(isAuthBundle(superAdminBundle), false)
+    assert.equal(
+      isAuthBundle({ ...superAdminBundle, authorization_mode: null }),
+      false
+    )
+  })
+
+  test('an explicit legacy bundle stays bit-for-bit compatible', () => {
+    const legacyBundle = {
+      ...bundle,
+      authorization_mode: 'legacy' as const,
+      enterprise: undefined,
+    }
+    assert.equal(isAuthBundle(legacyBundle), true)
+    useAuthStore.getState().auth.setBundle(legacyBundle)
+    const auth = useAuthStore.getState().auth
+    assert.equal(auth.authorizationMode, 'legacy')
+    assert.equal(auth.enterprise, null)
+  })
+
+  test('a refresh success whose bundle lacks the mode is rejected and clears the managed projection', async () => {
+    useAuthStore.getState().auth.setBundle(bundle)
+    assert.equal(useAuthStore.getState().auth.enterprise?.status, 'ready')
+
+    const runtime: AuthRefreshRuntime = {
+      request: async () => ({
+        status: 200,
+        data: { success: true, data: modeLessBundle() },
+      }),
+      getExpectedSID: () => bundle.session.sid,
+      parseBundle: (value) => (isAuthBundle(value) ? value : null),
+      acceptBundle: () => {
+        throw new Error('a mode-less bundle must never be accepted')
+      },
+      // Wire the real clear so the fail-closed recovery is exercised end to
+      // end: no prior managed projection may survive the rejection.
+      clear: (synchronizeTabs, bootstrapState) =>
+        clearAuthentication(synchronizeTabs, bootstrapState),
+      markTransient: () => undefined,
+      wait: async () => undefined,
+    }
+
+    const outcome = await createRefreshRunner(runtime)()
+    assert.deepEqual(outcome, {
+      kind: 'out_of_sync',
+      code: 'AUTH_INVALID_REFRESH_RESPONSE',
+    })
+    const auth = useAuthStore.getState().auth
+    assert.equal(auth.enterprise, null)
+    assert.equal(auth.authorizationMode, null)
+    assert.equal(auth.user, null)
+  })
+
+  test('a rotation with a missing, null, or malformed mode is rejected and drops the projection', () => {
+    const rotationBase = {
+      access_token: 'rotated-token',
+      token_type: 'Bearer',
+      access_expires_at: bundle.access_expires_at + 60,
+      session: { ...bundle.session, last_active_at: 200 },
+    }
+    const invalidModes: unknown[] = [undefined, null, 'Legacy', 'root', 0]
+    for (const mode of invalidModes) {
+      useAuthStore.getState().auth.setBundle(bundle)
+      assert.throws(
+        () =>
+          applyAuthRotation({
+            ...rotationBase,
+            ...(mode === undefined ? {} : { authorization_mode: mode }),
+          }),
+        /Invalid authentication rotation response/,
+        `mode ${JSON.stringify(mode)} must reject`
+      )
+      // The prior managed projection never survives a rejected rotation.
+      assert.equal(useAuthStore.getState().auth.enterprise, null)
+      // And the previous token is untouched: no silent legacy fallback.
+      assert.equal(useAuthStore.getState().auth.accessToken, 'access-token')
+    }
+  })
+
+  test('an explicit legacy rotation re-declares the legacy session', () => {
+    useAuthStore.getState().auth.setBundle({
+      ...bundle,
+      authorization_mode: 'legacy',
+      enterprise: null,
+    })
+    applyAuthRotation({
+      access_token: 'rotated-legacy-token',
+      token_type: 'Bearer',
+      access_expires_at: bundle.access_expires_at + 60,
+      authorization_mode: 'legacy',
+      session: { ...bundle.session, last_active_at: 300 },
+    })
+    const auth = useAuthStore.getState().auth
+    assert.equal(auth.authorizationMode, 'legacy')
+    assert.equal(auth.accessToken, 'rotated-legacy-token')
   })
 })

@@ -28,6 +28,7 @@ const bundle: AuthBundle = {
   access_token: 'access-token',
   token_type: 'Bearer',
   access_expires_at: 1_900_000_000,
+  authorization_mode: 'legacy',
   user: { id: 1, username: 'test-user', role: 1 },
   session: {
     sid: 'session-b',

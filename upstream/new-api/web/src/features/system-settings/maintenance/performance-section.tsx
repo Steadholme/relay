@@ -50,7 +50,9 @@ import { Input } from '@/components/ui/input'
 import { Progress } from '@/components/ui/progress'
 import { Separator } from '@/components/ui/separator'
 import { Switch } from '@/components/ui/switch'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { api } from '@/lib/api'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   SettingsForm,
@@ -188,6 +190,10 @@ export function PerformanceSection(props: Props) {
   const { t } = useTranslation()
   const updateOption = useUpdateOption()
   const [stats, setStats] = useState<PerformanceStats | null>(null)
+  // Cache cleanup / stats reset / GC are governed manage actions.
+  const canManagePerformance = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsPerformance.actions.manage
+  )
 
   const formDefaults = useMemo(
     () => buildFormDefaults(props.defaultValues),
@@ -250,6 +256,7 @@ export function PerformanceSection(props: Props) {
   }
 
   const clearDiskCache = async () => {
+    if (!canManagePerformance) return
     try {
       const res = await api.delete('/api/performance/disk_cache')
       if (res.data.success) {
@@ -262,6 +269,7 @@ export function PerformanceSection(props: Props) {
   }
 
   const resetStats = async () => {
+    if (!canManagePerformance) return
     try {
       const res = await api.post('/api/performance/reset_stats')
       if (res.data.success) {
@@ -274,6 +282,7 @@ export function PerformanceSection(props: Props) {
   }
 
   const forceGC = async () => {
+    if (!canManagePerformance) return
     try {
       const res = await api.post('/api/performance/gc')
       if (res.data.success) {
@@ -538,38 +547,44 @@ export function PerformanceSection(props: Props) {
           <Button variant='outline' size='sm' onClick={fetchStats}>
             {t('Refresh Stats')}
           </Button>
-          <AlertDialog>
-            <AlertDialogTrigger render={<Button variant='outline' size='sm' />}>
-              {t('Clean up inactive cache')}
-            </AlertDialogTrigger>
-            <AlertDialogContent>
-              <AlertDialogHeader>
-                <AlertDialogTitle>
-                  {t('Confirm cleanup of inactive disk cache?')}
-                </AlertDialogTitle>
-                <AlertDialogDescription>
-                  {t(
-                    'This will delete temporary cache files that have not been used for more than 10 minutes'
-                  )}
-                </AlertDialogDescription>
-              </AlertDialogHeader>
-              <AlertDialogFooter>
-                <AlertDialogCancel>{t('Cancel')}</AlertDialogCancel>
-                <AlertDialogAction
-                  variant='destructive'
-                  onClick={clearDiskCache}
+          {canManagePerformance && (
+            <>
+              <AlertDialog>
+                <AlertDialogTrigger
+                  render={<Button variant='outline' size='sm' />}
                 >
-                  {t('Confirm')}
-                </AlertDialogAction>
-              </AlertDialogFooter>
-            </AlertDialogContent>
-          </AlertDialog>
-          <Button variant='outline' size='sm' onClick={resetStats}>
-            {t('Reset Stats')}
-          </Button>
-          <Button variant='outline' size='sm' onClick={forceGC}>
-            {t('Run GC')}
-          </Button>
+                  {t('Clean up inactive cache')}
+                </AlertDialogTrigger>
+                <AlertDialogContent>
+                  <AlertDialogHeader>
+                    <AlertDialogTitle>
+                      {t('Confirm cleanup of inactive disk cache?')}
+                    </AlertDialogTitle>
+                    <AlertDialogDescription>
+                      {t(
+                        'This will delete temporary cache files that have not been used for more than 10 minutes'
+                      )}
+                    </AlertDialogDescription>
+                  </AlertDialogHeader>
+                  <AlertDialogFooter>
+                    <AlertDialogCancel>{t('Cancel')}</AlertDialogCancel>
+                    <AlertDialogAction
+                      variant='destructive'
+                      onClick={clearDiskCache}
+                    >
+                      {t('Confirm')}
+                    </AlertDialogAction>
+                  </AlertDialogFooter>
+                </AlertDialogContent>
+              </AlertDialog>
+              <Button variant='outline' size='sm' onClick={resetStats}>
+                {t('Reset Stats')}
+              </Button>
+              <Button variant='outline' size='sm' onClick={forceGC}>
+                {t('Run GC')}
+              </Button>
+            </>
+          )}
         </div>
 
         {stats && (

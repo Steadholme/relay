@@ -33,56 +33,52 @@ import type {
 // Generic API Helpers
 // ============================================================================
 
-function buildApiPath(endpoint: string, isAdmin: boolean): string {
-  return isAdmin ? endpoint : `${endpoint}/self`
-}
-
-async function fetchLogs<T>(
-  endpoint: string,
-  params: T,
-  isAdmin: boolean
-): Promise<GetLogsResponse> {
+function logQuery<T>(params: T): string {
   const paramRecord = params as unknown as Record<string, unknown>
-  const queryParams = buildQueryParams({
+  return buildQueryParams({
     p: paramRecord.p || 1,
     page_size: paramRecord.page_size || 20,
     ...params,
-  })
-  const path = buildApiPath(endpoint, isAdmin)
-  const res = await api.get(`${path}?${queryParams}`)
-  return res.data
+  }).toString()
 }
 
-async function fetchLogStats<T>(
-  endpoint: string,
-  params: T,
-  isAdmin: boolean
-): Promise<GetLogStatsResponse> {
-  const queryParams = buildQueryParams(
+function statsQuery<T>(params: T): string {
+  return buildQueryParams(
     params as unknown as Record<string, unknown>
-  )
-  const path = buildApiPath(endpoint, isAdmin)
-  const res = await api.get(`${path}/stat?${queryParams}`)
-  return res.data
+  ).toString()
 }
 
 // ============================================================================
 // Common Log APIs
 // ============================================================================
 
-export const getAllLogs = (params: GetLogsParams = {}) =>
-  fetchLogs('/api/log', params, true)
+export const getAllLogs = async (
+  params: GetLogsParams = {}
+): Promise<GetLogsResponse> => {
+  const res = await api.get(`/api/log?${logQuery(params)}`)
+  return res.data
+}
 
-export const getUserLogs = (
+export const getUserLogs = async (
   params: Omit<GetLogsParams, 'username' | 'channel'> = {}
-) => fetchLogs('/api/log', params, false)
+): Promise<GetLogsResponse> => {
+  const res = await api.get(`/api/log/self?${logQuery(params)}`)
+  return res.data
+}
 
-export const getLogStats = (params: GetLogStatsParams = {}) =>
-  fetchLogStats('/api/log', params, true)
+export const getLogStats = async (
+  params: GetLogStatsParams = {}
+): Promise<GetLogStatsResponse> => {
+  const res = await api.get(`/api/log/stat?${statsQuery(params)}`)
+  return res.data
+}
 
-export const getUserLogStats = (
+export const getUserLogStats = async (
   params: Omit<GetLogStatsParams, 'username' | 'channel'> = {}
-) => fetchLogStats('/api/log', params, false)
+): Promise<GetLogStatsResponse> => {
+  const res = await api.get(`/api/log/self/stat?${statsQuery(params)}`)
+  return res.data
+}
 
 export async function getUserInfo(
   userId: number
@@ -95,18 +91,34 @@ export async function getUserInfo(
 // MjProxy (Drawing) Logs API
 // ============================================================================
 
-export const getAllMidjourneyLogs = (params: GetMidjourneyLogsParams) =>
-  fetchLogs('/api/mj', params, true)
+export const getAllMidjourneyLogs = async (
+  params: GetMidjourneyLogsParams
+): Promise<GetLogsResponse> => {
+  const res = await api.get(`/api/mj?${logQuery(params)}`)
+  return res.data
+}
 
-export const getUserMidjourneyLogs = (params: GetMidjourneyLogsParams) =>
-  fetchLogs('/api/mj', params, false)
+export const getUserMidjourneyLogs = async (
+  params: GetMidjourneyLogsParams
+): Promise<GetLogsResponse> => {
+  const res = await api.get(`/api/mj/self?${logQuery(params)}`)
+  return res.data
+}
 
 // ============================================================================
 // Task Logs API
 // ============================================================================
 
-export const getAllTaskLogs = (params: GetTaskLogsParams) =>
-  fetchLogs('/api/task', params, true)
+export const getAllTaskLogs = async (
+  params: GetTaskLogsParams
+): Promise<GetLogsResponse> => {
+  const res = await api.get(`/api/task?${logQuery(params)}`)
+  return res.data
+}
 
-export const getUserTaskLogs = (params: GetTaskLogsParams) =>
-  fetchLogs('/api/task', params, false)
+export const getUserTaskLogs = async (
+  params: GetTaskLogsParams
+): Promise<GetLogsResponse> => {
+  const res = await api.get(`/api/task/self?${logQuery(params)}`)
+  return res.data
+}

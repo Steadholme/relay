@@ -20,6 +20,9 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import i18next from 'i18next'
 import { toast } from 'sonner'
 
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
+
 import { updateSystemOption } from '../api'
 import type { UpdateOptionRequest } from '../types'
 
@@ -41,9 +44,23 @@ const STATUS_RELATED_KEYS = new Set([
 
 export function useUpdateOption() {
   const queryClient = useQueryClient()
+  // Every option write lands on PUT /api/option/; the session must hold the
+  // shared settings-write authority before any mutation fires.
+  const canWriteSettings = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettings.actions.write
+  )
 
   return useMutation({
-    mutationFn: (request: UpdateOptionRequest) => updateSystemOption(request),
+    mutationFn: (request: UpdateOptionRequest) => {
+      if (!canWriteSettings) {
+        return Promise.reject(
+          new Error(
+            i18next.t('Your current access does not include this action.')
+          )
+        )
+      }
+      return updateSystemOption(request)
+    },
     onSuccess: (data, variables) => {
       if (data.success) {
         // Always refresh system-options

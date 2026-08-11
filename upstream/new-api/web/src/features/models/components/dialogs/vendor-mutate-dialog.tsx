@@ -37,6 +37,8 @@ import {
 } from '@/components/ui/form'
 import { Input } from '@/components/ui/input'
 import { Textarea } from '@/components/ui/textarea'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { createVendor, updateVendor } from '../../api'
 import { vendorsQueryKeys, modelsQueryKeys } from '../../lib'
@@ -59,6 +61,11 @@ export function VendorMutateDialog({
   const queryClient = useQueryClient()
   const isEdit = Boolean(currentVendor?.id)
   const [isSaving, setIsSaving] = useState(false)
+  const canSubmit = useSurfaceAllowed(
+    isEdit
+      ? SURFACE_REQUIREMENTS.models.actions.vendorWrite
+      : SURFACE_REQUIREMENTS.models.actions.vendorCreate
+  )
 
   const form = useForm({
     resolver: zodResolver(vendorFormSchema),
@@ -91,6 +98,7 @@ export function VendorMutateDialog({
   }, [open, isEdit, currentVendor, form])
 
   const onSubmit = async (values: Record<string, unknown>) => {
+    if (!canSubmit) return
     setIsSaving(true)
     try {
       const response = isEdit

@@ -20,7 +20,11 @@ import i18next from 'i18next'
 import { useState, useEffect, useCallback } from 'react'
 import { toast } from 'sonner'
 
-import { useIsAdmin } from '@/hooks/use-admin'
+import { useScopeAccess, useSurfaceAllowed } from '@/hooks/use-route-access'
+import {
+  SCOPE_REQUIREMENTS,
+  SURFACE_REQUIREMENTS,
+} from '@/lib/surface-requirements'
 
 import {
   getUserBillingHistory,
@@ -43,7 +47,15 @@ interface UseBillingHistoryOptions {
 
 export function useBillingHistory(options: UseBillingHistoryOptions = {}) {
   const { initialPage = 1, initialPageSize = 10 } = options
-  const isAdmin = useIsAdmin()
+  // All-scope billing history vs own records, resolved through the surface
+  // registry: managed sessions use finance.topup-read-all / finance.topup-read,
+  // legacy sessions keep the role >= ADMIN / any-authenticated behavior.
+  const scope = useScopeAccess(SCOPE_REQUIREMENTS.walletBilling)
+  const isAdmin = scope.canAll
+  const canViewBilling = scope.canAll || scope.canSelf
+  const canCompleteOrder = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.wallet.actions.complete
+  )
 
   const [records, setRecords] = useState<TopupRecord[]>([])
   const [total, setTotal] = useState(0)
@@ -57,6 +69,12 @@ export function useBillingHistory(options: UseBillingHistoryOptions = {}) {
    * Fetch billing history
    */
   const fetchBillingHistory = useCallback(async () => {
+    // Never fire a request the session cannot authorize.
+    if (!canViewBilling) {
+      setRecords([])
+      setTotal(0)
+      return
+    }
     setLoading(true)
     try {
       const response = isAdmin
@@ -82,14 +100,14 @@ export function useBillingHistory(options: UseBillingHistoryOptions = {}) {
     } finally {
       setLoading(false)
     }
-  }, [isAdmin, page, pageSize, keyword])
+  }, [isAdmin, canViewBilling, page, pageSize, keyword])
 
   /**
-   * Complete a pending order (admin only)
+   * Complete a pending order (requires the topup-complete capability)
    */
   const handleCompleteOrder = useCallback(
     async (tradeNo: string) => {
-      if (!isAdmin) {
+      if (!canCompleteOrder) {
         toast.error(i18next.t('Admin access required'))
         return false
       }
@@ -115,7 +133,7 @@ export function useBillingHistory(options: UseBillingHistoryOptions = {}) {
         setCompleting(false)
       }
     },
-    [isAdmin, fetchBillingHistory]
+    [canCompleteOrder, fetchBillingHistory]
   )
 
   /**
@@ -155,6 +173,8 @@ export function useBillingHistory(options: UseBillingHistoryOptions = {}) {
     loading,
     completing,
     isAdmin,
+    canViewBilling,
+    canCompleteOrder,
     handlePageChange,
     handlePageSizeChange,
     handleSearch,

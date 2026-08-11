@@ -12,6 +12,7 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/constant"
 	"github.com/QuantumNous/new-api/i18n"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	relaychannel "github.com/QuantumNous/new-api/relay/channel"
 	"github.com/QuantumNous/new-api/relay/channel/ollama"
@@ -849,8 +850,7 @@ func EditTagChannels(c *gin.Context) {
 		})
 		return
 	}
-	if (channelTag.ParamOverride != nil || channelTag.HeaderOverride != nil) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+	if (channelTag.ParamOverride != nil || channelTag.HeaderOverride != nil) && !canWriteSensitiveChannel(c) {
 		common.ApiErrorI18n(c, i18n.MsgAuthInsufficientPrivilege)
 		return
 	}
@@ -992,8 +992,7 @@ func UpdateChannel(c *gin.Context) {
 	// Always copy the original ChannelInfo so that fields like IsMultiKey and MultiKeySize are retained.
 	channel.ChannelInfo = originChannel.ChannelInfo
 
-	if channelHasSensitiveChanges(&channel, originChannel, requestData) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+	if channelHasSensitiveChanges(&channel, originChannel, requestData) && !canWriteSensitiveChannel(c) {
 		common.ApiErrorI18n(c, i18n.MsgAuthInsufficientPrivilege)
 		return
 	}
@@ -1515,8 +1514,7 @@ func ManageMultiKeys(c *gin.Context) {
 		})
 		return
 	}
-	if multiKeyActionRequiresSensitiveWrite(request.Action) &&
-		!authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite) {
+	if multiKeyActionRequiresSensitiveWrite(request.Action) && !canWriteSensitiveChannel(c) {
 		common.ApiErrorI18n(c, i18n.MsgAuthInsufficientPrivilege)
 		return
 	}
@@ -1962,6 +1960,13 @@ func ManageMultiKeys(c *gin.Context) {
 		})
 		return
 	}
+}
+
+func canWriteSensitiveChannel(c *gin.Context) bool {
+	if middleware.IsManagedDashboardRequest(c) {
+		return middleware.HasManagedEnterprisePermission(c, "newapi.channel.sensitive-write")
+	}
+	return authz.Can(c.GetInt("id"), c.GetInt("role"), authz.ChannelSensitiveWrite)
 }
 
 func multiKeyActionRequiresSensitiveWrite(action string) bool {

@@ -33,8 +33,9 @@ type LoginRequest struct {
 }
 
 var (
-	errUserPasswordUnset    = errors.New("user password is not set")
-	errOriginalPasswordFail = errors.New("original password is incorrect")
+	errUserPasswordUnset              = errors.New("user password is not set")
+	errOriginalPasswordFail           = errors.New("original password is incorrect")
+	errManagedTargetLocalAuthMutation = errors.New("local credentials and authority are disabled for managed identities")
 )
 
 func Login(c *gin.Context) {
@@ -192,15 +193,18 @@ func setupLoginAtAuthVersion(user *model.User, expectedAuthVersion int64, c *gin
 	service.WriteRefreshCookie(c, bundle.RefreshToken)
 	setAuthNoStore(c)
 	recordLoginAudit(user, c)
+	attachEnterpriseProjection(c, bundle)
 	c.JSON(http.StatusOK, gin.H{
 		"message": "",
 		"success": true,
 		"data": gin.H{
-			"access_token":      bundle.AccessToken,
-			"token_type":        bundle.TokenType,
-			"access_expires_at": bundle.AccessExpiresAt,
-			"session":           bundle.Session,
-			"user":              buildSelfUserData(currentUser),
+			"access_token":       bundle.AccessToken,
+			"token_type":         bundle.TokenType,
+			"access_expires_at":  bundle.AccessExpiresAt,
+			"authorization_mode": bundle.AuthorizationMode,
+			"session":            bundle.Session,
+			"user":               buildSelfUserDataForRequest(c, currentUser),
+			"enterprise":         bundle.Enterprise,
 		},
 	})
 }
@@ -333,6 +337,10 @@ func GetAllUsers(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if err := applyTargetUserIdentityAuthority(users); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
@@ -350,6 +358,11 @@ func SearchUsers(c *gin.Context) {
 			role = &parsed
 		}
 	}
+	if middleware.IsManagedDashboardRequest(c) {
+		// Local role is inert for managed identities and must not become an
+		// observable filtering side channel in the managed user directory.
+		role = nil
+	}
 	var status *int
 	if statusStr := c.Query("status"); statusStr != "" {
 		if parsed, err := strconv.Atoi(statusStr); err == nil {
@@ -363,6 +376,10 @@ func SearchUsers(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
+	if err := applyTargetUserIdentityAuthority(users); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 
 	pageInfo.SetTotal(int(total))
 	pageInfo.SetItems(users)
@@ -370,8 +387,26 @@ func SearchUsers(c *gin.Context) {
 	return
 }
 
-func canManageTargetRole(myRole int, targetRole int) bool {
+func canManageTargetRole(c *gin.Context, targetRole int) bool {
+	if middleware.HasManagedEnterpriseAuthorization(c) {
+		return true
+	}
+	myRole := c.GetInt("role")
 	return myRole == common.RoleRootUser || myRole > targetRole
+}
+
+func applyTargetUserIdentityAuthority(users []*model.User) error {
+	if err := model.PopulateUserIdentityAuthority(users); err != nil {
+		return err
+	}
+	for _, user := range users {
+		if user == nil || !user.IdentityManaged {
+			continue
+		}
+		user.Role = common.RoleCommonUser
+		user.AdminPermissions = map[string]map[string]bool{}
+	}
+	return nil
 }
 
 func GetUser(c *gin.Context) {
@@ -385,12 +420,17 @@ func GetUser(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	myRole := c.GetInt("role")
-	if !canManageTargetRole(myRole, user.Role) {
+	if err := applyTargetUserIdentityAuthority([]*model.User{user}); err != nil {
+		common.ApiError(c, err)
+		return
+	}
+	if !canManageTargetRole(c, user.Role) {
 		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionSameLevel)
 		return
 	}
-	user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
+	if !user.IdentityManaged {
+		user.AdminPermissions = authz.Capabilities(user.Id, user.Role)
+	}
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
@@ -414,17 +454,23 @@ func GenerateAccessToken(c *gin.Context) {
 		common.SysLog("failed to generate key: " + err.Error())
 		return
 	}
-	user.SetAccessToken(key)
-
-	if model.DB.Where("access_token = ?", user.AccessToken).First(user).RowsAffected != 0 {
+	if model.DB.Where("access_token = ?", key).First(&model.User{}).RowsAffected != 0 {
 		common.ApiErrorI18n(c, i18n.MsgUuidDuplicate)
 		return
 	}
 
-	if err := user.Update(false); err != nil {
-		common.ApiError(c, err)
+	var updateErr error
+	if middleware.IsManagedDashboardRequest(c) {
+		updateErr = model.SetUserAccessTokenWithSluiceLifecycleGuard(id, key, c.GetInt64("auth_version"))
+	} else {
+		user.SetAccessToken(key)
+		updateErr = user.Update(false)
+	}
+	if updateErr != nil {
+		common.ApiError(c, updateErr)
 		return
 	}
+	user.SetAccessToken(key)
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -488,6 +534,7 @@ func GetAffCode(c *gin.Context) {
 }
 
 func GetSelf(c *gin.Context) {
+	setAuthNoStore(c)
 	id := c.GetInt("id")
 	userRole := c.GetInt("role")
 	user, err := model.GetUserById(id, false)
@@ -495,13 +542,15 @@ func GetSelf(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	responseData := buildSelfUserData(user)
-	// The authenticated role is loaded from GetUserCache. It should equal the
-	// row role, but use it for capabilities so GetSelf and login/refresh remain
-	// consistent with the authorization decision made for this request.
-	permissions := calculateUserPermissions(userRole)
-	permissions["admin_permissions"] = authz.Capabilities(id, userRole)
-	responseData["permissions"] = permissions
+	responseData := buildSelfUserDataForRequest(c, user)
+	if !requestUsesEnterpriseAuthorization(c) {
+		// The authenticated role is loaded from GetUserCache. It should equal the
+		// row role, but use it for legacy capabilities so GetSelf and login/refresh
+		// remain consistent with the authorization decision made for this request.
+		permissions := calculateUserPermissions(userRole)
+		permissions["admin_permissions"] = authz.Capabilities(id, userRole)
+		responseData["permissions"] = permissions
+	}
 
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
@@ -545,6 +594,35 @@ func buildSelfUserData(user *model.User) map[string]interface{} {
 		"sidebar_modules":   userSetting.SidebarModules, // 正确提取sidebar_modules字段
 		"permissions":       permissions,
 	}
+}
+
+// buildSelfUserDataForRequest removes every legacy authority projection for a
+// managed identity. The separate enterprise projection is the only managed UI
+// capability source.
+func buildSelfUserDataForRequest(c *gin.Context, user *model.User) map[string]interface{} {
+	responseData := buildSelfUserData(user)
+	if requestUsesEnterpriseAuthorization(c) {
+		// Managed clients receive authority exclusively through the enterprise
+		// projection. Signed gateway groups and NewAPI's local role/Casbin matrix
+		// remain identity/legacy data and must not become a second UI authority.
+		responseData["infra_admin"] = false
+		responseData["permissions"] = map[string]interface{}{
+			"sidebar_settings":  false,
+			"sidebar_modules":   map[string]interface{}{},
+			"admin_permissions": map[string]map[string]bool{},
+		}
+		return responseData
+	}
+	responseData["infra_admin"] = false
+	return responseData
+}
+
+func requestUsesEnterpriseAuthorization(c *gin.Context) bool {
+	if common.SSOOnlyMode || middleware.IsManagedDashboardRequest(c) {
+		return true
+	}
+	_, ok := middleware.GetSluiceIdentity(c)
+	return ok
 }
 
 // 计算用户权限的辅助函数
@@ -700,8 +778,7 @@ func UpdateUser(c *gin.Context) {
 		return
 	}
 	updatedUser.Role = originUser.Role
-	myRole := c.GetInt("role")
-	if !canManageTargetRole(myRole, originUser.Role) {
+	if !canManageTargetRole(c, originUser.Role) {
 		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
 		return
 	}
@@ -711,8 +788,21 @@ func UpdateUser(c *gin.Context) {
 	updatePassword := updatedUser.Password != ""
 	authzTouched := false
 	if err := model.DB.Transaction(func(tx *gorm.DB) error {
+		targetManaged, err := model.IsSluiceManagedUserWithTx(tx, originUser.Id)
+		if err != nil {
+			return err
+		}
+		if targetManaged && (updatePassword || updatedUser.AdminPermissions != nil) {
+			return errManagedTargetLocalAuthMutation
+		}
 		if err := updatedUser.EditWithTx(tx, updatePassword); err != nil {
 			return err
+		}
+		if targetManaged {
+			// Profile fields remain editable, but a managed target must never
+			// enter the local Casbin mutation path, including its nil-permission
+			// cleanup behavior.
+			return nil
 		}
 		touched, err := updateAdminPermissionsForUserInTx(c, tx, updatedUser.Id, originUser.Role, updatedUser.AdminPermissions)
 		authzTouched = touched
@@ -767,8 +857,7 @@ func AdminClearUserBinding(c *gin.Context) {
 		return
 	}
 
-	myRole := c.GetInt("role")
-	if !canManageTargetRole(myRole, user.Role) {
+	if !canManageTargetRole(c, user.Role) {
 		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionSameLevel)
 		return
 	}
@@ -915,12 +1004,7 @@ func UpdateSelf(c *gin.Context) {
 		c.JSON(http.StatusOK, gin.H{
 			"success": true,
 			"message": "",
-			"data": gin.H{
-				"access_token":      bundle.AccessToken,
-				"token_type":        bundle.TokenType,
-				"access_expires_at": bundle.AccessExpiresAt,
-				"session":           bundle.Session,
-			},
+			"data":    authRotationData(c, bundle),
 		})
 		return
 	}
@@ -968,7 +1052,7 @@ func DeleteUser(c *gin.Context) {
 		return
 	}
 	myRole := c.GetInt("role")
-	if myRole <= originUser.Role {
+	if !middleware.HasManagedEnterpriseAuthorization(c) && myRole <= originUser.Role {
 		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
 		return
 	}
@@ -992,7 +1076,7 @@ func DeleteSelf(c *gin.Context) {
 	id := c.GetInt("id")
 	user, _ := model.GetUserById(id, false)
 
-	if user.Role == common.RoleRootUser {
+	if !middleware.HasManagedEnterpriseAuthorization(c) && user.Role == common.RoleRootUser {
 		common.ApiErrorI18n(c, i18n.MsgUserCannotDeleteRootUser)
 		return
 	}
@@ -1024,8 +1108,12 @@ func CreateUser(c *gin.Context) {
 	if user.DisplayName == "" {
 		user.DisplayName = user.Username
 	}
+	if middleware.IsManagedDashboardRequest(c) && user.Role != common.RoleCommonUser {
+		common.ApiErrorI18n(c, i18n.MsgInvalidParams)
+		return
+	}
 	myRole := c.GetInt("role")
-	if user.Role >= myRole {
+	if !middleware.HasManagedEnterpriseAuthorization(c) && user.Role >= myRole {
 		common.ApiErrorI18n(c, i18n.MsgUserCannotCreateHigherLevel)
 		return
 	}
@@ -1068,6 +1156,12 @@ func CreateUser(c *gin.Context) {
 }
 
 func updateAdminPermissionsForUserInTx(c *gin.Context, tx *gorm.DB, userID int, userRole int, permissions map[string]map[string]bool) (bool, error) {
+	if middleware.HasManagedEnterpriseAuthorization(c) {
+		if permissions != nil {
+			return false, fmt.Errorf("local admin permissions are disabled for managed identities")
+		}
+		return false, nil
+	}
 	if permissions == nil {
 		if userRole < common.RoleAdminUser && c.GetInt("role") == common.RoleRootUser {
 			return true, authz.ClearUserAuthorizationInTx(tx, userID)
@@ -1108,22 +1202,31 @@ func ManageUser(c *gin.Context) {
 		common.ApiErrorI18n(c, i18n.MsgUserNotExists)
 		return
 	}
+	targetManaged := false
+	if err := model.DB.Transaction(func(tx *gorm.DB) error {
+		var lookupErr error
+		targetManaged, lookupErr = model.IsSluiceManagedUserWithTx(tx, user.Id)
+		return lookupErr
+	}); err != nil {
+		common.ApiError(c, err)
+		return
+	}
 	myRole := c.GetInt("role")
-	if !canManageTargetRole(myRole, user.Role) {
+	if !canManageTargetRole(c, user.Role) {
 		common.ApiErrorI18n(c, i18n.MsgUserNoPermissionHigherLevel)
 		return
 	}
 	switch req.Action {
 	case "disable":
 		user.Status = common.UserStatusDisabled
-		if user.Role == common.RoleRootUser {
+		if !middleware.HasManagedEnterpriseAuthorization(c) && user.Role == common.RoleRootUser {
 			common.ApiErrorI18n(c, i18n.MsgUserCannotDisableRootUser)
 			return
 		}
 	case "enable":
 		user.Status = common.UserStatusEnabled
 	case "delete":
-		if user.Role == common.RoleRootUser {
+		if !middleware.HasManagedEnterpriseAuthorization(c) && user.Role == common.RoleRootUser {
 			common.ApiErrorI18n(c, i18n.MsgUserCannotDeleteRootUser)
 			return
 		}
@@ -1150,7 +1253,15 @@ func ManageUser(c *gin.Context) {
 		})
 		return
 	case "promote":
-		if myRole != common.RoleRootUser {
+		if targetManaged {
+			common.ApiError(c, errManagedTargetLocalAuthMutation)
+			return
+		}
+		if middleware.IsManagedDashboardRequest(c) {
+			common.ApiErrorI18n(c, i18n.MsgAuthInsufficientPrivilege)
+			return
+		}
+		if !middleware.HasManagedEnterpriseAuthorization(c) && myRole != common.RoleRootUser {
 			common.ApiErrorI18n(c, i18n.MsgUserAdminCannotPromote)
 			return
 		}
@@ -1160,7 +1271,15 @@ func ManageUser(c *gin.Context) {
 		}
 		user.Role = common.RoleAdminUser
 	case "demote":
-		if user.Role == common.RoleRootUser {
+		if targetManaged {
+			common.ApiError(c, errManagedTargetLocalAuthMutation)
+			return
+		}
+		if middleware.IsManagedDashboardRequest(c) {
+			common.ApiErrorI18n(c, i18n.MsgAuthInsufficientPrivilege)
+			return
+		}
+		if !middleware.HasManagedEnterpriseAuthorization(c) && user.Role == common.RoleRootUser {
 			common.ApiErrorI18n(c, i18n.MsgUserCannotDemoteRootUser)
 			return
 		}
@@ -1219,27 +1338,51 @@ func ManageUser(c *gin.Context) {
 		return
 	}
 
-	if req.Action == "demote" {
+	if req.Action == "disable" {
+		if err := model.DisableUserWithManualOwnership(&user); err != nil {
+			common.ApiError(c, err)
+			return
+		}
+	} else if req.Action == "promote" || req.Action == "demote" {
+		previousAuthVersion := user.AuthVersion
 		if err := model.DB.Transaction(func(tx *gorm.DB) error {
+			targetManaged, err := model.IsSluiceManagedUserWithTx(tx, user.Id)
+			if err != nil {
+				return err
+			}
+			if targetManaged {
+				return errManagedTargetLocalAuthMutation
+			}
 			if err := user.UpdateWithTx(tx, false); err != nil {
 				return err
 			}
-			return authz.ClearUserAuthorizationInTx(tx, user.Id)
+			if req.Action == "demote" {
+				return authz.ClearUserAuthorizationInTx(tx, user.Id)
+			}
+			return nil
 		}); err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		if err := authz.ReloadPolicy(); err != nil {
-			common.ApiError(c, err)
-			return
+		if req.Action == "demote" {
+			if err := authz.ReloadPolicy(); err != nil {
+				common.ApiError(c, err)
+				return
+			}
 		}
 		if err := model.PublishUserAuthCache(user.Id); err != nil {
 			common.ApiError(c, err)
 			return
 		}
-		if _, err := model.RevokeAllUserSessions(user.Id, "admin_demote"); err != nil {
-			common.ApiError(c, err)
-			return
+		if user.AuthVersion > previousAuthVersion {
+			reason := "user_security_changed"
+			if req.Action == "demote" {
+				reason = "admin_demote"
+			}
+			if _, err := model.RevokeAllUserSessions(user.Id, reason); err != nil {
+				common.ApiError(c, err)
+				return
+			}
 		}
 	} else {
 		if err := user.Update(false); err != nil {
@@ -1498,7 +1641,11 @@ func UpdateUserSetting(c *gin.Context) {
 	}
 	existingSettings := user.GetSetting()
 	upstreamModelUpdateNotifyEnabled := existingSettings.UpstreamModelUpdateNotifyEnabled
-	if user.Role >= common.RoleAdminUser && req.UpstreamModelUpdateNotifyEnabled != nil {
+	canUpdateAdminSetting := user.Role >= common.RoleAdminUser
+	if middleware.IsManagedDashboardRequest(c) {
+		canUpdateAdminSetting = middleware.HasManagedEnterprisePermission(c, "newapi.setting.self-write")
+	}
+	if canUpdateAdminSetting && req.UpstreamModelUpdateNotifyEnabled != nil {
 		upstreamModelUpdateNotifyEnabled = *req.UpstreamModelUpdateNotifyEnabled
 	}
 

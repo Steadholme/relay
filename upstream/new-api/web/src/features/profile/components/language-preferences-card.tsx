@@ -30,10 +30,13 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { TitledCard } from '@/components/ui/titled-card'
+import { WriteActionGate } from '@/components/write-action-gate'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import {
   INTERFACE_LANGUAGE_OPTIONS,
   normalizeInterfaceLanguage,
 } from '@/i18n/languages'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { useAuthStore } from '@/stores/auth-store'
 
 import { updateUserLanguage } from '../api'
@@ -49,6 +52,10 @@ export function LanguagePreferencesCard(props: LanguagePreferencesCardProps) {
   const { t, i18n } = useTranslation()
   const { auth } = useAuthStore()
   const [saving, setSaving] = useState(false)
+  // The preference persists via PUT /api/user/self.
+  const canWriteSelf = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.profile.actions.selfWrite
+  )
 
   const savedLanguage = useMemo(() => {
     const settings = parseUserSettings(props.profile?.setting)
@@ -62,6 +69,7 @@ export function LanguagePreferencesCard(props: LanguagePreferencesCardProps) {
   }, [savedLanguage])
 
   const handleLanguageChange = async (language: string | null) => {
+    if (!canWriteSelf) return
     if (!language) return
     const nextLanguage = normalizeInterfaceLanguage(language)
     if (nextLanguage === currentLanguage) return
@@ -119,33 +127,35 @@ export function LanguagePreferencesCard(props: LanguagePreferencesCardProps) {
             )}
           </p>
         </div>
-        <div className='flex items-center gap-2 sm:min-w-48'>
-          <Select
-            items={INTERFACE_LANGUAGE_OPTIONS.map((language) => ({
-              value: language.code,
-              label: language.label,
-            }))}
-            value={currentLanguage}
-            onValueChange={handleLanguageChange}
-            disabled={saving}
-          >
-            <SelectTrigger className='w-full sm:w-48'>
-              <SelectValue placeholder={t('Select language')} />
-            </SelectTrigger>
-            <SelectContent alignItemWithTrigger={false}>
-              <SelectGroup>
-                {INTERFACE_LANGUAGE_OPTIONS.map((language) => (
-                  <SelectItem key={language.code} value={language.code}>
-                    {language.label}
-                  </SelectItem>
-                ))}
-              </SelectGroup>
-            </SelectContent>
-          </Select>
-          {saving && (
-            <Loader2 className='text-muted-foreground size-4 animate-spin' />
-          )}
-        </div>
+        <WriteActionGate allowed={canWriteSelf}>
+          <div className='flex items-center gap-2 sm:min-w-48'>
+            <Select
+              items={INTERFACE_LANGUAGE_OPTIONS.map((language) => ({
+                value: language.code,
+                label: language.label,
+              }))}
+              value={currentLanguage}
+              onValueChange={handleLanguageChange}
+              disabled={saving}
+            >
+              <SelectTrigger className='w-full sm:w-48'>
+                <SelectValue placeholder={t('Select language')} />
+              </SelectTrigger>
+              <SelectContent alignItemWithTrigger={false}>
+                <SelectGroup>
+                  {INTERFACE_LANGUAGE_OPTIONS.map((language) => (
+                    <SelectItem key={language.code} value={language.code}>
+                      {language.label}
+                    </SelectItem>
+                  ))}
+                </SelectGroup>
+              </SelectContent>
+            </Select>
+            {saving && (
+              <Loader2 className='text-muted-foreground size-4 animate-spin' />
+            )}
+          </div>
+        </WriteActionGate>
       </div>
     </TitledCard>
   )

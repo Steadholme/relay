@@ -17,32 +17,51 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 For commercial licensing, please contact support@quantumnous.com
 */
 import { useNavigate, useRouter } from '@tanstack/react-router'
+import { ExternalLink } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
+import { ErrorPage } from '@/features/errors/error-page'
+import { ACCESS_REQUEST_URL } from '@/lib/access-governance'
 
 export function ForbiddenError() {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const { history } = useRouter()
   return (
-    <div className='h-svh'>
-      <div className='m-auto flex h-full w-full flex-col items-center justify-center gap-2'>
-        <h1 className='text-[7rem] leading-tight font-bold'>403</h1>
-        <span className='font-medium'>{t('Access Forbidden')}</span>
-        <p className='text-muted-foreground text-center'>
-          {t("You don't have necessary permission")} <br />
-          {t('to view this resource.')}
-        </p>
-        <div className='mt-6 flex gap-4'>
+    <ErrorPage
+      code='403'
+      title={t('Access Forbidden')}
+      description={
+        <>
+          {t('Your current account has not been granted access to this page.')}{' '}
+          <br />
+          {t('You can request access through the access console.')}
+        </>
+      }
+      actions={
+        <>
           <Button variant='outline' onClick={() => history.go(-1)}>
             {t('Go Back')}
           </Button>
-          <Button onClick={() => navigate({ to: '/' })}>
+          <Button variant='outline' onClick={() => navigate({ to: '/' })}>
             {t('Back to Home')}
           </Button>
-        </div>
-      </div>
-    </div>
+          <Button
+            render={
+              <a
+                href={ACCESS_REQUEST_URL}
+                target='_blank'
+                rel='noopener noreferrer'
+              />
+            }
+          >
+            <ExternalLink data-icon='inline-start' />
+            {t('Request access')}
+            <span className='sr-only'>{t('(opens in a new tab)')}</span>
+          </Button>
+        </>
+      }
+    />
   )
 }

@@ -1,11 +1,13 @@
 package common
 
 import (
+	"crypto/hmac"
 	"flag"
 	"fmt"
 	"log"
 	"math"
 	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -65,12 +67,25 @@ func InitEnv() {
 	if err := InitSessionCookieSettings(); err != nil {
 		log.Fatal(err)
 	}
-	SSOOnlyMode = GetEnvOrDefaultBool("SSO_ONLY_MODE", false)
+	var err error
+	SSOOnlyMode, err = GetEnvOrDefaultBoolStrict("SSO_ONLY_MODE", false)
+	if err != nil {
+		log.Fatal(err)
+	}
 	GatewayHMACKey = strings.TrimSpace(os.Getenv("GATEWAY_HMAC_KEY"))
 	LegacyTokenCompatEnabled = GetEnvOrDefaultBool("LEGACY_TOKEN_COMPAT", false)
 	RetryLockZero = GetEnvOrDefaultBool("RELAY_RETRY_LOCK_ZERO", false)
 	if SSOOnlyMode && GatewayHMACKey == "" {
 		log.Fatal("SSO_ONLY_MODE requires a non-empty GATEWAY_HMAC_KEY")
+	}
+	if err := InitEnterpriseAuthzSettings(); err != nil {
+		log.Fatal(err)
+	}
+	if err := InitJMLServiceSettings(); err != nil {
+		log.Fatal(err)
+	}
+	if err := InitTrustedMFASettings(); err != nil {
+		log.Fatal(err)
 	}
 	initUserSessionSettings()
 	if os.Getenv("SQLITE_PATH") != "" {
@@ -141,6 +156,150 @@ func InitEnv() {
 	SearchRateLimitNum = GetEnvOrDefault("SEARCH_RATE_LIMIT", 10)
 	SearchRateLimitDuration = int64(GetEnvOrDefault("SEARCH_RATE_LIMIT_DURATION", 60))
 	initConstantEnv()
+}
+
+func InitTrustedMFASettings() error {
+	var err error
+	TrustedMFAEnabled, err = GetEnvOrDefaultBoolStrict("TRUSTED_MFA", false)
+	if err != nil {
+		return err
+	}
+	if !TrustedMFAEnabled {
+		MFAAssertionHMACKey = ""
+		MFAAssertionPreviousHMACKey = ""
+		MFAAssertionRoute = ""
+		MFAAssertionAudience = ""
+		return nil
+	}
+	if !SSOOnlyMode {
+		return fmt.Errorf("TRUSTED_MFA requires SSO_ONLY_MODE")
+	}
+	currentKey := os.Getenv("MFA_ASSERTION_HMAC_KEY")
+	previousKey := os.Getenv("MFA_ASSERTION_PREVIOUS_HMAC_KEY")
+	route := strings.TrimSpace(os.Getenv("MFA_ASSERTION_ROUTE"))
+	audience := strings.TrimSpace(os.Getenv("MFA_ASSERTION_AUDIENCE"))
+	if err := validateTrustedMFASecret("MFA_ASSERTION_HMAC_KEY", currentKey, true); err != nil {
+		return err
+	}
+	if err := validateTrustedMFASecret("MFA_ASSERTION_PREVIOUS_HMAC_KEY", previousKey, false); err != nil {
+		return err
+	}
+	if !validTrustedMFABinding(route) || !validTrustedMFABinding(audience) {
+		return fmt.Errorf("TRUSTED_MFA requires canonical MFA_ASSERTION_ROUTE and MFA_ASSERTION_AUDIENCE")
+	}
+	credentials := map[string]string{
+		"MFA assertion current key":  currentKey,
+		"MFA assertion previous key": previousKey,
+		"gateway identity key":       GatewayHMACKey,
+		"session secret":             SessionSecret,
+		"crypto secret":              CryptoSecret,
+		"Access Governance token":    AccessGovernanceServiceToken,
+		"JML service token":          JMLServiceToken,
+	}
+	for leftName, left := range credentials {
+		if left == "" {
+			continue
+		}
+		for rightName, right := range credentials {
+			if leftName < rightName && right != "" && hmac.Equal([]byte(left), []byte(right)) {
+				return fmt.Errorf("%s must be distinct from %s", leftName, rightName)
+			}
+		}
+	}
+	MFAAssertionHMACKey = currentKey
+	MFAAssertionPreviousHMACKey = previousKey
+	MFAAssertionRoute = route
+	MFAAssertionAudience = audience
+	return nil
+}
+
+func validateTrustedMFASecret(name, value string, required bool) error {
+	if value == "" && !required {
+		return nil
+	}
+	if len(value) < 32 || len(value) > 512 {
+		return fmt.Errorf("%s must contain between 32 and 512 bytes", name)
+	}
+	for index := 0; index < len(value); index++ {
+		if value[index] < 0x21 || value[index] > 0x7e {
+			return fmt.Errorf("%s must contain only visible ASCII bytes", name)
+		}
+	}
+	return nil
+}
+
+func validTrustedMFABinding(value string) bool {
+	if value == "" || len(value) > 128 || strings.ContainsAny(value, "\r\n\x00") {
+		return false
+	}
+	for index := 0; index < len(value); index++ {
+		character := value[index]
+		if (character < 'a' || character > 'z') &&
+			(character < '0' || character > '9') &&
+			character != '-' && character != '_' && character != '.' {
+			return false
+		}
+	}
+	return true
+}
+
+// InitEnterpriseAuthzSettings parses the operator-managed Access Governance
+// endpoint without committing a partially valid configuration. SSO-only mode
+// represents a managed deployment and therefore cannot start without its
+// authorization authority.
+func InitEnterpriseAuthzSettings() error {
+	const (
+		defaultTimeoutMilliseconds = 2_000
+		minimumTimeoutMilliseconds = 100
+		maximumTimeoutMilliseconds = 10_000
+	)
+
+	rawURL := strings.TrimSpace(os.Getenv("ACCESS_GOVERNANCE_URL"))
+	token := strings.TrimSpace(os.Getenv("ACCESS_GOVERNANCE_SERVICE_TOKEN"))
+	timeoutMilliseconds := defaultTimeoutMilliseconds
+	if raw := strings.TrimSpace(os.Getenv("ACCESS_GOVERNANCE_TIMEOUT_MS")); raw != "" {
+		parsed, err := strconv.Atoi(raw)
+		if err != nil {
+			return fmt.Errorf("ACCESS_GOVERNANCE_TIMEOUT_MS must be an integer")
+		}
+		timeoutMilliseconds = parsed
+	}
+	if timeoutMilliseconds < minimumTimeoutMilliseconds || timeoutMilliseconds > maximumTimeoutMilliseconds {
+		return fmt.Errorf("ACCESS_GOVERNANCE_TIMEOUT_MS must be between %d and %d", minimumTimeoutMilliseconds, maximumTimeoutMilliseconds)
+	}
+
+	if rawURL == "" || token == "" {
+		if SSOOnlyMode {
+			return fmt.Errorf("SSO_ONLY_MODE requires ACCESS_GOVERNANCE_URL and ACCESS_GOVERNANCE_SERVICE_TOKEN")
+		}
+		if rawURL != "" || token != "" {
+			return fmt.Errorf("ACCESS_GOVERNANCE_URL and ACCESS_GOVERNANCE_SERVICE_TOKEN must be configured together")
+		}
+		AccessGovernanceURL = ""
+		AccessGovernanceServiceToken = ""
+		AccessGovernanceTimeout = time.Duration(timeoutMilliseconds) * time.Millisecond
+		return nil
+	}
+	if strings.ContainsAny(rawURL, "\r\n\x00") {
+		return fmt.Errorf("ACCESS_GOVERNANCE_URL is invalid")
+	}
+	if len(token) > 4_096 || strings.ContainsAny(token, "\r\n\x00") {
+		return fmt.Errorf("ACCESS_GOVERNANCE_SERVICE_TOKEN is invalid")
+	}
+	parsedURL, err := url.ParseRequestURI(rawURL)
+	if err != nil || parsedURL == nil {
+		return fmt.Errorf("ACCESS_GOVERNANCE_URL is invalid")
+	}
+	if (parsedURL.Scheme != "http" && parsedURL.Scheme != "https") || parsedURL.Host == "" || parsedURL.User != nil || parsedURL.RawQuery != "" || parsedURL.Fragment != "" {
+		return fmt.Errorf("ACCESS_GOVERNANCE_URL must be an http(s) origin or base path without credentials, query, or fragment")
+	}
+	parsedURL.Path = strings.TrimRight(parsedURL.Path, "/")
+	parsedURL.RawPath = ""
+
+	AccessGovernanceURL = parsedURL.String()
+	AccessGovernanceServiceToken = token
+	AccessGovernanceTimeout = time.Duration(timeoutMilliseconds) * time.Millisecond
+	return nil
 }
 
 func initUserSessionSettings() {

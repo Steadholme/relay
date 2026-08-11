@@ -16,40 +16,29 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { beforeAll as before, describe, test } from 'bun:test'
 import assert from 'node:assert/strict'
-import { after, describe, test } from 'node:test'
 
-import { Window } from 'happy-dom'
+// The DOM side-effect import must stay first: it installs happy-dom
+// globals before React and the component under test evaluate (see
+// lib/__tests__/dom-globals.ts).
+import '@/lib/__tests__/dom-globals'
 
-const domWindow = new Window()
-const domGlobals = [
-  'window',
-  'document',
-  'navigator',
-  'HTMLElement',
-  'HTMLTextAreaElement',
-  'Node',
-  'Element',
-  'Event',
-  'CustomEvent',
-  'MutationObserver',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-  'getComputedStyle',
-] as const
+import i18next from 'i18next'
+import { act } from 'react'
+import { initReactI18next } from 'react-i18next'
 
-for (const key of domGlobals) {
-  Object.defineProperty(globalThis, key, {
-    configurable: true,
-    value: domWindow[key],
-  })
-}
+// react-dom and the components under test must not evaluate during Bun's
+// module-graph pass (it breaks controlled-input onChange dispatch
+// process-wide); load them in before().
+let createRoot: (typeof import('react-dom/client'))['createRoot']
+let JsonCodeEditor: (typeof import('../../json-code-editor'))['JsonCodeEditor']
 
-const { act } = await import('react')
-const { createRoot } = await import('react-dom/client')
-const i18next = (await import('i18next')).default
-const { initReactI18next } = await import('react-i18next')
-await i18next.use(initReactI18next).init({
+before(async () => {
+  ;({ createRoot } = await import('react-dom/client'))
+  ;({ JsonCodeEditor } = await import('../../json-code-editor'))
+})
+void i18next.use(initReactI18next).init({
   lng: 'en',
   resources: {
     en: {
@@ -63,11 +52,6 @@ await i18next.use(initReactI18next).init({
     },
   },
 })
-const { JsonCodeEditor } = await import('../../json-code-editor')
-const reactTestGlobals = globalThis as typeof globalThis & {
-  IS_REACT_ACT_ENVIRONMENT?: boolean
-}
-reactTestGlobals.IS_REACT_ACT_ENVIRONMENT = true
 
 type RenderedEditor = {
   container: HTMLDivElement
@@ -94,10 +78,6 @@ async function unmountEditor(rendered: RenderedEditor) {
 }
 
 describe('JsonCodeEditor component', () => {
-  after(() => {
-    domWindow.close()
-  })
-
   test('forwards form attributes and lifecycle callbacks to the textarea', async () => {
     const blurCalls: number[] = []
     const refValues: Array<HTMLTextAreaElement | null> = []

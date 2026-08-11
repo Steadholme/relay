@@ -15,6 +15,7 @@ import (
 
 const ExternalIdentityProviderTelegram = "telegram"
 const ExternalIdentityProviderSluice = "sluice"
+const UserAuthSourceLocal = "local"
 
 var ErrExternalIdentityAlreadyClaimed = errors.New("external identity is already claimed")
 
@@ -121,29 +122,107 @@ func GetUserByExternalIdentity(provider, subject string) (*User, error) {
 	return GetUserById(claim.UserId, false)
 }
 
-// ResolveOrCreateSluiceUser implements JIT provisioning using the stable
-// Sluice subject. The signed email is display metadata only, while the signed
-// groups reassert the dashboard role on every authenticated request. Sluice
-// never grants the NewAPI Root role.
+// IsSluiceManagedUserWithTx checks target authority against the durable claim
+// table using the caller's transaction. A missing claim is an authoritative
+// local-user result; every other lookup error must be propagated fail closed.
+func IsSluiceManagedUserWithTx(tx *gorm.DB, userID int) (bool, error) {
+	if tx == nil || userID <= 0 {
+		return false, errors.New("Sluice managed-user lookup is invalid")
+	}
+	var claim ExternalIdentityClaim
+	err := lockForUpdate(tx).Select("user_id").Where(
+		"provider = ? AND user_id = ?",
+		ExternalIdentityProviderSluice,
+		userID,
+	).Take(&claim).Error
+	if errors.Is(err, gorm.ErrRecordNotFound) {
+		return false, nil
+	}
+	if err != nil {
+		return false, err
+	}
+	return true, nil
+}
+
+// PopulateUserIdentityAuthority attaches the authoritative identity-management
+// metadata used by target-user DTOs. Only a durable Sluice ownership claim
+// makes a user managed; email, username and legacy OAuth bindings never do.
+func PopulateUserIdentityAuthority(users []*User) error {
+	seenUserIDs := make(map[int]struct{}, len(users))
+	userIDs := make([]int, 0, len(users))
+	for _, user := range users {
+		if user == nil || user.Id <= 0 {
+			continue
+		}
+		user.IdentityManaged = false
+		user.AuthSource = UserAuthSourceLocal
+		if _, exists := seenUserIDs[user.Id]; exists {
+			continue
+		}
+		seenUserIDs[user.Id] = struct{}{}
+		userIDs = append(userIDs, user.Id)
+	}
+	if len(userIDs) == 0 {
+		return nil
+	}
+
+	var claims []ExternalIdentityClaim
+	if err := DB.Select("provider", "user_id").
+		Where("provider = ? AND user_id IN ?", ExternalIdentityProviderSluice, userIDs).
+		Find(&claims).Error; err != nil {
+		return err
+	}
+	managedUserIDs := make(map[int]struct{}, len(claims))
+	for _, claim := range claims {
+		managedUserIDs[claim.UserId] = struct{}{}
+	}
+	for _, user := range users {
+		if user == nil {
+			continue
+		}
+		if _, managed := managedUserIDs[user.Id]; managed {
+			user.IdentityManaged = true
+			user.AuthSource = ExternalIdentityProviderSluice
+		}
+	}
+	return nil
+}
+
+// ResolveOrCreateSluiceUser implements identity-only JIT provisioning using the
+// stable Sluice subject. Email and groups are identity metadata, never NewAPI
+// authority. Managed authorization comes exclusively from the current Access
+// Governance projection, so every Sluice user is pinned to the inert local
+// common role even if a legacy row previously held Admin or Root.
 func ResolveOrCreateSluiceUser(identity common.GatewayIdentity) (*User, bool, error) {
 	if identity.Subject == "" {
 		return nil, false, errors.New("Sluice subject is empty")
 	}
 	desiredRole := common.RoleCommonUser
-	if identity.IsAdmin() {
-		desiredRole = common.RoleAdminUser
-	}
 
 	var user User
 	created := false
 	err := DB.Transaction(func(tx *gorm.DB) error {
+		lifecycle, err := ensureLockedSluiceLifecycleWithTx(tx, identity.Subject)
+		if err != nil {
+			return err
+		}
+		if !sluiceLifecycleAllowsAccess(lifecycle) {
+			return ErrSluiceLifecycleInactive
+		}
+
 		var claim ExternalIdentityClaim
-		err := lockForUpdate(tx).
+		err = lockForUpdate(tx).
 			Where("provider = ? AND subject = ?", ExternalIdentityProviderSluice, identity.Subject).
 			First(&claim).Error
 		if err == nil {
+			if lifecycle.UserID != nil && *lifecycle.UserID != claim.UserId {
+				return ErrSluiceLifecycleIntegrity
+			}
 			if err := tx.First(&user, "id = ?", claim.UserId).Error; err != nil {
 				return err
+			}
+			if user.Username == steadholmeServiceUsername {
+				return ErrSluiceLifecycleIntegrity
 			}
 			updates := map[string]interface{}{}
 			if user.Role != desiredRole {
@@ -165,9 +244,11 @@ func ResolveOrCreateSluiceUser(identity common.GatewayIdentity) (*User, bool, er
 				}
 			}
 			if len(updates) > 0 {
-				return tx.Model(&User{}).Where("id = ?", user.Id).Updates(updates).Error
+				if err := tx.Model(&User{}).Where("id = ?", user.Id).Updates(updates).Error; err != nil {
+					return err
+				}
 			}
-			return nil
+			return tx.Model(&SluiceSubjectLifecycle{}).Where("subject = ?", identity.Subject).Update("user_id", user.Id).Error
 		}
 		if !errors.Is(err, gorm.ErrRecordNotFound) {
 			return err
@@ -194,20 +275,22 @@ func ResolveOrCreateSluiceUser(identity common.GatewayIdentity) (*User, bool, er
 		if err := ClaimExternalIdentityWithTx(tx, ExternalIdentityProviderSluice, identity.Subject, user.Id); err != nil {
 			return err
 		}
+		if err := tx.Model(&SluiceSubjectLifecycle{}).Where("subject = ?", identity.Subject).Update("user_id", user.Id).Error; err != nil {
+			return err
+		}
 		created = true
 		return nil
 	})
 	if err != nil {
-		// A concurrent first request may have won both unique constraints.
-		// Resolve the committed owner before surfacing the transient conflict.
-		if existing, lookupErr := GetUserByExternalIdentity(ExternalIdentityProviderSluice, identity.Subject); lookupErr == nil {
-			return existing, false, nil
-		}
+		// Never return a previously committed local role after the transaction
+		// failed to pin it to the inert managed-user value. A concurrent first-login
+		// conflict remains a retryable provisioning failure.
 		return nil, false, err
 	}
-	if created {
-		user.FinalizeOAuthUserCreation(0)
-	}
+	// Do not call the generic post-commit OAuth finalizer here. It rewrites a
+	// full stale User snapshot and could race a just-committed JML freeze back
+	// to enabled. InsertWithTx already initializes quota and base settings; the
+	// managed UI receives its capabilities from Access Governance.
 	if err := InvalidateUserCache(user.Id); err != nil {
 		return nil, created, err
 	}

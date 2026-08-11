@@ -55,7 +55,9 @@ import {
   SheetDescription,
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { formatQuota } from '@/lib/format'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   getAdminPlans,
@@ -128,6 +130,24 @@ export function UserSubscriptionsDialog(props: Props) {
     subId: number
   } | null>(null)
 
+  // Per-action gates resolve through the surface registry; managed sessions
+  // use the acting user's capability projection.
+  const canReadPlans = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.subscriptions.queries.plans
+  )
+  const canAssign = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.subscriptions.actions.userCreate
+  )
+  const canReset = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.subscriptions.actions.userReset
+  )
+  const canInvalidate = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.subscriptions.actions.invalidate
+  )
+  const canDelete = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.subscriptions.actions.delete
+  )
+
   const planTitleMap = useMemo(() => {
     const map = new Map<number, string>()
     plans.forEach((p) => {
@@ -140,8 +160,12 @@ export function UserSubscriptionsDialog(props: Props) {
     if (!props.user?.id) return
     setLoading(true)
     try {
+      // The plans list is a separate capability; skip it (and the assign UI)
+      // when the acting user only holds user-subscription access.
       const [plansRes, subsRes] = await Promise.all([
-        getAdminPlans(),
+        canReadPlans
+          ? getAdminPlans()
+          : Promise.resolve({ success: true as const, data: [] }),
         getUserSubscriptions(props.user.id),
       ])
       if (plansRes.success) setPlans(plansRes.data || [])
@@ -151,7 +175,7 @@ export function UserSubscriptionsDialog(props: Props) {
     } finally {
       setLoading(false)
     }
-  }, [props.user?.id, t])
+  }, [props.user?.id, canReadPlans, t])
 
   useEffect(() => {
     if (props.open && props.user?.id) {
@@ -161,6 +185,7 @@ export function UserSubscriptionsDialog(props: Props) {
   }, [props.open, props.user?.id, loadData])
 
   const handleCreate = async () => {
+    if (!canAssign) return
     if (!props.user?.id || !selectedPlanId) {
       toast.error(t('Please select a subscription plan'))
       return
@@ -185,6 +210,8 @@ export function UserSubscriptionsDialog(props: Props) {
 
   const handleConfirmAction = async () => {
     if (!confirmAction) return
+    if (confirmAction.type === 'invalidate' && !canInvalidate) return
+    if (confirmAction.type === 'delete' && !canDelete) return
     try {
       if (confirmAction.type === 'invalidate') {
         const res = await invalidateUserSubscription(confirmAction.subId)
@@ -210,6 +237,7 @@ export function UserSubscriptionsDialog(props: Props) {
 
   const handleResetConfirm = async () => {
     if (!props.user?.id || !resetAction) return
+    if (!canReset) return
     setResetting(true)
     try {
       const res = await resetUserSubscriptionsByPlan(props.user.id, {
@@ -245,42 +273,44 @@ export function UserSubscriptionsDialog(props: Props) {
           </SheetHeader>
 
           <div className={sideDrawerFormClassName()}>
-            <div className='flex gap-2'>
-              <Select
-                items={plans.map((p) => ({
-                  value: String(p.plan.id),
-                  label: (
-                    <>
-                      {p.plan.title}($
-                      {Number(p.plan.price_amount || 0).toFixed(2)})
-                    </>
-                  ),
-                }))}
-                value={selectedPlanId}
-                onValueChange={(v) => v !== null && setSelectedPlanId(v)}
-              >
-                <SelectTrigger className='flex-1'>
-                  <SelectValue placeholder={t('Select subscription plan')} />
-                </SelectTrigger>
-                <SelectContent alignItemWithTrigger={false}>
-                  <SelectGroup>
-                    {plans.map((p) => (
-                      <SelectItem key={p.plan.id} value={String(p.plan.id)}>
-                        {p.plan.title} ($
+            {canAssign && (
+              <div className='flex gap-2'>
+                <Select
+                  items={plans.map((p) => ({
+                    value: String(p.plan.id),
+                    label: (
+                      <>
+                        {p.plan.title}($
                         {Number(p.plan.price_amount || 0).toFixed(2)})
-                      </SelectItem>
-                    ))}
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-              <Button
-                onClick={handleCreate}
-                disabled={creating || !selectedPlanId}
-              >
-                <Plus className='mr-1 h-4 w-4' />
-                {t('Add subscription')}
-              </Button>
-            </div>
+                      </>
+                    ),
+                  }))}
+                  value={selectedPlanId}
+                  onValueChange={(v) => v !== null && setSelectedPlanId(v)}
+                >
+                  <SelectTrigger className='flex-1'>
+                    <SelectValue placeholder={t('Select subscription plan')} />
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      {plans.map((p) => (
+                        <SelectItem key={p.plan.id} value={String(p.plan.id)}>
+                          {p.plan.title} ($
+                          {Number(p.plan.price_amount || 0).toFixed(2)})
+                        </SelectItem>
+                      ))}
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+                <Button
+                  onClick={handleCreate}
+                  disabled={creating || !selectedPlanId}
+                >
+                  <Plus className='mr-1 h-4 w-4' />
+                  {t('Add subscription')}
+                </Button>
+              </div>
+            )}
 
             <StaticDataTable
               data={loading ? [] : subs}
@@ -362,54 +392,66 @@ export function UserSubscriptionsDialog(props: Props) {
                       (sub.end_time || 0) > 0 && sub.end_time < now
                     const isActive = sub.status === 'active' && !isExpired
 
+                    if (!canReset && !canInvalidate && !canDelete) {
+                      return <span className='text-muted-foreground'>—</span>
+                    }
+
                     return (
                       <DataTableRowActionMenu ariaLabel={t('Actions')}>
-                        <DropdownMenuItem
-                          disabled={!isActive}
-                          onClick={() => {
-                            setAdvanceResetTime(true)
-                            setResetAction({
-                              planId: sub.plan_id,
-                              planTitle:
-                                planTitleMap.get(sub.plan_id) ||
-                                `#${sub.plan_id}`,
-                            })
-                          }}
-                        >
-                          {t('Reset quota')}
-                          <DropdownMenuShortcut>
-                            <RotateCcw size={16} />
-                          </DropdownMenuShortcut>
-                        </DropdownMenuItem>
-                        <DropdownMenuItem
-                          disabled={!isActive}
-                          onClick={() =>
-                            setConfirmAction({
-                              type: 'invalidate',
-                              subId: sub.id,
-                            })
-                          }
-                        >
-                          {t('Invalidate')}
-                          <DropdownMenuShortcut>
-                            <Ban size={16} />
-                          </DropdownMenuShortcut>
-                        </DropdownMenuItem>
-                        <DropdownMenuSeparator />
-                        <DropdownMenuItem
-                          variant='destructive'
-                          onClick={() =>
-                            setConfirmAction({
-                              type: 'delete',
-                              subId: sub.id,
-                            })
-                          }
-                        >
-                          {t('Delete')}
-                          <DropdownMenuShortcut>
-                            <Trash2 size={16} />
-                          </DropdownMenuShortcut>
-                        </DropdownMenuItem>
+                        {canReset && (
+                          <DropdownMenuItem
+                            disabled={!isActive}
+                            onClick={() => {
+                              setAdvanceResetTime(true)
+                              setResetAction({
+                                planId: sub.plan_id,
+                                planTitle:
+                                  planTitleMap.get(sub.plan_id) ||
+                                  `#${sub.plan_id}`,
+                              })
+                            }}
+                          >
+                            {t('Reset quota')}
+                            <DropdownMenuShortcut>
+                              <RotateCcw size={16} />
+                            </DropdownMenuShortcut>
+                          </DropdownMenuItem>
+                        )}
+                        {canInvalidate && (
+                          <DropdownMenuItem
+                            disabled={!isActive}
+                            onClick={() =>
+                              setConfirmAction({
+                                type: 'invalidate',
+                                subId: sub.id,
+                              })
+                            }
+                          >
+                            {t('Invalidate')}
+                            <DropdownMenuShortcut>
+                              <Ban size={16} />
+                            </DropdownMenuShortcut>
+                          </DropdownMenuItem>
+                        )}
+                        {canDelete && (canReset || canInvalidate) && (
+                          <DropdownMenuSeparator />
+                        )}
+                        {canDelete && (
+                          <DropdownMenuItem
+                            variant='destructive'
+                            onClick={() =>
+                              setConfirmAction({
+                                type: 'delete',
+                                subId: sub.id,
+                              })
+                            }
+                          >
+                            {t('Delete')}
+                            <DropdownMenuShortcut>
+                              <Trash2 size={16} />
+                            </DropdownMenuShortcut>
+                          </DropdownMenuItem>
+                        )}
                       </DataTableRowActionMenu>
                     )
                   },

@@ -26,6 +26,8 @@ import { StaticDataTable } from '@/components/data-table/static/static-data-tabl
 import { StaticRowActions } from '@/components/data-table/static/static-row-actions'
 import { StatusBadge } from '@/components/status-badge'
 import { Button } from '@/components/ui/button'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { useDeleteProvider } from '../hooks/use-custom-oauth-mutations'
 import type { CustomOAuthProvider } from '../types'
@@ -39,12 +41,21 @@ type ProviderTableProps = {
 export function ProviderTable(props: ProviderTableProps) {
   const { t } = useTranslation()
   const deleteProvider = useDeleteProvider()
+  const canCreateProvider = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsOAuth.actions.providerCreate
+  )
+  const canEditProvider = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsOAuth.actions.providerWrite
+  )
+  const canDeleteProvider = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsOAuth.actions.providerDelete
+  )
   const [deleteTarget, setDeleteTarget] = useState<CustomOAuthProvider | null>(
     null
   )
 
   const handleDelete = async () => {
-    if (!deleteTarget) return
+    if (!canDeleteProvider || !deleteTarget) return
     await deleteProvider.mutateAsync(deleteTarget.id)
     setDeleteTarget(null)
   }
@@ -55,10 +66,12 @@ export function ProviderTable(props: ProviderTableProps) {
         <p className='text-muted-foreground text-sm'>
           {t('Manage custom OAuth providers for user authentication')}
         </p>
-        <Button size='sm' onClick={props.onCreate}>
-          <Plus className='mr-1.5 h-4 w-4' />
-          {t('Add Provider')}
-        </Button>
+        {canCreateProvider && (
+          <Button size='sm' onClick={props.onCreate}>
+            <Plus className='mr-1.5 h-4 w-4' />
+            {t('Add Provider')}
+          </Button>
+        )}
       </div>
 
       <StaticDataTable
@@ -126,8 +139,14 @@ export function ProviderTable(props: ProviderTableProps) {
                 editLabel={t('Edit')}
                 deleteLabel={t('Delete')}
                 menuLabel={t('Open menu')}
-                onEdit={() => props.onEdit(provider)}
-                onDelete={() => setDeleteTarget(provider)}
+                onEdit={
+                  canEditProvider ? () => props.onEdit(provider) : undefined
+                }
+                onDelete={
+                  canDeleteProvider
+                    ? () => setDeleteTarget(provider)
+                    : undefined
+                }
               />
             ),
           },

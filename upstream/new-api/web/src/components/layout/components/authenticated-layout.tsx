@@ -21,6 +21,7 @@ import { SkipToMain } from '@/components/skip-to-main'
 import { SidebarInset, SidebarProvider } from '@/components/ui/sidebar'
 import { LayoutProvider } from '@/context/layout-provider'
 import { SearchProvider } from '@/context/search-provider'
+import { useManagedProjectionExpiryWatcher } from '@/hooks/use-route-access'
 import { getCookie } from '@/lib/cookies'
 import { cn } from '@/lib/utils'
 
@@ -33,6 +34,9 @@ type AuthenticatedLayoutProps = {
 
 export function AuthenticatedLayout(props: AuthenticatedLayoutProps) {
   const defaultOpen = getCookie('sidebar_state') !== 'false'
+  // Refresh the session at the managed projection's expiry boundary so an
+  // expired snapshot is replaced rather than silently acted upon.
+  useManagedProjectionExpiryWatcher()
 
   return (
     <LayoutProvider>

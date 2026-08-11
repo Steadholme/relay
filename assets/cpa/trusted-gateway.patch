@@ -1,0 +1,1375 @@
+diff --git a/index.html b/index.html
+index d31b83f..8bcfc70 100644
+--- a/index.html
++++ b/index.html
+@@ -3,12 +3,29 @@
+   <head>
+     <meta charset="UTF-8" />
+     <meta name="google" content="notranslate" />
+-    <link rel="icon" type="image/svg+xml" href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20xmlns%3Axlink%3D%22http%3A%2F%2Fwww.w3.org%2F1999%2Fxlink%22%20aria-hidden%3D%22true%22%20role%3D%22img%22%20class%3D%22iconify%20iconify--logos%22%20width%3D%2231.88%22%20height%3D%2232%22%20preserveAspectRatio%3D%22xMidYMid%20meet%22%20viewBox%3D%220%200%20256%20257%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22IconifyId1813088fe1fbc01fb466%22%20x1%3D%22-.828%25%22%20x2%3D%2257.636%25%22%20y1%3D%227.652%25%22%20y2%3D%2278.411%25%22%3E%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%2341D1FF%22%3E%3C%2Fstop%3E%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23BD34FE%22%3E%3C%2Fstop%3E%3C%2FlinearGradient%3E%3ClinearGradient%20id%3D%22IconifyId1813088fe1fbc01fb467%22%20x1%3D%2243.376%25%22%20x2%3D%2250.316%25%22%20y1%3D%222.242%25%22%20y2%3D%2289.03%25%22%3E%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23FFEA83%22%3E%3C%2Fstop%3E%3Cstop%20offset%3D%228.333%25%22%20stop-color%3D%22%23FFDD35%22%3E%3C%2Fstop%3E%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23FFA800%22%3E%3C%2Fstop%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Cpath%20fill%3D%22url(%23IconifyId1813088fe1fbc01fb466)%22%20d%3D%22M255.153%2037.938L134.897%20252.976c-2.483%204.44-8.862%204.466-11.382.048L.875%2037.958c-2.746-4.814%201.371-10.646%206.827-9.67l120.385%2021.517a6.537%206.537%200%200%200%202.322-.004l117.867-21.483c5.438-.991%209.574%204.796%206.877%209.62Z%22%3E%3C%2Fpath%3E%3Cpath%20fill%3D%22url(%23IconifyId1813088fe1fbc01fb467)%22%20d%3D%22M185.432.063L96.44%2017.501a3.268%203.268%200%200%200-2.634%203.014l-5.474%2092.456a3.268%203.268%200%200%200%203.997%203.378l24.777-5.718c2.318-.535%204.413%201.507%203.936%203.838l-7.361%2036.047c-.495%202.426%201.782%204.5%204.151%203.78l15.304-4.649c2.372-.72%204.652%201.36%204.15%203.788l-11.698%2056.621c-.732%203.542%203.979%205.473%205.943%202.437l1.313-2.028l72.516-144.72c1.215-2.423-.88-5.186-3.54-4.672l-25.505%204.922c-2.396.462-4.435-1.77-3.759-4.114l16.646-57.705c.677-2.35-1.37-4.583-3.769-4.113Z%22%3E%3C%2Fpath%3E%3C%2Fsvg%3E" />
++    <link
++      rel="icon"
++      type="image/svg+xml"
++      href="data:image/svg+xml,%3Csvg%20xmlns%3D%22http%3A%2F%2Fwww.w3.org%2F2000%2Fsvg%22%20xmlns%3Axlink%3D%22http%3A%2F%2Fwww.w3.org%2F1999%2Fxlink%22%20aria-hidden%3D%22true%22%20role%3D%22img%22%20class%3D%22iconify%20iconify--logos%22%20width%3D%2231.88%22%20height%3D%2232%22%20preserveAspectRatio%3D%22xMidYMid%20meet%22%20viewBox%3D%220%200%20256%20257%22%3E%3Cdefs%3E%3ClinearGradient%20id%3D%22IconifyId1813088fe1fbc01fb466%22%20x1%3D%22-.828%25%22%20x2%3D%2257.636%25%22%20y1%3D%227.652%25%22%20y2%3D%2278.411%25%22%3E%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%2341D1FF%22%3E%3C%2Fstop%3E%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23BD34FE%22%3E%3C%2Fstop%3E%3C%2FlinearGradient%3E%3ClinearGradient%20id%3D%22IconifyId1813088fe1fbc01fb467%22%20x1%3D%2243.376%25%22%20x2%3D%2250.316%25%22%20y1%3D%222.242%25%22%20y2%3D%2289.03%25%22%3E%3Cstop%20offset%3D%220%25%22%20stop-color%3D%22%23FFEA83%22%3E%3C%2Fstop%3E%3Cstop%20offset%3D%228.333%25%22%20stop-color%3D%22%23FFDD35%22%3E%3C%2Fstop%3E%3Cstop%20offset%3D%22100%25%22%20stop-color%3D%22%23FFA800%22%3E%3C%2Fstop%3E%3C%2FlinearGradient%3E%3C%2Fdefs%3E%3Cpath%20fill%3D%22url(%23IconifyId1813088fe1fbc01fb466)%22%20d%3D%22M255.153%2037.938L134.897%20252.976c-2.483%204.44-8.862%204.466-11.382.048L.875%2037.958c-2.746-4.814%201.371-10.646%206.827-9.67l120.385%2021.517a6.537%206.537%200%200%200%202.322-.004l117.867-21.483c5.438-.991%209.574%204.796%206.877%209.62Z%22%3E%3C%2Fpath%3E%3Cpath%20fill%3D%22url(%23IconifyId1813088fe1fbc01fb467)%22%20d%3D%22M185.432.063L96.44%2017.501a3.268%203.268%200%200%200-2.634%203.014l-5.474%2092.456a3.268%203.268%200%200%200%203.997%203.378l24.777-5.718c2.318-.535%204.413%201.507%203.936%203.838l-7.361%2036.047c-.495%202.426%201.782%204.5%204.151%203.78l15.304-4.649c2.372-.72%204.652%201.36%204.15%203.788l-11.698%2056.621c-.732%203.542%203.979%205.473%205.943%202.437l1.313-2.028l72.516-144.72c1.215-2.423-.88-5.186-3.54-4.672l-25.505%204.922c-2.396.462-4.435-1.77-3.759-4.114l16.646-57.705c.677-2.35-1.37-4.583-3.769-4.113Z%22%3E%3C%2Fpath%3E%3C%2Fsvg%3E"
++    />
+     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+     <title>CLI Proxy API Management Center</title>
+   </head>
+   <body>
+     <div id="root"></div>
++    <noscript>
++      <h1>JavaScript is required / 需要启用 JavaScript</h1>
++      <p>
++        This management console is a JavaScript application and cannot run with JavaScript disabled.
++        Enable JavaScript and sign in through the gateway to continue; this page itself does not
++        grant any access.
++      </p>
++      <p>
++        本管理控制台为 JavaScript 应用，禁用 JavaScript 时无法运行。请启用 JavaScript
++        并通过网关登录后继续；本页面本身不授予任何访问权限。
++      </p>
++      <p><a href="/">Return to the console entry / 返回控制台入口</a></p>
++    </noscript>
+     <script type="module" src="/src/main.tsx"></script>
+   </body>
+ </html>
+diff --git a/src/components/layout/MainLayout.tsx b/src/components/layout/MainLayout.tsx
+index 0fc6379..8374563 100644
+--- a/src/components/layout/MainLayout.tsx
++++ b/src/components/layout/MainLayout.tsx
+@@ -49,6 +49,9 @@ import { APIKEY_FUN_DISPLAY_NAME, hasApiKeyFunConfig } from '@/features/provider
+ import { triggerHeaderRefresh } from '@/hooks/useHeaderRefresh';
+ import { LANGUAGE_LABEL_KEYS, LANGUAGE_ORDER } from '@/utils/constants';
+ import { isSupportedLanguage } from '@/utils/language';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
++import { useGatewayStateStore } from '@/stores/useGatewayStateStore';
++import { GatewayStateView } from '@/features/gateway/GatewayStateView';
+ import type { Theme } from '@/types';
+ 
+ const sidebarIcons: Record<string, ReactNode> = {
+@@ -313,6 +316,7 @@ export function MainLayout() {
+   const connectionStatus = useAuthStore((state) => state.connectionStatus);
+   const apiBase = useAuthStore((state) => state.apiBase);
+   const supportsPlugin = useAuthStore((state) => state.supportsPlugin);
++  const gatewayDenial = useGatewayStateStore((state) => state.denial);
+ 
+   const fetchConfig = useConfigStore((state) => state.fetchConfig);
+   const clearCache = useConfigStore((state) => state.clearCache);
+@@ -477,6 +481,7 @@ export function MainLayout() {
+   );
+ 
+   useEffect(() => {
++    if (TRUSTED_GATEWAY_MODE) return;
+     fetchConfig().catch(() => {
+       // Ignore the initial failure; the login flow shows the user-facing prompt.
+     });
+@@ -590,7 +595,7 @@ export function MainLayout() {
+     icon: sidebarIcons.quickStart,
+   };
+ 
+-  const navGroups: SidebarNavGroup[] = [
++  const allNavGroups: SidebarNavGroup[] = [
+     {
+       id: 'operate',
+       labelKey: 'nav_groups.operate',
+@@ -696,6 +701,17 @@ export function MainLayout() {
+         ]
+       : []),
+   ];
++  const trustedGatewayPaths = new Set(['/auth-files', '/oauth']);
++  const navGroups = TRUSTED_GATEWAY_MODE
++    ? allNavGroups
++        .map((group) => ({
++          ...group,
++          items: group.items.filter(
++            (item) => item.kind !== 'drawer' && trustedGatewayPaths.has(item.path)
++          ),
++        }))
++        .filter((group) => group.items.length > 0)
++    : allNavGroups;
+   const navItems = navGroups.flatMap((group) => flattenNavItems(group.items));
+   const navOrder = navItems.map((item) => item.path);
+   const getRouteOrder = (pathname: string) => {
+@@ -738,12 +754,10 @@ export function MainLayout() {
+ 
+   const handleRefreshAll = async () => {
+     clearCache();
+-    const results = await Promise.allSettled([
+-      fetchConfig(true),
+-      loadPluginResources(),
+-      loadAuthFilesCount(),
+-      triggerHeaderRefresh(),
+-    ]);
++    const refreshTasks = TRUSTED_GATEWAY_MODE
++      ? [loadAuthFilesCount(), triggerHeaderRefresh()]
++      : [fetchConfig(true), loadPluginResources(), loadAuthFilesCount(), triggerHeaderRefresh()];
++    const results = await Promise.allSettled(refreshTasks);
+     const rejected = results.find((result) => result.status === 'rejected');
+     if (rejected && rejected.status === 'rejected') {
+       const reason = rejected.reason;
+@@ -1092,9 +1106,11 @@ export function MainLayout() {
+               </div>
+             )}
+           </div>
+-          <Button variant="ghost" size="sm" onClick={logout} title={t('header.logout')}>
+-            {headerIcons.logout}
+-          </Button>
++          {!TRUSTED_GATEWAY_MODE && (
++            <Button variant="ghost" size="sm" onClick={logout} title={t('header.logout')}>
++              {headerIcons.logout}
++            </Button>
++          )}
+         </div>
+       </header>
+ 
+@@ -1163,12 +1179,16 @@ export function MainLayout() {
+               isPluginResourcePage ? ' main-content-plugin-resource' : ''
+             }`}
+           >
+-            <PageTransition
+-              render={(location) => <MainRoutes location={location} />}
+-              getRouteOrder={getRouteOrder}
+-              getTransitionVariant={getTransitionVariant}
+-              scrollContainerRef={contentRef}
+-            />
++            {TRUSTED_GATEWAY_MODE && gatewayDenial ? (
++              <GatewayStateView variant={gatewayDenial} />
++            ) : (
++              <PageTransition
++                render={(location) => <MainRoutes location={location} />}
++                getRouteOrder={getRouteOrder}
++                getTransitionVariant={getTransitionVariant}
++                scrollContainerRef={contentRef}
++              />
++            )}
+           </main>
+         </div>
+       </div>
+diff --git a/src/features/authFiles/AuthFilesPage.tsx b/src/features/authFiles/AuthFilesPage.tsx
+index 2f6b1cb..c5b6086 100644
+--- a/src/features/authFiles/AuthFilesPage.tsx
++++ b/src/features/authFiles/AuthFilesPage.tsx
+@@ -29,6 +29,8 @@ import { OAuthModelAliasCard } from '@/features/authFiles/components/OAuthModelA
+ import { ProviderTabs } from '@/features/authFiles/components/ProviderTabs';
+ import { VaultHeader } from '@/features/authFiles/components/VaultHeader';
+ import { VaultPulse } from '@/features/authFiles/components/VaultPulse';
++import { UnregisteredFeatureNote } from '@/features/gateway/UnregisteredFeatureNote';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
+ import { invalidateAuthFileDerivedCaches } from '@/features/authFiles/cacheInvalidation';
+ import {
+   buildWildcardSearch,
+@@ -580,14 +582,16 @@ export function AuthFilesPage() {
+         onUpload={handleUploadClick}
+         onRefresh={() => void handleHeaderRefresh()}
+       />
+-      <input
+-        ref={fileInputRef}
+-        type="file"
+-        accept=".json,application/json"
+-        multiple
+-        style={{ display: 'none' }}
+-        onChange={handleFileChange}
+-      />
++      {!TRUSTED_GATEWAY_MODE && (
++        <input
++          ref={fileInputRef}
++          type="file"
++          accept=".json,application/json"
++          multiple
++          style={{ display: 'none' }}
++          onChange={handleFileChange}
++        />
++      )}
+ 
+       <VaultPulse files={files} statusBarCache={statusBarCache} />
+ 
+@@ -655,13 +659,17 @@ export function AuthFilesPage() {
+             description={t('auth_files.empty_desc')}
+             action={
+               <div className={styles.emptyActions}>
+-                <Button
+-                  size="sm"
+-                  onClick={handleUploadClick}
+-                  disabled={disableControls || uploading}
+-                >
+-                  {t('auth_files.upload_button')}
+-                </Button>
++                {TRUSTED_GATEWAY_MODE ? (
++                  <UnregisteredFeatureNote showHint />
++                ) : (
++                  <Button
++                    size="sm"
++                    onClick={handleUploadClick}
++                    disabled={disableControls || uploading}
++                  >
++                    {t('auth_files.upload_button')}
++                  </Button>
++                )}
+                 <Button variant="ghost" size="sm" onClick={() => navigate('/oauth')}>
+                   {t('auth_files.empty_oauth_link')}
+                 </Button>
+diff --git a/src/features/authFiles/components/AuthFileCard.tsx b/src/features/authFiles/components/AuthFileCard.tsx
+index fba1156..bc957ed 100644
+--- a/src/features/authFiles/components/AuthFileCard.tsx
++++ b/src/features/authFiles/components/AuthFileCard.tsx
+@@ -36,6 +36,8 @@ import {
+ import { deriveAuthFileIdentity } from '@/features/authFiles/identity';
+ import type { AuthFileStatusBarData } from '@/features/authFiles/hooks/useAuthFilesStatusBarCache';
+ import { AuthFileQuotaSection } from '@/features/authFiles/components/AuthFileQuotaSection';
++import { UnregisteredFeatureNote } from '@/features/gateway/UnregisteredFeatureNote';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
+ import styles from './AuthFileCard.module.scss';
+ 
+ export type AuthFileCardProps = {
+@@ -286,7 +288,18 @@ export function AuthFileCard(props: AuthFileCardProps) {
+       </div>
+ 
+       {showQuotaLayout && quotaType && (
+-        <AuthFileQuotaSection file={file} quotaType={quotaType} disableControls={disableControls} />
++        // Quota reads through the unregistered /api-call proxy in this
++        // deployment; show the read-only note instead of an interactive
++        // quota section (no button, form, or handler).
++        TRUSTED_GATEWAY_MODE ? (
++          <UnregisteredFeatureNote />
++        ) : (
++          <AuthFileQuotaSection
++            file={file}
++            quotaType={quotaType}
++            disableControls={disableControls}
++          />
++        )
+       )}
+ 
+       <footer className={styles.actions}>
+@@ -305,43 +318,56 @@ export function AuthFileCard(props: AuthFileCardProps) {
+           )}
+           {!isRuntimeOnly && (
+             <div className={styles.utilityActions}>
+-              {showManualRefreshButton && (
+-                <Button
+-                  variant="secondary"
+-                  size="sm"
+-                  onClick={() => onManualRefresh(file)}
+-                  className={styles.iconButton}
+-                  title={t('auth_files.manual_refresh_button')}
+-                  disabled={
+-                    disableControls ||
+-                    file.disabled ||
+-                    statusUpdating[file.name] === true ||
+-                    isManualRefreshing
+-                  }
+-                >
+-                  {isManualRefreshing ? <LoadingSpinner size={14} /> : <IconRefreshCw size={15} />}
+-                </Button>
++              {TRUSTED_GATEWAY_MODE ? (
++                // Upload/download/secret-view/prefix-proxy have no registered
++                // handler in this deployment; show one read-only note and no
++                // actionable control for them.
++                <UnregisteredFeatureNote />
++              ) : (
++                <>
++                  {showManualRefreshButton && (
++                    <Button
++                      variant="secondary"
++                      size="sm"
++                      onClick={() => onManualRefresh(file)}
++                      className={styles.iconButton}
++                      title={t('auth_files.manual_refresh_button')}
++                      disabled={
++                        disableControls ||
++                        file.disabled ||
++                        statusUpdating[file.name] === true ||
++                        isManualRefreshing
++                      }
++                    >
++                      {isManualRefreshing ? (
++                        <LoadingSpinner size={14} />
++                      ) : (
++                        <IconRefreshCw size={15} />
++                      )}
++                    </Button>
++                  )}
++                  <Button
++                    variant="secondary"
++                    size="sm"
++                    onClick={() => onDownload(file.name)}
++                    className={styles.iconButton}
++                    title={t('auth_files.download_button')}
++                    disabled={disableControls}
++                  >
++                    <IconDownload size={15} />
++                  </Button>
++                  <Button
++                    variant="secondary"
++                    size="sm"
++                    onClick={() => onOpenPrefixProxyEditor(file)}
++                    className={styles.iconButton}
++                    title={t('auth_files.prefix_proxy_button')}
++                    disabled={disableControls || isManualRefreshing}
++                  >
++                    <IconSettings size={15} />
++                  </Button>
++                </>
+               )}
+-              <Button
+-                variant="secondary"
+-                size="sm"
+-                onClick={() => onDownload(file.name)}
+-                className={styles.iconButton}
+-                title={t('auth_files.download_button')}
+-                disabled={disableControls}
+-              >
+-                <IconDownload size={15} />
+-              </Button>
+-              <Button
+-                variant="secondary"
+-                size="sm"
+-                onClick={() => onOpenPrefixProxyEditor(file)}
+-                className={styles.iconButton}
+-                title={t('auth_files.prefix_proxy_button')}
+-                disabled={disableControls || isManualRefreshing}
+-              >
+-                <IconSettings size={15} />
+-              </Button>
+               <Button
+                 variant="danger"
+                 size="sm"
+diff --git a/src/features/authFiles/components/BatchActionBar.tsx b/src/features/authFiles/components/BatchActionBar.tsx
+index 3132d59..f2e34f8 100644
+--- a/src/features/authFiles/components/BatchActionBar.tsx
++++ b/src/features/authFiles/components/BatchActionBar.tsx
+@@ -5,6 +5,8 @@ import { animate } from 'motion/mini';
+ import { Button } from '@/components/ui/Button';
+ import { prefersReducedMotion } from '@/hooks/motion';
+ import { useActionBarHeightVar } from '@/hooks/useActionBarHeightVar';
++import { UnregisteredFeatureNote } from '@/features/gateway/UnregisteredFeatureNote';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
+ import styles from './BatchActionBar.module.scss';
+ 
+ const easePower3Out = (progress: number) => 1 - (1 - progress) ** 4;
+@@ -183,14 +185,18 @@ export function BatchActionBar(props: BatchActionBarProps) {
+           </Button>
+         </div>
+         <div className={styles.right}>
+-          <Button
+-            variant="secondary"
+-            size="sm"
+-            onClick={onDownload}
+-            disabled={disableControls || selectionCount === 0}
+-          >
+-            {t('auth_files.batch_download')}
+-          </Button>
++          {TRUSTED_GATEWAY_MODE ? (
++            <UnregisteredFeatureNote />
++          ) : (
++            <Button
++              variant="secondary"
++              size="sm"
++              onClick={onDownload}
++              disabled={disableControls || selectionCount === 0}
++            >
++              {t('auth_files.batch_download')}
++            </Button>
++          )}
+           <Button size="sm" onClick={onEnable} disabled={batchStatusDisabled}>
+             {t('auth_files.batch_enable')}
+           </Button>
+diff --git a/src/features/authFiles/components/VaultHeader.tsx b/src/features/authFiles/components/VaultHeader.tsx
+index f634184..a8a92fe 100644
+--- a/src/features/authFiles/components/VaultHeader.tsx
++++ b/src/features/authFiles/components/VaultHeader.tsx
+@@ -1,6 +1,8 @@
+ import { useTranslation } from 'react-i18next';
+ import { LoadingSpinner } from '@/components/ui/LoadingSpinner';
+ import { IconRefreshCw, IconUpload } from '@/components/ui/icons';
++import { UnregisteredFeatureNote } from '@/features/gateway/UnregisteredFeatureNote';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
+ import { useRevealGroup } from '@/hooks/motion';
+ import styles from './VaultHeader.module.scss';
+ 
+@@ -73,15 +75,19 @@ export function VaultHeader(props: VaultHeaderProps) {
+           <IconRefreshCw size={14} className={refreshing ? styles.spinning : undefined} />
+           {t('common.refresh')}
+         </button>
+-        <button
+-          type="button"
+-          className={styles.primaryAction}
+-          onClick={onUpload}
+-          disabled={disableControls || uploading}
+-        >
+-          {uploading ? <LoadingSpinner size={14} /> : <IconUpload size={15} />}
+-          {t('auth_files.upload_button')}
+-        </button>
++        {TRUSTED_GATEWAY_MODE ? (
++          <UnregisteredFeatureNote />
++        ) : (
++          <button
++            type="button"
++            className={styles.primaryAction}
++            onClick={onUpload}
++            disabled={disableControls || uploading}
++          >
++            {uploading ? <LoadingSpinner size={14} /> : <IconUpload size={15} />}
++            {t('auth_files.upload_button')}
++          </button>
++        )}
+       </div>
+     </header>
+   );
+diff --git a/src/features/gateway/GatewayStateView.module.scss b/src/features/gateway/GatewayStateView.module.scss
+new file mode 100644
+index 0000000..da539a9
+--- /dev/null
++++ b/src/features/gateway/GatewayStateView.module.scss
+@@ -0,0 +1,69 @@
++@use '../../styles/variables' as *;
++
++.state {
++  display: flex;
++  flex-direction: column;
++  align-items: center;
++  justify-content: center;
++  gap: $spacing-sm;
++  min-height: 320px;
++  height: 100%;
++  padding: $spacing-lg $spacing-md;
++  text-align: center;
++}
++
++.icon {
++  display: flex;
++  align-items: center;
++  justify-content: center;
++  width: 56px;
++  height: 56px;
++  border-radius: $radius-full;
++  margin-bottom: $spacing-sm;
++}
++
++.iconForbidden {
++  color: var(--error-color);
++  background: var(--warning-bg);
++  border: 1px solid var(--warning-border);
++}
++
++.iconUnavailable {
++  color: var(--text-secondary);
++  background: var(--bg-secondary);
++  border: 1px solid var(--border-color);
++}
++
++.title {
++  margin: 0;
++  font-size: 20px;
++  font-weight: 600;
++  color: var(--text-primary);
++  max-width: 100%;
++
++  &:focus {
++    outline: none;
++  }
++
++  &:focus-visible {
++    outline: 2px solid var(--primary-color);
++    outline-offset: 4px;
++    border-radius: $radius-sm;
++  }
++}
++
++.desc {
++  margin: 0;
++  font-size: 14px;
++  line-height: 1.6;
++  color: var(--text-secondary);
++  max-width: 420px;
++}
++
++.actions {
++  margin-top: $spacing-md;
++  display: flex;
++  flex-wrap: wrap;
++  justify-content: center;
++  gap: $spacing-md;
++}
+diff --git a/src/features/gateway/GatewayStateView.tsx b/src/features/gateway/GatewayStateView.tsx
+new file mode 100644
+index 0000000..4aa73e9
+--- /dev/null
++++ b/src/features/gateway/GatewayStateView.tsx
+@@ -0,0 +1,58 @@
++import { useEffect, useRef } from 'react';
++import { useTranslation } from 'react-i18next';
++import { Button } from '@/components/ui/Button';
++import { IconAlertTriangle, IconShield } from '@/components/ui/icons';
++import type { GatewayDenial } from '@/stores/useGatewayStateStore';
++import styles from './GatewayStateView.module.scss';
++
++interface GatewayStateViewProps {
++  variant: GatewayDenial;
++}
++
++/**
++ * Full-area gateway state for the trusted-deployment console.
++ *
++ * - forbidden (403): the policy denied access. No retry affordance; the user
++ *   is directed to an administrator.
++ * - unavailable (503): the authorization authority could not be reached. A
++ *   single manual, idempotent full-page retry is offered; never auto-polls.
++ *
++ * Renders static, non-sensitive copy only — no PDP reasons, evidence, grant
++ * ids, epochs, tokens, or internal hosts.
++ */
++export function GatewayStateView({ variant }: GatewayStateViewProps) {
++  const { t } = useTranslation();
++  const headingRef = useRef<HTMLHeadingElement>(null);
++
++  // Focus the heading on mount so screen readers announce the state exactly
++  // once; no live region is attached to static content.
++  useEffect(() => {
++    headingRef.current?.focus();
++  }, []);
++
++  const isForbidden = variant === 'forbidden';
++
++  return (
++    <div className={styles.state}>
++      <div
++        className={`${styles.icon} ${isForbidden ? styles.iconForbidden : styles.iconUnavailable}`}
++        aria-hidden="true"
++      >
++        {isForbidden ? <IconShield size={28} /> : <IconAlertTriangle size={28} />}
++      </div>
++      <h1 ref={headingRef} tabIndex={-1} className={styles.title}>
++        {isForbidden ? t('gateway.forbidden_title') : t('gateway.unavailable_title')}
++      </h1>
++      <p className={styles.desc}>
++        {isForbidden ? t('gateway.forbidden_desc') : t('gateway.unavailable_desc')}
++      </p>
++      {!isForbidden && (
++        <div className={styles.actions}>
++          <Button size="sm" onClick={() => window.location.reload()}>
++            {t('gateway.retry')}
++          </Button>
++        </div>
++      )}
++    </div>
++  );
++}
+diff --git a/src/features/gateway/UnregisteredFeatureNote.module.scss b/src/features/gateway/UnregisteredFeatureNote.module.scss
+new file mode 100644
+index 0000000..eebb2cd
+--- /dev/null
++++ b/src/features/gateway/UnregisteredFeatureNote.module.scss
+@@ -0,0 +1,33 @@
++@use '../../styles/variables' as *;
++
++.note {
++  display: inline-flex;
++  flex-direction: column;
++  gap: 2px;
++  max-width: 100%;
++  color: var(--text-secondary);
++}
++
++.labelRow {
++  display: inline-flex;
++  align-items: center;
++  gap: 6px;
++  padding: 4px 10px;
++  border: 1px dashed var(--border-color);
++  border-radius: $radius-full;
++  background: var(--bg-secondary);
++  font-size: 12px;
++  line-height: 1.4;
++  white-space: nowrap;
++}
++
++.label {
++  overflow: hidden;
++  text-overflow: ellipsis;
++}
++
++.hint {
++  font-size: 12px;
++  line-height: 1.5;
++  color: var(--text-secondary);
++}
+diff --git a/src/features/gateway/UnregisteredFeatureNote.tsx b/src/features/gateway/UnregisteredFeatureNote.tsx
+new file mode 100644
+index 0000000..64c2fdf
+--- /dev/null
++++ b/src/features/gateway/UnregisteredFeatureNote.tsx
+@@ -0,0 +1,31 @@
++import { useTranslation } from 'react-i18next';
++import { IconInfo } from '@/components/ui/icons';
++import styles from './UnregisteredFeatureNote.module.scss';
++
++interface UnregisteredFeatureNoteProps {
++  /** Also render the one-line explanation under the label. */
++  showHint?: boolean;
++}
++
++/**
++ * Marks a function that has no registered handler in this deployment
++ * (e.g. account create, credential secret-view, audit read).
++ *
++ * This is deliberately NOT a button and carries no handler or form: there is
++ * nothing to submit and nothing to toggle. It is a read-only status note, so
++ * keyboard focus and activation affordances stay with real, registered
++ * functions.
++ */
++export function UnregisteredFeatureNote({ showHint = false }: UnregisteredFeatureNoteProps) {
++  const { t } = useTranslation();
++
++  return (
++    <span className={styles.note} role="note">
++      <span className={styles.labelRow}>
++        <IconInfo size={14} aria-hidden="true" />
++        <span className={styles.label}>{t('gateway.unregistered_label')}</span>
++      </span>
++      {showHint && <span className={styles.hint}>{t('gateway.unregistered_hint')}</span>}
++    </span>
++  );
++}
+diff --git a/src/i18n/locales/en.json b/src/i18n/locales/en.json
+index 7be3545..57249f2 100644
+--- a/src/i18n/locales/en.json
++++ b/src/i18n/locales/en.json
+@@ -92,6 +92,15 @@
+     "refresh_all": "Refresh All",
+     "logout": "Logout"
+   },
++  "gateway": {
++    "forbidden_title": "Access denied",
++    "forbidden_desc": "You don't have permission to use this function. Contact your administrator to request access.",
++    "unavailable_title": "Authorization temporarily unavailable",
++    "unavailable_desc": "Your access could not be verified right now. This is usually temporary. Wait a moment, then try again.",
++    "unregistered_label": "Not registered",
++    "unregistered_hint": "This function is not registered in this deployment.",
++    "retry": "Try again"
++  },
+   "connection": {
+     "status": "Connection Status:"
+   },
+diff --git a/src/i18n/locales/ru.json b/src/i18n/locales/ru.json
+index 28aaf7f..8257a15 100644
+--- a/src/i18n/locales/ru.json
++++ b/src/i18n/locales/ru.json
+@@ -92,6 +92,15 @@
+     "refresh_all": "Обновить всё",
+     "logout": "Выйти"
+   },
++  "gateway": {
++    "forbidden_title": "Доступ запрещён",
++    "forbidden_desc": "У вас нет разрешения на использование этой функции. Обратитесь к администратору, чтобы запросить доступ.",
++    "unavailable_title": "Служба авторизации временно недоступна",
++    "unavailable_desc": "Не удалось подтвердить ваш доступ. Обычно это временно. Подождите немного и повторите попытку.",
++    "unregistered_label": "Не зарегистрировано",
++    "unregistered_hint": "Эта функция не зарегистрирована в текущем развёртывании.",
++    "retry": "Повторить"
++  },
+   "connection": {
+     "status": "Статус подключения:"
+   },
+diff --git a/src/i18n/locales/zh-CN.json b/src/i18n/locales/zh-CN.json
+index 784cbdc..ded34c2 100644
+--- a/src/i18n/locales/zh-CN.json
++++ b/src/i18n/locales/zh-CN.json
+@@ -92,6 +92,15 @@
+     "refresh_all": "刷新全部",
+     "logout": "登出"
+   },
++  "gateway": {
++    "forbidden_title": "访问被拒绝",
++    "forbidden_desc": "您没有使用此功能的权限。如需访问，请联系管理员申请授权。",
++    "unavailable_title": "授权服务暂时不可用",
++    "unavailable_desc": "暂时无法验证您的访问权限。这通常是暂时性的，请稍等片刻后重试。",
++    "unregistered_label": "未注册",
++    "unregistered_hint": "此功能未在当前部署中注册。",
++    "retry": "重试"
++  },
+   "connection": {
+     "status": "连接状态:"
+   },
+diff --git a/src/i18n/locales/zh-TW.json b/src/i18n/locales/zh-TW.json
+index b2d0f8f..d6b458e 100644
+--- a/src/i18n/locales/zh-TW.json
++++ b/src/i18n/locales/zh-TW.json
+@@ -92,6 +92,15 @@
+     "refresh_all": "全部重新整理",
+     "logout": "登出"
+   },
++  "gateway": {
++    "forbidden_title": "存取被拒絕",
++    "forbidden_desc": "您沒有使用此功能的權限。如需存取，請聯絡管理員申請授權。",
++    "unavailable_title": "授權服務暫時無法使用",
++    "unavailable_desc": "暫時無法驗證您的存取權限。這通常是暫時性的，請稍候再試。",
++    "unregistered_label": "未註冊",
++    "unregistered_hint": "此功能未在目前部署中註冊。",
++    "retry": "重試"
++  },
+   "connection": {
+     "status": "連線狀態:"
+   },
+diff --git a/src/pages/LoginPage.tsx b/src/pages/LoginPage.tsx
+index 5c627db..2145074 100644
+--- a/src/pages/LoginPage.tsx
++++ b/src/pages/LoginPage.tsx
+@@ -10,6 +10,9 @@ import { useAuthStore, useLanguageStore, useNotificationStore } from '@/stores';
+ import { detectApiBaseFromLocation, normalizeApiBase } from '@/utils/connection';
+ import { LANGUAGE_LABEL_KEYS, LANGUAGE_ORDER } from '@/utils/constants';
+ import { isSupportedLanguage } from '@/utils/language';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
++import { useGatewayStateStore } from '@/stores/useGatewayStateStore';
++import { GatewayStateView } from '@/features/gateway/GatewayStateView';
+ import { INLINE_LOGO_JPEG } from '@/assets/logoInline';
+ import type { ApiError } from '@/types';
+ import styles from './LoginPage.module.scss';
+@@ -104,6 +107,7 @@ export function LoginPage() {
+   const [autoLoading, setAutoLoading] = useState(true);
+   const [autoLoginSuccess, setAutoLoginSuccess] = useState(false);
+   const [error, setError] = useState('');
++  const gatewayDenial = useGatewayStateStore((state) => state.denial);
+ 
+   const detectedBase = useMemo(() => detectApiBaseFromLocation(), []);
+   const languageOptions = useMemo(
+@@ -131,14 +135,21 @@ export function LoginPage() {
+         if (autoLoggedIn) {
+           setAutoLoginSuccess(true);
+           // 延迟跳转，让用户看到成功动画
+-          setTimeout(() => {
+-            const redirect = (location.state as RedirectState | null)?.from?.pathname || '/';
+-            navigate(redirect, { replace: true });
+-          }, 1500);
++          setTimeout(
++            () => {
++              const redirect = (location.state as RedirectState | null)?.from?.pathname || '/';
++              navigate(redirect, { replace: true });
++            },
++            TRUSTED_GATEWAY_MODE ? 0 : 1500
++          );
+         } else {
+-          setApiBase(storedBase || detectedBase);
+-          setManagementKey(storedKey || '');
+-          setRememberPassword(storedRememberPassword || Boolean(storedKey));
++          if (TRUSTED_GATEWAY_MODE) {
++            setError(t('login.error_server'));
++          } else {
++            setApiBase(storedBase || detectedBase);
++            setManagementKey(storedKey || '');
++            setRememberPassword(storedRememberPassword || Boolean(storedKey));
++          }
+         }
+       } finally {
+         // 自动登录成功时 showSplash 仍由 autoLoginSuccess 维持，可无条件结束 loading
+@@ -226,6 +237,22 @@ export function LoginPage() {
+               <div className={styles.splashLoaderBar} />
+             </div>
+           </div>
++        ) : TRUSTED_GATEWAY_MODE ? (
++          <div className={styles.formContent}>
++            <img src={INLINE_LOGO_JPEG} alt="Logo" className={styles.logo} />
++            <div className={styles.loginCard}>
++              {gatewayDenial ? (
++                <GatewayStateView variant={gatewayDenial} />
++              ) : (
++                <>
++                  <div className={styles.errorBox}>{error || t('login.error_server')}</div>
++                  <Button fullWidth onClick={() => window.location.reload()}>
++                    {t('common.refresh')}
++                  </Button>
++                </>
++              )}
++            </div>
++          </div>
+         ) : (
+           /* 登录表单 */
+           <div className={styles.formContent}>
+diff --git a/src/pages/OAuthPage.tsx b/src/pages/OAuthPage.tsx
+index 4f27843..51da641 100644
+--- a/src/pages/OAuthPage.tsx
++++ b/src/pages/OAuthPage.tsx
+@@ -12,6 +12,7 @@ import { copyToClipboard } from '@/utils/clipboard';
+ import { getErrorMessage, isRecord } from '@/utils/helpers';
+ import { notifyAuthFilesChanged } from '@/features/authFiles/authFilesEvents';
+ import { getPluginTitle, resolvePluginAssetURL } from '@/features/plugins/pluginResources';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
+ import type { PluginListEntry } from '@/types';
+ import styles from './OAuthPage.module.scss';
+ import iconCodex from '@/assets/icons/codex.svg';
+@@ -289,7 +290,9 @@ export function OAuthPage() {
+       }
+     };
+ 
+-    void loadPluginProviders();
++    if (!TRUSTED_GATEWAY_MODE) {
++      void loadPluginProviders();
++    }
+ 
+     return () => {
+       cancelled = true;
+@@ -729,7 +732,8 @@ export function OAuthPage() {
+         </section>
+ 
+         {/* Vertex JSON 登录 */}
+-        <section className={styles.providerSection}>
++        {!TRUSTED_GATEWAY_MODE && (
++          <section className={styles.providerSection}>
+           <h2 className={styles.sectionTitle}>{t('auth_login.other_login_methods')}</h2>
+           <Card
+             title={
+@@ -821,7 +825,8 @@ export function OAuthPage() {
+               )}
+             </div>
+           </Card>
+-        </section>
++          </section>
++        )}
+       </div>
+     </div>
+   );
+diff --git a/src/router/MainRoutes.tsx b/src/router/MainRoutes.tsx
+index 448b555..9ad2986 100644
+--- a/src/router/MainRoutes.tsx
++++ b/src/router/MainRoutes.tsx
+@@ -13,9 +13,23 @@ import { ConfigPage } from '@/pages/ConfigPage';
+ import { LogsPage } from '@/pages/LogsPage';
+ import { SystemPage } from '@/pages/SystemPage';
+ import { useAuthStore } from '@/stores';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
+ 
+-const createMainRoutes = (supportsPlugin: boolean) => [
+-  { path: '/', element: <DashboardPage /> },
++const trustedGatewayRoutes = [
++  { path: '/', element: <Navigate to="/oauth" replace /> },
++  { path: '/dashboard', element: <Navigate to="/oauth" replace /> },
++  { path: '/auth-files', element: <AuthFilesPage /> },
++  { path: '/auth-files/oauth-excluded', element: <AuthFilesOAuthExcludedEditPage /> },
++  { path: '/auth-files/oauth-model-alias', element: <AuthFilesOAuthModelAliasEditPage /> },
++  { path: '/oauth', element: <OAuthPage /> },
++  { path: '*', element: <Navigate to="/oauth" replace /> },
++];
++
++const createMainRoutes = (supportsPlugin: boolean) =>
++  TRUSTED_GATEWAY_MODE
++    ? trustedGatewayRoutes
++    : [
++        { path: '/', element: <DashboardPage /> },
+   { path: '/dashboard', element: <DashboardPage /> },
+   { path: '/settings', element: <Navigate to="/config" replace /> },
+   { path: '/api-keys', element: <Navigate to="/config" replace /> },
+@@ -43,8 +57,8 @@ const createMainRoutes = (supportsPlugin: boolean) => [
+   { path: '/config', element: <ConfigPage /> },
+   { path: '/logs', element: <LogsPage /> },
+   { path: '/system', element: <SystemPage /> },
+-  { path: '*', element: <Navigate to="/" replace /> },
+-];
++        { path: '*', element: <Navigate to="/" replace /> },
++      ];
+ 
+ export function MainRoutes({ location }: { location?: Location }) {
+   const supportsPlugin = useAuthStore((state) => state.supportsPlugin);
+diff --git a/src/services/api/apiCall.ts b/src/services/api/apiCall.ts
+index 116bd9c..1b11ae6 100644
+--- a/src/services/api/apiCall.ts
++++ b/src/services/api/apiCall.ts
+@@ -5,6 +5,7 @@
+ import type { AxiosRequestConfig } from 'axios';
+ import { apiClient } from './client';
+ import { isRecord } from '@/utils/helpers';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
+ 
+ export interface ApiCallRequest {
+   authIndex?: string;
+@@ -77,6 +78,13 @@ export const getApiCallErrorMessage = (result: ApiCallResult): string => {
+ 
+ export const apiCallApi = {
+   request: async (payload: ApiCallRequest, config?: AxiosRequestConfig): Promise<ApiCallResult> => {
++    if (TRUSTED_GATEWAY_MODE) {
++      // /api-call is not registered in the trusted-gateway allowlist, so this
++      // generic proxy must never leave the browser in this build. Quota and
++      // discovery surfaces that rely on it are replaced or unreachable; this
++      // guard is the deterministic backstop.
++      throw new Error('api-call is not registered in this deployment');
++    }
+     const response = await apiClient.post<Record<string, unknown>>('/api-call', payload, config);
+     const statusCode = Number(response?.status_code ?? 0);
+     const header = (response?.header ?? {}) as Record<string, string[]>;
+diff --git a/src/services/api/client.ts b/src/services/api/client.ts
+index 376214f..45959ca 100644
+--- a/src/services/api/client.ts
++++ b/src/services/api/client.ts
+@@ -14,6 +14,8 @@ import {
+   VERSION_HEADER_KEYS,
+ } from '@/utils/constants';
+ import { computeApiUrl } from '@/utils/connection';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
++import { useGatewayStateStore } from '@/stores/useGatewayStateStore';
+ import { parseApiErrorResponse } from './apiError';
+ 
+ class ApiClient {
+@@ -120,6 +122,11 @@ class ApiClient {
+     // 响应拦截器
+     this.instance.interceptors.response.use(
+       (response) => {
++        if (TRUSTED_GATEWAY_MODE) {
++          // Any successful management response proves the authorization path
++          // is healthy again, so a previously shown denial state can clear.
++          useGatewayStateStore.getState().clear();
++        }
+         const headers = response.headers as Record<string, string | undefined>;
+         const cpaVersion = this.readHeader(headers, CPA_VERSION_HEADER_KEYS);
+         const cpaBuildDate = this.readHeader(headers, CPA_BUILD_DATE_HEADER_KEYS);
+@@ -169,6 +176,12 @@ class ApiClient {
+         window.dispatchEvent(new Event('unauthorized'));
+       }
+ 
++      if (TRUSTED_GATEWAY_MODE) {
++        // The sidecar answers 403 (policy deny) / 503 (authority
++        // unavailable); reflect that server status as a distinct UI state.
++        useGatewayStateStore.getState().showForStatus(apiError.status);
++      }
++
+       return apiError;
+     }
+ 
+diff --git a/src/services/api/oauth.ts b/src/services/api/oauth.ts
+index 4c253fe..a15c24a 100644
+--- a/src/services/api/oauth.ts
++++ b/src/services/api/oauth.ts
+@@ -7,6 +7,7 @@ import {
+   isManagementOAuthProviderKey,
+   normalizeManagementOAuthProviderKey,
+ } from '@/utils/providerKeys';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
+ 
+ export type BuiltInOAuthProvider = 'codex' | 'anthropic' | 'antigravity' | 'kimi' | 'xai';
+ 
+@@ -36,6 +37,15 @@ export const oauthApi = {
+     if (WEBUI_SUPPORTED.has(providerKey)) {
+       params.is_webui = true;
+     }
++    if (TRUSTED_GATEWAY_MODE) {
++      // The gateway allowlist only registers browser POST for the auth-url
++      // adapter; the sidecar turns it back into the raw upstream GET. It
++      // forwards the query string and drops the body, so parameters stay in
++      // the query and the response keeps the same { url, state } shape.
++      return apiClient.post<OAuthStartResponse>(`/${providerKey}-auth-url`, undefined, {
++        params: Object.keys(params).length ? params : undefined,
++      });
++    }
+     return apiClient.get<OAuthStartResponse>(`/${providerKey}-auth-url`, {
+       params: Object.keys(params).length ? params : undefined,
+     });
+diff --git a/src/stores/useAuthStore.ts b/src/stores/useAuthStore.ts
+index f53b75e..1bb471b 100644
+--- a/src/stores/useAuthStore.ts
++++ b/src/stores/useAuthStore.ts
+@@ -9,10 +9,12 @@ import type { AuthState, LoginCredentials, ConnectionStatus } from '@/types';
+ import { STORAGE_KEY_AUTH } from '@/utils/constants';
+ import { obfuscatedStorage } from '@/services/storage/secureStorage';
+ import { apiClient } from '@/services/api/client';
++import { authFilesApi } from '@/services/api/authFiles';
+ import { useConfigStore } from './useConfigStore';
+ import { useModelsStore } from './useModelsStore';
+ import { useQuotaStore } from './useQuotaStore';
+ import { detectApiBaseFromLocation, normalizeApiBase } from '@/utils/connection';
++import { TRUSTED_GATEWAY_MODE } from '@/utils/trustedGateway';
+ 
+ interface AuthStoreState extends AuthState {
+   connectionStatus: ConnectionStatus;
+@@ -28,6 +30,12 @@ interface AuthStoreState extends AuthState {
+ 
+ let restoreSessionPromise: Promise<boolean> | null = null;
+ 
++const disabledStorage = {
++  getItem: () => null,
++  setItem: () => undefined,
++  removeItem: () => undefined,
++};
++
+ export const useAuthStore = create<AuthStoreState>()(
+   persist(
+     (set, get) => ({
+@@ -46,6 +54,40 @@ export const useAuthStore = create<AuthStoreState>()(
+         if (restoreSessionPromise) return restoreSessionPromise;
+ 
+         restoreSessionPromise = (async () => {
++          if (TRUSTED_GATEWAY_MODE) {
++            [STORAGE_KEY_AUTH, 'isLoggedIn', 'apiBase', 'apiUrl', 'managementKey'].forEach((key) =>
++              localStorage.removeItem(key)
++            );
++            const resolvedBase = normalizeApiBase(detectApiBaseFromLocation());
++            set({
++              apiBase: resolvedBase,
++              managementKey: '',
++              rememberPassword: false,
++              connectionStatus: 'connecting',
++            });
++            apiClient.setConfig({ apiBase: resolvedBase, managementKey: '' });
++
++            try {
++              await authFilesApi.list();
++              set({
++                isAuthenticated: true,
++                connectionStatus: 'connected',
++                serverVersion: null,
++                serverBuildDate: null,
++                supportsPlugin: false,
++              });
++              return true;
++            } catch (error) {
++              console.warn('Trusted gateway bootstrap failed:', error);
++              set({
++                isAuthenticated: false,
++                connectionStatus: 'error',
++                supportsPlugin: false,
++              });
++              return false;
++            }
++          }
++
+           obfuscatedStorage.migratePlaintextKeys(['apiBase', 'apiUrl', 'managementKey']);
+ 
+           const wasLoggedIn = localStorage.getItem('isLoggedIn') === 'true';
+@@ -155,7 +197,7 @@ export const useAuthStore = create<AuthStoreState>()(
+       checkAuth: async () => {
+         const { managementKey, apiBase } = get();
+ 
+-        if (!managementKey || !apiBase) {
++        if (!apiBase || (!TRUSTED_GATEWAY_MODE && !managementKey)) {
+           return false;
+         }
+ 
+@@ -165,7 +207,11 @@ export const useAuthStore = create<AuthStoreState>()(
+           set({ supportsPlugin: false });
+ 
+           // 验证连接
+-          await useConfigStore.getState().fetchConfig();
++          if (TRUSTED_GATEWAY_MODE) {
++            await authFilesApi.list();
++          } else {
++            await useConfigStore.getState().fetchConfig();
++          }
+ 
+           set({
+             isAuthenticated: true,
+@@ -197,18 +243,22 @@ export const useAuthStore = create<AuthStoreState>()(
+     }),
+     {
+       name: STORAGE_KEY_AUTH,
+-      storage: createJSONStorage(() => ({
+-        getItem: (name) => {
+-          const data = obfuscatedStorage.getItem<AuthStoreState>(name);
+-          return data ? JSON.stringify(data) : null;
+-        },
+-        setItem: (name, value) => {
+-          obfuscatedStorage.setItem(name, JSON.parse(value));
+-        },
+-        removeItem: (name) => {
+-          obfuscatedStorage.removeItem(name);
+-        },
+-      })),
++      storage: createJSONStorage(() =>
++        TRUSTED_GATEWAY_MODE
++          ? disabledStorage
++          : {
++              getItem: (name) => {
++                const data = obfuscatedStorage.getItem<AuthStoreState>(name);
++                return data ? JSON.stringify(data) : null;
++              },
++              setItem: (name, value) => {
++                obfuscatedStorage.setItem(name, JSON.parse(value));
++              },
++              removeItem: (name) => {
++                obfuscatedStorage.removeItem(name);
++              },
++            }
++      ),
+       partialize: (state) => ({
+         apiBase: state.apiBase,
+         ...(state.rememberPassword ? { managementKey: state.managementKey } : {}),
+diff --git a/src/stores/useGatewayStateStore.ts b/src/stores/useGatewayStateStore.ts
+new file mode 100644
+index 0000000..923170d
+--- /dev/null
++++ b/src/stores/useGatewayStateStore.ts
+@@ -0,0 +1,29 @@
++import { create } from 'zustand';
++
++/**
++ * Trusted-gateway denial state (presentation only).
++ *
++ * The sidecar is the security boundary; it answers management requests with
++ * 403 (policy deny) or 503 (authorization authority unavailable). This store
++ * only reflects those server statuses so the UI can render the matching
++ * distinct state. It never derives permissions on its own.
++ */
++export type GatewayDenial = 'forbidden' | 'unavailable';
++
++interface GatewayStateStore {
++  denial: GatewayDenial | null;
++  showForStatus: (status: number | undefined) => void;
++  clear: () => void;
++}
++
++export const useGatewayStateStore = create<GatewayStateStore>()((set) => ({
++  denial: null,
++  showForStatus: (status) => {
++    if (status === 403) {
++      set({ denial: 'forbidden' });
++    } else if (status === 503) {
++      set({ denial: 'unavailable' });
++    }
++  },
++  clear: () => set({ denial: null }),
++}));
+diff --git a/src/utils/trustedGateway.ts b/src/utils/trustedGateway.ts
+new file mode 100644
+index 0000000..ec833d3
+--- /dev/null
++++ b/src/utils/trustedGateway.ts
+@@ -0,0 +1 @@
++export const TRUSTED_GATEWAY_MODE = import.meta.env.VITE_W33D_TRUSTED_GATEWAY === 'true';
+diff --git a/tests/apiCallTrustedGateway.test.ts b/tests/apiCallTrustedGateway.test.ts
+new file mode 100644
+index 0000000..833af82
+--- /dev/null
++++ b/tests/apiCallTrustedGateway.test.ts
+@@ -0,0 +1,45 @@
++/**
++ * /api-call is not registered in the trusted-gateway allowlist (the sidecar
++ * default-denies it), so a trusted build must never emit the request at all.
++ * Quota and discovery surfaces that rely on the generic proxy are replaced or
++ * unreachable in trusted mode; this guard test proves the backstop rejects
++ * before any network call.
++ */
++
++import { afterEach, beforeAll, describe, expect, mock, spyOn, test } from 'bun:test';
++import { apiClient } from '@/services/api/client';
++
++mock.module('@/utils/trustedGateway', () => ({ TRUSTED_GATEWAY_MODE: true }));
++
++let apiCallApi: (typeof import('@/services/api/apiCall'))['apiCallApi'];
++let postSpy: ReturnType<typeof spyOn> | undefined;
++
++beforeAll(async () => {
++  ({ apiCallApi } = await import('@/services/api/apiCall'));
++});
++
++afterEach(() => {
++  postSpy?.mockRestore();
++  postSpy = undefined;
++});
++
++describe('apiCallApi.request trusted-gateway guard', () => {
++  test('rejects without touching the network', async () => {
++    postSpy = spyOn(apiClient, 'post').mockResolvedValue(undefined);
++
++    await expect(apiCallApi.request({ method: 'GET', url: 'https://example.com' })).rejects.toThrow(
++      'api-call is not registered in this deployment'
++    );
++    expect(postSpy).not.toHaveBeenCalled();
++  });
++
++  test('rejects every payload shape without a request', async () => {
++    postSpy = spyOn(apiClient, 'post').mockResolvedValue(undefined);
++
++    await expect(
++      apiCallApi.request({ authIndex: '0', method: 'POST', url: 'https://x', data: '{}' })
++    ).rejects.toThrow('not registered');
++
++    expect(postSpy).not.toHaveBeenCalled();
++  });
++});
+diff --git a/tests/apiCallUpstream.test.ts b/tests/apiCallUpstream.test.ts
+new file mode 100644
+index 0000000..254e25a
+--- /dev/null
++++ b/tests/apiCallUpstream.test.ts
+@@ -0,0 +1,44 @@
++/**
++ * Upstream (non trusted-gateway) builds keep the generic /api-call proxy as
++ * is. The trusted-gateway guard is covered by apiCallTrustedGateway.test.ts;
++ * this file pins the unchanged pass-through and response normalization.
++ */
++
++import { afterEach, beforeAll, describe, expect, mock, spyOn, test } from 'bun:test';
++import { apiClient } from '@/services/api/client';
++
++mock.module('@/utils/trustedGateway', () => ({ TRUSTED_GATEWAY_MODE: false }));
++
++let apiCallApi: (typeof import('@/services/api/apiCall'))['apiCallApi'];
++let postSpy: ReturnType<typeof spyOn> | undefined;
++
++beforeAll(async () => {
++  ({ apiCallApi } = await import('@/services/api/apiCall'));
++});
++
++afterEach(() => {
++  postSpy?.mockRestore();
++  postSpy = undefined;
++});
++
++describe('apiCallApi.request upstream pass-through', () => {
++  test('posts the payload to /api-call and normalizes the response', async () => {
++    const payload = { authIndex: '0', method: 'GET', url: 'https://example.com/usage' };
++    postSpy = spyOn(apiClient, 'post').mockResolvedValue({
++      status_code: 200,
++      header: { 'x-request-id': ['r1'] },
++      body: '{"ok":true}',
++    });
++
++    const result = await apiCallApi.request(payload);
++
++    expect(postSpy).toHaveBeenCalledTimes(1);
++    expect(postSpy).toHaveBeenCalledWith('/api-call', payload, undefined);
++    expect(result).toEqual({
++      statusCode: 200,
++      header: { 'x-request-id': ['r1'] },
++      bodyText: '{"ok":true}',
++      body: { ok: true },
++    });
++  });
++});
+diff --git a/tests/oauthStartAuthTrustedGateway.test.ts b/tests/oauthStartAuthTrustedGateway.test.ts
+new file mode 100644
+index 0000000..ff44138
+--- /dev/null
++++ b/tests/oauthStartAuthTrustedGateway.test.ts
+@@ -0,0 +1,77 @@
++/**
++ * Trusted-gateway builds must not send the raw management GET for OAuth start:
++ * the gateway allowlist only registers browser POST for the auth-url adapter
++ * and the sidecar rewrites it to the upstream GET, forwarding the query string
++ * and dropping the body. These tests pin that the browser sends POST with the
++ * parameters in the query, never GET, and that the Connect flow still receives
++ * the same { url, state } response structure.
++ */
++
++import { afterEach, beforeAll, describe, expect, mock, spyOn, test } from 'bun:test';
++import { apiClient } from '@/services/api/client';
++
++mock.module('@/utils/trustedGateway', () => ({ TRUSTED_GATEWAY_MODE: true }));
++
++let oauthApi: (typeof import('@/services/api/oauth'))['oauthApi'];
++let getSpy: ReturnType<typeof spyOn> | undefined;
++let postSpy: ReturnType<typeof spyOn> | undefined;
++
++beforeAll(async () => {
++  ({ oauthApi } = await import('@/services/api/oauth'));
++});
++
++afterEach(() => {
++  getSpy?.mockRestore();
++  postSpy?.mockRestore();
++  getSpy = undefined;
++  postSpy = undefined;
++});
++
++describe('oauthApi.startAuth trusted-gateway wire', () => {
++  test('sends POST with the webui flag in the query and never sends GET', async () => {
++    const payload = { url: 'https://example.com/oauth', state: 'state-123' };
++    postSpy = spyOn(apiClient, 'post').mockResolvedValue(payload);
++    getSpy = spyOn(apiClient, 'get').mockResolvedValue(undefined);
++
++    const result = await oauthApi.startAuth('anthropic');
++
++    expect(postSpy).toHaveBeenCalledTimes(1);
++    expect(postSpy).toHaveBeenCalledWith('/anthropic-auth-url', undefined, {
++      params: { is_webui: true },
++    });
++    expect(getSpy).not.toHaveBeenCalled();
++    // The Connect flow consumes the same response structure as upstream.
++    expect(result).toBe(payload);
++    expect(result.url).toBe('https://example.com/oauth');
++    expect(result.state).toBe('state-123');
++  });
++
++  test('every built-in provider uses POST and none uses GET', async () => {
++    postSpy = spyOn(apiClient, 'post').mockResolvedValue({ url: 'https://x', state: 's' });
++    getSpy = spyOn(apiClient, 'get').mockResolvedValue(undefined);
++
++    for (const provider of ['codex', 'anthropic', 'antigravity', 'kimi', 'xai']) {
++      await oauthApi.startAuth(provider);
++    }
++
++    expect(postSpy).toHaveBeenCalledTimes(5);
++    expect(getSpy).not.toHaveBeenCalled();
++    for (const provider of ['codex', 'anthropic', 'antigravity', 'kimi', 'xai']) {
++      expect(postSpy).toHaveBeenCalledWith(
++        `/${provider}-auth-url`,
++        undefined,
++        expect.anything()
++      );
++    }
++  });
++
++  test('omits the query flag for providers without webui support', async () => {
++    postSpy = spyOn(apiClient, 'post').mockResolvedValue({ url: 'https://kimi.example', state: 's' });
++    getSpy = spyOn(apiClient, 'get').mockResolvedValue(undefined);
++
++    await oauthApi.startAuth('kimi');
++
++    expect(postSpy).toHaveBeenCalledWith('/kimi-auth-url', undefined, { params: undefined });
++    expect(getSpy).not.toHaveBeenCalled();
++  });
++});
+diff --git a/tests/oauthStartAuthUpstream.test.ts b/tests/oauthStartAuthUpstream.test.ts
+new file mode 100644
+index 0000000..6250256
+--- /dev/null
++++ b/tests/oauthStartAuthUpstream.test.ts
+@@ -0,0 +1,52 @@
++/**
++ * Upstream (non trusted-gateway) builds must keep calling the raw management
++ * GET for OAuth start. The trusted-gateway POST adapter is covered by
++ * oauthStartAuthTrustedGateway.test.ts; this file pins the unchanged wire.
++ */
++
++import { afterEach, beforeAll, describe, expect, mock, spyOn, test } from 'bun:test';
++import { apiClient } from '@/services/api/client';
++
++mock.module('@/utils/trustedGateway', () => ({ TRUSTED_GATEWAY_MODE: false }));
++
++let oauthApi: (typeof import('@/services/api/oauth'))['oauthApi'];
++let getSpy: ReturnType<typeof spyOn> | undefined;
++let postSpy: ReturnType<typeof spyOn> | undefined;
++
++beforeAll(async () => {
++  ({ oauthApi } = await import('@/services/api/oauth'));
++});
++
++afterEach(() => {
++  getSpy?.mockRestore();
++  postSpy?.mockRestore();
++  getSpy = undefined;
++  postSpy = undefined;
++});
++
++describe('oauthApi.startAuth upstream wire', () => {
++  test('requests the auth url with GET and the webui query flag', async () => {
++    const payload = { url: 'https://example.com/oauth', state: 'state-123' };
++    getSpy = spyOn(apiClient, 'get').mockResolvedValue(payload);
++    postSpy = spyOn(apiClient, 'post').mockResolvedValue(undefined);
++
++    const result = await oauthApi.startAuth('anthropic');
++
++    expect(getSpy).toHaveBeenCalledTimes(1);
++    expect(getSpy).toHaveBeenCalledWith('/anthropic-auth-url', {
++      params: { is_webui: true },
++    });
++    expect(postSpy).not.toHaveBeenCalled();
++    expect(result).toBe(payload);
++  });
++
++  test('omits the query flag for providers without webui support', async () => {
++    getSpy = spyOn(apiClient, 'get').mockResolvedValue({ url: 'https://kimi.example', state: 's' });
++    postSpy = spyOn(apiClient, 'post').mockResolvedValue(undefined);
++
++    await oauthApi.startAuth('kimi');
++
++    expect(getSpy).toHaveBeenCalledWith('/kimi-auth-url', { params: undefined });
++    expect(postSpy).not.toHaveBeenCalled();
++  });
++});

@@ -48,6 +48,8 @@ import {
   resolveChatUrl,
   type ChatPreset,
 } from '@/features/chat/lib/chat-links'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { normalizeHref } from '../lib/url-utils'
 import type { NavChatPresets } from '../types'
@@ -161,6 +163,9 @@ export function ChatPresetsItem({ item }: { item: NavChatPresets }) {
   const href = useLocation({ select: (location) => location.href })
   const [loadingPresetId, setLoadingPresetId] = useState<string | null>(null)
   const loadingPresetIdRef = useRef<string | null>(null)
+  // Key-embedding presets resolve the central chat surface (token read +
+  // reveal); without it the handler fails closed before any request fires.
+  const canUseChatKey = useSurfaceAllowed(SURFACE_REQUIREMENTS.chat)
 
   const visiblePresets = useMemo(
     () => chatPresets.filter((preset) => preset.type !== 'fluent'),
@@ -176,6 +181,12 @@ export function ChatPresetsItem({ item }: { item: NavChatPresets }) {
 
       if (needsKey && loadingPresetIdRef.current) {
         toast.info(t('Preparing your chat link, please try again in a moment.'))
+        return
+      }
+
+      if (needsKey && !canUseChatKey) {
+        // Denied/unavailable managed state: no list or reveal request fires.
+        toast.error(t('Your current access does not include this action.'))
         return
       }
 
@@ -215,7 +226,7 @@ export function ChatPresetsItem({ item }: { item: NavChatPresets }) {
       window.open(url, '_blank', 'noopener')
       setOpenMobile(false)
     },
-    [serverAddress, setOpenMobile, t]
+    [canUseChatKey, serverAddress, setOpenMobile, t]
   )
 
   const normalizedHref = normalizeHref(href)

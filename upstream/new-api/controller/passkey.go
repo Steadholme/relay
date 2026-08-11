@@ -214,7 +214,7 @@ func PasskeyRegisterFinish(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "Passkey 注册成功",
-		"data":    authRotationData(bundle),
+		"data":    authRotationData(c, bundle),
 	})
 }
 
@@ -251,7 +251,7 @@ func PasskeyDelete(c *gin.Context) {
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "Passkey 已解绑",
-		"data":    authRotationData(bundle),
+		"data":    authRotationData(c, bundle),
 	})
 }
 
@@ -447,8 +447,7 @@ func AdminResetPasskey(c *gin.Context) {
 		common.ApiError(c, err)
 		return
 	}
-	myRole := c.GetInt("role")
-	if !canManageTargetRole(myRole, user.Role) {
+	if !canManageTargetRole(c, user.Role) {
 		common.ApiErrorMsg(c, "no permission")
 		return
 	}

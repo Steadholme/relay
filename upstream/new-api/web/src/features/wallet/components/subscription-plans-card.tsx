@@ -45,6 +45,7 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { WriteActionGate } from '@/components/write-action-gate'
 import {
   getPublicPlans,
   getSelfSubscriptionFull,
@@ -56,7 +57,9 @@ import type {
   PlanRecord,
   UserSubscriptionRecord,
 } from '@/features/subscriptions/types'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { formatQuota } from '@/lib/format'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 
 import type { PaymentMethod, TopupInfo } from '../types'
@@ -115,6 +118,21 @@ export function SubscriptionPlansCard({
   const [purchaseOpen, setPurchaseOpen] = useState(false)
   const [selectedPlan, setSelectedPlan] = useState<PlanRecord | null>(null)
 
+  // Surface gates: the plan catalog, own subscription state, the billing
+  // preference write, and purchasing each carry their own capability.
+  const canReadPlans = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.wallet.queries.subscriptionPlans
+  )
+  const canReadSelf = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.wallet.queries.subscriptionSelf
+  )
+  const canWritePreference = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.wallet.actions.subscriptionSelfWrite
+  )
+  const canPurchase = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.wallet.actions.subscriptionPurchase
+  )
+
   const enableStripe = !!topupInfo?.enable_stripe_topup
   const enableCreem = !!topupInfo?.enable_creem_topup
   const enableWaffoPancake = !!topupInfo?.enable_waffo_pancake_topup
@@ -125,6 +143,10 @@ export function SubscriptionPlansCard({
   )
 
   const fetchPlans = useCallback(async () => {
+    if (!canReadPlans) {
+      setPlans([])
+      return
+    }
     try {
       const res = await getPublicPlans()
       if (res.success) {
@@ -133,9 +155,10 @@ export function SubscriptionPlansCard({
     } catch {
       setPlans([])
     }
-  }, [])
+  }, [canReadPlans])
 
   const fetchSelfSubscription = useCallback(async () => {
+    if (!canReadSelf) return
     try {
       const res = await getSelfSubscriptionFull()
       if (res.success && res.data) {
@@ -148,7 +171,7 @@ export function SubscriptionPlansCard({
     } catch {
       // ignore
     }
-  }, [])
+  }, [canReadSelf])
 
   useEffect(() => {
     const init = async () => {
@@ -303,79 +326,83 @@ export function SubscriptionPlansCard({
               </span>
             </div>
             <div className='flex w-full items-center gap-2 sm:w-auto'>
-              <Select
-                items={[
-                  {
-                    value: 'subscription_first',
-                    label: (
-                      <>
+              <WriteActionGate allowed={canWritePreference}>
+                <Select
+                  items={[
+                    {
+                      value: 'subscription_first',
+                      label: (
+                        <>
+                          {getBillingPreferenceLabel('subscription_first', t)}
+                          {disablePref ? ` (${t('No Active')})` : ''}
+                        </>
+                      ),
+                    },
+                    {
+                      value: 'wallet_first',
+                      label: getBillingPreferenceLabel('wallet_first', t),
+                    },
+                    {
+                      value: 'subscription_only',
+                      label: (
+                        <>
+                          {getBillingPreferenceLabel('subscription_only', t)}
+                          {disablePref ? ` (${t('No Active')})` : ''}
+                        </>
+                      ),
+                    },
+                    {
+                      value: 'wallet_only',
+                      label: getBillingPreferenceLabel('wallet_only', t),
+                    },
+                  ]}
+                  value={displayPref}
+                  onValueChange={(v) => v !== null && handlePreferenceChange(v)}
+                >
+                  <SelectTrigger className='h-8 flex-1 text-xs sm:w-[140px] sm:flex-none'>
+                    <SelectValue>
+                      {getBillingPreferenceLabel(displayPref, t)}
+                    </SelectValue>
+                  </SelectTrigger>
+                  <SelectContent alignItemWithTrigger={false}>
+                    <SelectGroup>
+                      <SelectItem
+                        value='subscription_first'
+                        disabled={disablePref}
+                      >
                         {getBillingPreferenceLabel('subscription_first', t)}
                         {disablePref ? ` (${t('No Active')})` : ''}
-                      </>
-                    ),
-                  },
-                  {
-                    value: 'wallet_first',
-                    label: getBillingPreferenceLabel('wallet_first', t),
-                  },
-                  {
-                    value: 'subscription_only',
-                    label: (
-                      <>
+                      </SelectItem>
+                      <SelectItem value='wallet_first'>
+                        {getBillingPreferenceLabel('wallet_first', t)}
+                      </SelectItem>
+                      <SelectItem
+                        value='subscription_only'
+                        disabled={disablePref}
+                      >
                         {getBillingPreferenceLabel('subscription_only', t)}
                         {disablePref ? ` (${t('No Active')})` : ''}
-                      </>
-                    ),
-                  },
-                  {
-                    value: 'wallet_only',
-                    label: getBillingPreferenceLabel('wallet_only', t),
-                  },
-                ]}
-                value={displayPref}
-                onValueChange={(v) => v !== null && handlePreferenceChange(v)}
-              >
-                <SelectTrigger className='h-8 flex-1 text-xs sm:w-[140px] sm:flex-none'>
-                  <SelectValue>
-                    {getBillingPreferenceLabel(displayPref, t)}
-                  </SelectValue>
-                </SelectTrigger>
-                <SelectContent alignItemWithTrigger={false}>
-                  <SelectGroup>
-                    <SelectItem
-                      value='subscription_first'
-                      disabled={disablePref}
-                    >
-                      {getBillingPreferenceLabel('subscription_first', t)}
-                      {disablePref ? ` (${t('No Active')})` : ''}
-                    </SelectItem>
-                    <SelectItem value='wallet_first'>
-                      {getBillingPreferenceLabel('wallet_first', t)}
-                    </SelectItem>
-                    <SelectItem
-                      value='subscription_only'
-                      disabled={disablePref}
-                    >
-                      {getBillingPreferenceLabel('subscription_only', t)}
-                      {disablePref ? ` (${t('No Active')})` : ''}
-                    </SelectItem>
-                    <SelectItem value='wallet_only'>
-                      {getBillingPreferenceLabel('wallet_only', t)}
-                    </SelectItem>
-                  </SelectGroup>
-                </SelectContent>
-              </Select>
-              <Button
-                variant='ghost'
-                size='icon'
-                className='h-8 w-8'
-                onClick={handleRefresh}
-                disabled={refreshing}
-              >
-                <RefreshCw
-                  className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
-                />
-              </Button>
+                      </SelectItem>
+                      <SelectItem value='wallet_only'>
+                        {getBillingPreferenceLabel('wallet_only', t)}
+                      </SelectItem>
+                    </SelectGroup>
+                  </SelectContent>
+                </Select>
+              </WriteActionGate>
+              {canReadSelf && (
+                <Button
+                  variant='ghost'
+                  size='icon'
+                  className='h-8 w-8'
+                  onClick={handleRefresh}
+                  disabled={refreshing}
+                >
+                  <RefreshCw
+                    className={`h-3.5 w-3.5 ${refreshing ? 'animate-spin' : ''}`}
+                  />
+                </Button>
+              )}
             </div>
           </div>
 
@@ -610,16 +637,18 @@ export function SubscriptionPlansCard({
                         </TooltipContent>
                       </Tooltip>
                     ) : (
-                      <Button
-                        variant='outline'
-                        className='w-full'
-                        onClick={() => {
-                          setSelectedPlan(p)
-                          setPurchaseOpen(true)
-                        }}
-                      >
-                        {t('Subscribe Now')}
-                      </Button>
+                      canPurchase && (
+                        <Button
+                          variant='outline'
+                          className='w-full'
+                          onClick={() => {
+                            setSelectedPlan(p)
+                            setPurchaseOpen(true)
+                          }}
+                        >
+                          {t('Subscribe Now')}
+                        </Button>
+                      )
                     )}
                   </CardContent>
                 </Card>

@@ -23,7 +23,9 @@ import { useTranslation } from 'react-i18next'
 
 import { DataTablePage, useDataTable } from '@/components/data-table'
 import { useMediaQuery } from '@/hooks'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { getModels, searchModels, getVendors } from '../api'
 import {
@@ -76,10 +78,15 @@ export function ModelsTable() {
     (columnFilters.find((f) => f.id === 'sync_official')?.value as string[]) ||
     []
 
-  // Fetch vendors for filter
+  // Fetch vendors for filter — gated on the vendor capability; without it the
+  // vendor filter simply has no options and the request never fires.
+  const canReadVendors = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.models.queries.vendors
+  )
   const { data: vendorsData } = useQuery({
     queryKey: vendorsQueryKeys.list(),
     queryFn: () => getVendors({ page_size: 1000 }),
+    enabled: canReadVendors,
   })
 
   const vendors = useMemo(

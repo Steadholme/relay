@@ -26,6 +26,8 @@ import { Dialog } from '@/components/dialog'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Separator } from '@/components/ui/separator'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { estimatePrice, extendDeployment, getDeployment } from '../../api'
 import { deploymentsQueryKeys } from '../../lib'
@@ -48,6 +50,18 @@ export function ExtendDeploymentDialog({
   const queryClient = useQueryClient()
   const [hours, setHours] = useState(1)
   const [isSubmitting, setIsSubmitting] = useState(false)
+  // Quote loading and the extension submit are separate billing capabilities:
+  // deployment.read still governs the details fetch, pricing.payment-quote the
+  // quote request, finance.payment-create the submit.
+  const canReadDeployment = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsDeployments
+  )
+  const canQuote = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsDeployments.actions.extendQuote
+  )
+  const canExtend = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsDeployments.actions.extendSubmit
+  )
 
   useEffect(() => {
     if (open) setHours(1)
@@ -56,7 +70,7 @@ export function ExtendDeploymentDialog({
   const { data: detailsRes, isLoading: isLoadingDetails } = useQuery({
     queryKey: ['deployment-details-for-extend', deploymentId],
     queryFn: () => (deploymentId ? getDeployment(deploymentId) : null),
-    enabled: open && deploymentId !== null,
+    enabled: open && canReadDeployment && deploymentId !== null,
   })
 
   const details = detailsRes?.data
@@ -108,7 +122,7 @@ export function ExtendDeploymentDialog({
             currency: 'usdc',
           })
         : null,
-    enabled: open && Boolean(priceParams) && hours > 0,
+    enabled: open && canQuote && Boolean(priceParams) && hours > 0,
   })
 
   const priceSummary = useMemo(() => {
@@ -130,9 +144,11 @@ export function ExtendDeploymentDialog({
     return `${String(total)} ${String(currency).toUpperCase()}`.trim()
   }, [priceRes])
 
-  const canSubmit = Boolean(deploymentId) && hours > 0 && !isSubmitting
+  const canSubmit =
+    canExtend && Boolean(deploymentId) && hours > 0 && !isSubmitting
 
   const onSubmit = async () => {
+    if (!canExtend) return
     if (!deploymentId) return
     const h = toInt(hours, 1)
     if (h <= 0) {

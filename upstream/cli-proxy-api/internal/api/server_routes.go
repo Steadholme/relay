@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"os"
 	"sort"
 	"strconv"
 	"strings"
@@ -141,9 +142,21 @@ func (s *Server) setupRoutes() {
 		})
 	})
 
-	// OAuth callback endpoints (reuse main server port)
-	// These endpoints receive provider redirects and persist
-	// the short-lived code/state for the waiting goroutine.
+	if !directOAuthCallbacksDisabled() {
+		s.registerDirectOAuthCallbackRoutes()
+	}
+
+	// Management routes are registered lazily by registerManagementRoutes when a secret is configured.
+}
+
+func directOAuthCallbacksDisabled() bool {
+	return strings.EqualFold(strings.TrimSpace(os.Getenv("CPA_DISABLE_DIRECT_OAUTH_CALLBACKS")), "true")
+}
+
+// registerDirectOAuthCallbackRoutes preserves the upstream single-user callback
+// listeners. W33D fleet deployments disable these routes and submit callbacks
+// through the authorization-enforced Management API instead.
+func (s *Server) registerDirectOAuthCallbackRoutes() {
 	s.engine.GET("/anthropic/callback", func(c *gin.Context) {
 		code := c.Query("code")
 		state := c.Query("state")
@@ -185,8 +198,6 @@ func (s *Server) setupRoutes() {
 		c.Header("Content-Type", "text/html; charset=utf-8")
 		c.String(http.StatusOK, oauthCallbackSuccessHTML)
 	})
-
-	// Management routes are registered lazily by registerManagementRoutes when a secret is configured.
 }
 
 func (s *Server) codexAlphaSearchModelRouterHost() handlers.PluginModelRouterHost {

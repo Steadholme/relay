@@ -24,8 +24,10 @@ import { useTranslation } from 'react-i18next'
 
 import { StatusBadge } from '@/components/status-badge'
 import { Avatar, AvatarFallback } from '@/components/ui/avatar'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatTimestampToDate } from '@/lib/format'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 
 import { TASK_ACTIONS, TASK_STATUS } from '../../constants'
@@ -92,6 +94,7 @@ function AudioPreviewCell({ log }: { log: TaskLog }) {
 
 export function useTaskLogsColumns(isAdmin: boolean): ColumnDef<TaskLog>[] {
   const { t } = useTranslation()
+  const canViewTaskContent = useSurfaceAllowed(SURFACE_REQUIREMENTS.taskContent)
   const columns: ColumnDef<TaskLog>[] = [
     {
       accessorKey: 'submit_time',
@@ -125,21 +128,17 @@ export function useTaskLogsColumns(isAdmin: boolean): ColumnDef<TaskLog>[] {
       header: t('User'),
       accessorFn: (row) => row.username || row.user_id,
       cell: function UserCell({ row }) {
-        const { sensitiveVisible, setSelectedUserId, setUserInfoDialogOpen } =
-          useUsageLogsContext()
+        const {
+          sensitiveVisible,
+          canViewUserDetail,
+          setSelectedUserId,
+          setUserInfoDialogOpen,
+        } = useUsageLogsContext()
         const log = row.original
         const displayName = log.username || String(log.user_id || '?')
 
-        return (
-          <button
-            type='button'
-            className='flex items-center gap-1.5 text-left'
-            onClick={(e) => {
-              e.stopPropagation()
-              setSelectedUserId(log.user_id)
-              setUserInfoDialogOpen(true)
-            }}
-          >
+        const content = (
+          <>
             <Avatar className='ring-border/60 size-6 ring-1 max-sm:hidden'>
               <AvatarFallback
                 className={cn(
@@ -156,6 +155,29 @@ export function useTaskLogsColumns(isAdmin: boolean): ColumnDef<TaskLog>[] {
             <span className='text-muted-foreground truncate text-sm hover:underline'>
               {sensitiveVisible ? displayName : '••••'}
             </span>
+          </>
+        )
+
+        // Denied sessions get plain text — the drill-in would 403.
+        if (!canViewUserDetail) {
+          return (
+            <span className='flex items-center gap-1.5 text-left'>
+              {content}
+            </span>
+          )
+        }
+
+        return (
+          <button
+            type='button'
+            className='flex items-center gap-1.5 text-left'
+            onClick={(e) => {
+              e.stopPropagation()
+              setSelectedUserId(log.user_id)
+              setUserInfoDialogOpen(true)
+            }}
+          >
+            {content}
           </button>
         )
       },
@@ -248,6 +270,11 @@ export function useTaskLogsColumns(isAdmin: boolean): ColumnDef<TaskLog>[] {
         const isUrl = failReason?.startsWith('http')
 
         if (isSuccess && isVideoTask && isUrl) {
+          // The content endpoint carries its own capability; without it the
+          // preview link would 403 on click, so render an inert dash.
+          if (!canViewTaskContent) {
+            return <span className='text-muted-foreground/60 text-xs'>-</span>
+          }
           const videoUrl = `/v1/videos/${log.task_id}/content`
           return (
             <a

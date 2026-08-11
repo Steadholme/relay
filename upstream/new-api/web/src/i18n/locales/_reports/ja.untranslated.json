@@ -1,0 +1,12 @@
+{
+  "Completing single sign-on, this only takes a moment.": "Completing single sign-on, this only takes a moment.",
+  "Connecting to single sign-on.": "Connecting to single sign-on.",
+  "CPA console": "CPA console",
+  "Manage provider subscription credentials for the AI gateway.": "Manage provider subscription credentials for the AI gateway.",
+  "Open CPA console": "Open CPA console",
+  "Requires WireGuard network access.": "Requires WireGuard network access.",
+  "Signing you in": "Signing you in",
+  "We could not complete single sign-on.": "We could not complete single sign-on.",
+  "Your governed access could not be refreshed and is paused for now. It returns once the directory reconnects.": "Your governed access could not be refreshed and is paused for now. It returns once the directory reconnects.",
+  "Your governed access could not be verified and is withheld for now. It returns once the directory confirms your access.": "Your governed access could not be verified and is withheld for now. It returns once the directory confirms your access."
+}

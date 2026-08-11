@@ -18,14 +18,21 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { useQuery } from '@tanstack/react-query'
 
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
+
 import { getCustomOAuthProviders } from '../api'
 
 export function useCustomOAuthProviders() {
+  const canReadProviders = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsOAuth
+  )
   return useQuery({
     queryKey: ['custom-oauth-providers'],
     queryFn: async () => {
       const res = await getCustomOAuthProviders()
       return res.data ?? []
     },
+    enabled: canReadProviders,
   })
 }

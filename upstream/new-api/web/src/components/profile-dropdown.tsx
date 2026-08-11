@@ -32,10 +32,11 @@ import {
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
 import useDialogState from '@/hooks/use-dialog'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { useIsSidebarModuleVisible } from '@/hooks/use-sidebar-config'
 import { useUserDisplay } from '@/hooks/use-user-display'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
-import { ROLE } from '@/lib/roles'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { useAuthStore } from '@/stores/auth-store'
 
 const avatarFallbackClassName = 'font-semibold text-white'
@@ -46,7 +47,9 @@ export function ProfileDropdown() {
   const [open, setOpen] = useDialogState()
   const user = useAuthStore((state) => state.auth.user)
   const { displayName, roleLabel } = useUserDisplay(user)
-  const isSuperAdmin = user?.role === ROLE.SUPER_ADMIN
+  const canOpenSystemSettings = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettings
+  )
   const isWalletVisible = useIsSidebarModuleVisible('/wallet')
   const avatarName = user?.username || displayName
   const avatarFallback = getUserAvatarFallback(avatarName)
@@ -114,7 +117,7 @@ export function ProfileDropdown() {
             </DropdownMenuItem>
           )}
 
-          {isSuperAdmin && (
+          {canOpenSystemSettings && (
             <DropdownMenuItem
               onClick={() =>
                 navigate({

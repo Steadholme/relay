@@ -21,6 +21,8 @@ import { useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { DataTablePage, useDataTable } from '@/components/data-table'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { getAdminPlans } from '../api'
 import { useSubscriptionsColumns } from './subscriptions-columns'
@@ -30,9 +32,15 @@ export function SubscriptionsTable() {
   const { t } = useTranslation()
   const columns = useSubscriptionsColumns()
   const { refreshTrigger } = useSubscriptions()
+  // The page entry is anyOf(plan-read, user-read); the plans list itself is
+  // plan-read only — never fire it without the capability.
+  const canReadPlans = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.subscriptions.queries.plans
+  )
 
   const { data, isLoading } = useQuery({
     queryKey: ['admin-subscription-plans', refreshTrigger],
+    enabled: canReadPlans,
     queryFn: async () => {
       const result = await getAdminPlans()
       return result.data || []

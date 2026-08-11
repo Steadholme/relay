@@ -36,3 +36,24 @@ func GetEnvOrDefaultBool(env string, defaultValue bool) bool {
 	}
 	return b
 }
+
+// GetEnvOrDefaultBoolStrict is reserved for security-boundary switches where a
+// deployment typo must stop startup instead of silently selecting a weaker
+// default. Only the canonical lowercase values "true" and "false" are accepted.
+func GetEnvOrDefaultBoolStrict(env string, defaultValue bool) (bool, error) {
+	if env == "" {
+		return false, fmt.Errorf("environment variable name is required")
+	}
+	raw, exists := os.LookupEnv(env)
+	if !exists || raw == "" {
+		return defaultValue, nil
+	}
+	switch raw {
+	case "true":
+		return true, nil
+	case "false":
+		return false, nil
+	default:
+		return false, fmt.Errorf("%s must be exactly true or false", env)
+	}
+}

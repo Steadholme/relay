@@ -22,6 +22,8 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { useDiscoverEndpoints } from '../hooks/use-custom-oauth-mutations'
 import type { CustomOAuthFormValues } from '../types'
@@ -33,8 +35,12 @@ type DiscoveryButtonProps = {
 export function DiscoveryButton(props: DiscoveryButtonProps) {
   const { t } = useTranslation()
   const discover = useDiscoverEndpoints()
+  const canDiscover = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsOAuth.actions.providerDiscover
+  )
 
   const handleDiscover = async () => {
+    if (!canDiscover) return
     const wellKnown = props.form.getValues('well_known')
     if (!wellKnown) {
       toast.error(t('Please enter a Well-Known URL first'))
@@ -81,6 +87,8 @@ export function DiscoveryButton(props: DiscoveryButtonProps) {
       }
     }
   }
+
+  if (!canDiscover) return null
 
   return (
     <Button

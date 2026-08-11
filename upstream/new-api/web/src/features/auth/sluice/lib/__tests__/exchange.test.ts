@@ -19,6 +19,7 @@ For commercial licensing, please contact support@quantumnous.com
 import assert from 'node:assert/strict'
 import { describe, test } from 'node:test'
 
+import { isAuthBundle } from '@/lib/auth-session'
 import type { AuthBundle } from '@/stores/auth-store'
 
 import {
@@ -32,6 +33,7 @@ const bundle: AuthBundle = {
   access_token: 'access-token',
   token_type: 'Bearer',
   access_expires_at: 1_900_000_000,
+  authorization_mode: 'managed',
   user: { id: 1, username: 'sso-user', role: 1 },
   session: {
     sid: 'session-a',
@@ -155,6 +157,44 @@ describe('runSluiceExchange', () => {
 
     assert.deepEqual(outcome, { kind: 'failed', message: 'offline' })
     assert.deepEqual(harness.acceptedBundles(), [])
+  })
+
+  test('rejects an exchange payload whose bundle omits or corrupts the authorization mode', async () => {
+    // The production parseBundle is the strict wire validator: a Sluice
+    // exchange response without a declared mode must fail, never establish a
+    // legacy-flavored session.
+    const modeLess: Record<string, unknown> = { ...bundle }
+    delete modeLess.authorization_mode
+    for (const payload of [
+      modeLess,
+      { ...bundle, authorization_mode: null },
+      { ...bundle, authorization_mode: 'Legacy' },
+    ]) {
+      const harness = createHarness({
+        response: { success: true, data: payload },
+        parse: (value) => (isAuthBundle(value) ? value : null),
+      })
+
+      const outcome = await runSluiceExchange(harness.runtime)
+
+      assert.equal(outcome.kind, 'failed')
+      assert.deepEqual(harness.acceptedBundles(), [])
+    }
+  })
+
+  test('accepts an exchange payload with an explicit managed or legacy mode', async () => {
+    for (const mode of ['managed', 'legacy'] as const) {
+      const payload = { ...bundle, authorization_mode: mode }
+      const harness = createHarness({
+        response: { success: true, data: payload },
+        parse: (value) => (isAuthBundle(value) ? value : null),
+      })
+
+      const outcome = await runSluiceExchange(harness.runtime)
+
+      assert.equal(outcome.kind, 'authenticated')
+      assert.deepEqual(harness.acceptedBundles(), [payload])
+    }
   })
 })
 

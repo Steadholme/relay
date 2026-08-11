@@ -35,6 +35,9 @@ interface AffiliateRewardsCardProps {
   onTransfer: () => void
   complianceConfirmed?: boolean
   loading?: boolean
+  // Authorization gate (managed sessions): the transfer action requires the
+  // affiliation-transfer capability. Defaults to allowed for legacy parity.
+  transferAllowed?: boolean
 }
 
 export function AffiliateRewardsCard({
@@ -43,6 +46,7 @@ export function AffiliateRewardsCard({
   onTransfer,
   complianceConfirmed = true,
   loading,
+  transferAllowed = true,
 }: AffiliateRewardsCardProps) {
   const { t } = useTranslation()
   if (loading) {
@@ -112,7 +116,7 @@ export function AffiliateRewardsCard({
             tooltip={t('Copy referral link')}
             aria-label={t('Copy referral link')}
           />
-          {hasRewards && (
+          {hasRewards && transferAllowed && (
             <Button
               onClick={onTransfer}
               disabled={!complianceConfirmed}

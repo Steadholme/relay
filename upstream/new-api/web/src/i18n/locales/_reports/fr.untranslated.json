@@ -1,0 +1,6 @@
+{
+  "Connecting to single sign-on.": "Connecting to single sign-on.",
+  "Manage provider subscription credentials for the AI gateway.": "Manage provider subscription credentials for the AI gateway.",
+  "Your governed access could not be refreshed and is paused for now. It returns once the directory reconnects.": "Your governed access could not be refreshed and is paused for now. It returns once the directory reconnects.",
+  "Your governed access could not be verified and is withheld for now. It returns once the directory confirms your access.": "Your governed access could not be verified and is withheld for now. It returns once the directory confirms your access."
+}

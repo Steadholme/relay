@@ -28,8 +28,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { getChannelOps } from './api'
 import { ChannelsDialogs } from './components/channels-dialogs'
@@ -39,8 +39,10 @@ import { ChannelsTable } from './components/channels-table'
 
 export function Channels() {
   const { t } = useTranslation()
-  const isRoot = useAuthStore(
-    (state) => state.auth.user?.role === ROLE.SUPER_ADMIN
+  // The retry-settings shortcut opens a system-settings subpage; managed
+  // sessions resolve it from the capability projection, legacy keeps root-only.
+  const canViewRetrySettings = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.channels.actions.viewRetrySettings
   )
   const channelOpsQuery = useQuery({
     queryKey: ['channel-ops'],
@@ -53,7 +55,7 @@ export function Channels() {
     typeof retryTimes === 'number' ? `${t('Max Retries')}: ${retryTimes}` : null
   let retryBadge = null
   if (retryLabel) {
-    retryBadge = isRoot ? (
+    retryBadge = canViewRetrySettings ? (
       <Tooltip>
         <TooltipTrigger
           render={

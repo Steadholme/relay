@@ -31,6 +31,7 @@ import {
   sideDrawerFormClassName,
   sideDrawerHeaderClassName,
 } from '@/components/drawer-layout'
+import { ManagedIdentityNotice } from '@/components/managed-identity-notice'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
 import {
@@ -62,17 +63,15 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import {
-  ADMIN_PERMISSION_ACTIONS,
-  ADMIN_PERMISSION_RESOURCES,
   EMPTY_PERMISSION_CATALOG,
-  hasPermission,
   normalizeAdminPermissions,
 } from '@/lib/admin-permissions'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
 import { formatQuota, parseQuotaFromDollars } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
-import { useAuthStore } from '@/stores/auth-store'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   createUser,
@@ -107,23 +106,48 @@ export function UsersMutateDrawer({
   const { t } = useTranslation()
   const isUpdate = !!currentRow
   const { triggerRefresh } = useUsers()
-  const currentUser = useAuthStore((s) => s.auth.user)
   const [isSubmitting, setIsSubmitting] = useState(false)
   const [quotaDialogOpen, setQuotaDialogOpen] = useState(false)
 
-  // Fetch groups
+  // Acting-user capabilities resolve through the surface registry: managed
+  // sessions use the capability projection, legacy keeps the matrix outcome.
+  const canEditLocalAuthority = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.users.actions.localAuthorityEdit
+  )
+  const canReadPermissionCatalog = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.users.queries.permissionCatalog
+  )
+  const canAdjustQuota = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.users.actions.manage
+  )
+  const canEditChannelSensitive = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.channels.actions.sensitiveWrite
+  )
+  // A managed target's local role / permission matrix is owned by the identity
+  // platform; the editor stays inert regardless of acting-user capability.
+  // Fails closed: an update target whose authority projection is missing is
+  // treated as managed (create forms have no target and stay editable).
+  const targetIdentityManaged =
+    isUpdate && currentRow?.identity_managed !== false
+
+  // Fetch groups (ancillary list — capability-gated)
+  const canReadGroups = useSurfaceAllowed(SURFACE_REQUIREMENTS.groupOptions)
   const { data: groupsData } = useQuery({
     queryKey: ['groups'],
     queryFn: getGroups,
     staleTime: 5 * 60 * 1000,
+    enabled: canReadGroups,
   })
 
   const groups = groupsData?.data || []
 
-  // Permission catalog is owned by the backend; fetched once and reused.
+  // Permission catalog is owned by the backend; fetched once and reused. Never
+  // fetched without the catalog capability, nor for a managed target whose
+  // local matrix editor is inert.
   const { data: permissionCatalog = EMPTY_PERMISSION_CATALOG } = useQuery({
     queryKey: ['admin-permission-catalog'],
     queryFn: getPermissionCatalog,
+    enabled: canReadPermissionCatalog && !targetIdentityManaged,
     staleTime: 5 * 60 * 1000,
   })
 
@@ -153,7 +177,6 @@ export function UsersMutateDrawer({
 
   const currentQuotaRaw = form.watch('quota_dollars') || 0
   const selectedRole = form.watch('role')
-  const canEditAdminPermissions = currentUser?.role === ROLE.SUPER_ADMIN
   const targetIsAdmin = (selectedRole ?? currentRow?.role ?? 0) >= ROLE.ADMIN
 
   const onSubmit = async (data: UserFormValues) => {
@@ -173,7 +196,8 @@ export function UsersMutateDrawer({
       const payload = transformFormDataToPayload(
         data,
         currentRow?.id,
-        permissionCatalog
+        permissionCatalog,
+        { targetIdentityManaged }
       )
       const result = isUpdate
         ? await updateUser(payload as typeof payload & { id: number })
@@ -325,27 +349,29 @@ export function UsersMutateDrawer({
                   )}
                 />
 
-                <FormField
-                  control={form.control}
-                  name='password'
-                  render={({ field }) => (
-                    <FormItem>
-                      <FormLabel>{t('Password')}</FormLabel>
-                      <FormControl>
-                        <Input
-                          {...field}
-                          type='password'
-                          placeholder={
-                            isUpdate
-                              ? t('Leave empty to keep unchanged')
-                              : t('Enter password (8-20 characters)')
-                          }
-                        />
-                      </FormControl>
-                      <FormMessage />
-                    </FormItem>
-                  )}
-                />
+                {!targetIdentityManaged && (
+                  <FormField
+                    control={form.control}
+                    name='password'
+                    render={({ field }) => (
+                      <FormItem>
+                        <FormLabel>{t('Password')}</FormLabel>
+                        <FormControl>
+                          <Input
+                            {...field}
+                            type='password'
+                            placeholder={
+                              isUpdate
+                                ? t('Leave empty to keep unchanged')
+                                : t('Enter password (8-20 characters)')
+                            }
+                          />
+                        </FormControl>
+                        <FormMessage />
+                      </FormItem>
+                    )}
+                  />
+                )}
               </SideDrawerSection>
 
               {/* Group & Quota Settings (Update only) */}
@@ -411,14 +437,16 @@ export function UsersMutateDrawer({
                               className='flex-1'
                             />
                           </FormControl>
-                          <Button
-                            type='button'
-                            variant='outline'
-                            onClick={() => setQuotaDialogOpen(true)}
-                          >
-                            <Pencil className='mr-1 h-4 w-4' />
-                            {t('Adjust Quota')}
-                          </Button>
+                          {canAdjustQuota && (
+                            <Button
+                              type='button'
+                              variant='outline'
+                              onClick={() => setQuotaDialogOpen(true)}
+                            >
+                              <Pencil className='mr-1 h-4 w-4' />
+                              {t('Adjust Quota')}
+                            </Button>
+                          )}
                         </div>
                         <FormDescription>
                           {formatQuota(parseQuotaFromDollars(field.value || 0))}
@@ -450,7 +478,17 @@ export function UsersMutateDrawer({
                 </SideDrawerSection>
               )}
 
-              {canEditAdminPermissions &&
+              {isUpdate && targetIdentityManaged && (
+                <SideDrawerSection>
+                  <h3 className='text-sm font-medium'>
+                    {t('Role & Permissions')}
+                  </h3>
+                  <ManagedIdentityNotice />
+                </SideDrawerSection>
+              )}
+
+              {canEditLocalAuthority &&
+                !targetIdentityManaged &&
                 targetIsAdmin &&
                 permissionCatalog.resources.length > 0 && (
                   <SideDrawerSection>
@@ -523,21 +561,13 @@ export function UsersMutateDrawer({
                         )
                       }}
                     />
-                    {currentUser && (
-                      <p className='text-muted-foreground text-xs'>
-                        {hasPermission(
-                          currentUser,
-                          ADMIN_PERMISSION_RESOURCES.CHANNEL,
-                          ADMIN_PERMISSION_ACTIONS.SENSITIVE_WRITE
-                        )
-                          ? t(
-                              'Your account can edit sensitive channel settings.'
-                            )
-                          : t(
-                              'Your account cannot edit sensitive channel settings.'
-                            )}
-                      </p>
-                    )}
+                    <p className='text-muted-foreground text-xs'>
+                      {canEditChannelSensitive
+                        ? t('Your account can edit sensitive channel settings.')
+                        : t(
+                            'Your account cannot edit sensitive channel settings.'
+                          )}
+                    </p>
                   </SideDrawerSection>
                 )}
 

@@ -32,11 +32,12 @@ import type {
   QuotaDataItem,
   DashboardFilters,
 } from '@/features/dashboard/types'
+import { useScopeAccess } from '@/hooks/use-route-access'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatCompactNumber, formatNumber, formatQuota } from '@/lib/format'
+import { SCOPE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { computeTimeRange } from '@/lib/time'
 import { cn } from '@/lib/utils'
-import { useAuthStore } from '@/stores/auth-store'
 
 interface LogStatCardsProps {
   filters?: DashboardFilters
@@ -61,8 +62,11 @@ function formatStatNumber(value: number, locale: Intl.LocalesArgument) {
 export function LogStatCards(props: LogStatCardsProps) {
   const { i18n } = useTranslation()
   const statCardsConfig = useModelStatCardsConfig()
-  const user = useAuthStore((state) => state.auth.user)
-  const isAdmin = !!(user?.role && user.role >= 10)
+  // /api/data (fleet) vs /api/data/self is a capability scope decision for
+  // managed sessions; legacy sessions keep role >= ADMIN.
+  const quotaScope = useScopeAccess(SCOPE_REQUIREMENTS.dashboardQuota)
+  const isAdmin = quotaScope.canAll
+  const canFetchQuota = quotaScope.canAll || quotaScope.canSelf
   const [stats, setStats] = useState<{
     totalQuota: number
     totalCount: number
@@ -91,6 +95,16 @@ export function LogStatCards(props: LogStatCardsProps) {
     const timeDiff = (timeRange.end_timestamp - timeRange.start_timestamp) / 60
     setTimeRangeMinutes(timeDiff)
 
+    // Never fire the quota query without at least the self-scope capability.
+    if (!canFetchQuota) {
+      setStats(null)
+      setLoading(false)
+      onDataUpdate?.([], false)
+      return () => {
+        abortController.abort()
+      }
+    }
+
     void getUserQuotaDates(buildQueryParams(timeRange, filters), isAdmin)
       .then((res) => {
         if (abortController.signal.aborted) return
@@ -113,7 +127,7 @@ export function LogStatCards(props: LogStatCardsProps) {
     return () => {
       abortController.abort()
     }
-  }, [filters, isAdmin, onDataUpdate])
+  }, [filters, isAdmin, canFetchQuota, onDataUpdate])
 
   const adaptedStats = {
     rpm: stats?.totalCount ?? 0,

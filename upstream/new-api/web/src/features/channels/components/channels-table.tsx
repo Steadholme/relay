@@ -43,8 +43,10 @@ import {
   TooltipTrigger,
 } from '@/components/ui/tooltip'
 import { useMediaQuery } from '@/hooks'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { getLobeIcon } from '@/lib/lobe-icon'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { getChannels, searchChannels, getGroups } from '../api'
 import {
@@ -203,10 +205,12 @@ export function ChannelsTable() {
     })
   }
 
-  // Fetch groups for filter
+  // Fetch groups for filter (ancillary list — capability-gated)
+  const canReadGroups = useSurfaceAllowed(SURFACE_REQUIREMENTS.groupOptions)
   const { data: groupsData } = useQuery({
     queryKey: ['groups'],
     queryFn: getGroups,
+    enabled: canReadGroups,
   })
 
   const groupOptions = useMemo(

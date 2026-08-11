@@ -39,7 +39,9 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Progress } from '@/components/ui/progress'
 import { Separator } from '@/components/ui/separator'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { getFreshAuthHeaders } from '@/lib/api'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   deleteOllamaModel,
@@ -69,6 +71,12 @@ export function OllamaModelsDialog({
   const { t } = useTranslation()
   const queryClient = useQueryClient()
   const { currentRow } = useChannels()
+  // Ollama management (sensitive fetch, pull, delete, model configuration)
+  // maps to channel.sensitive-write in the backend artifact; plain operate
+  // never exposes it. The dialog fails closed as a whole.
+  const canEditSensitive = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.channels.actions.sensitiveWrite
+  )
 
   const isOllamaChannel = currentRow?.type === CHANNEL_TYPE_OLLAMA
   const channelId = currentRow?.id
@@ -111,13 +119,14 @@ export function OllamaModelsDialog({
       return
     }
 
-    if (open && isOllamaChannel && channelId) {
+    if (open && canEditSensitive && isOllamaChannel && channelId) {
       void fetchOllamaModels()
     }
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [open, isOllamaChannel, channelId])
+  }, [open, canEditSensitive, isOllamaChannel, channelId])
 
   const fetchOllamaModels = useCallback(async () => {
+    if (!canEditSensitive) return
     if (!channelId) return
     setIsFetching(true)
     try {
@@ -175,7 +184,7 @@ export function OllamaModelsDialog({
     } finally {
       setIsFetching(false)
     }
-  }, [channelId, currentRow, isOllamaChannel, t])
+  }, [canEditSensitive, channelId, currentRow, isOllamaChannel, t])
 
   const toggleSelected = (modelId: string, checked: boolean) => {
     setSelected((prev) => {
@@ -195,6 +204,7 @@ export function OllamaModelsDialog({
   const clearSelection = () => setSelected([])
 
   const applySelection = async (mode: 'append' | 'replace') => {
+    if (!canEditSensitive) return
     if (!currentRow) return
     if (!selected.length) {
       toast.info(t('No models selected'))
@@ -226,6 +236,7 @@ export function OllamaModelsDialog({
   }
 
   const pullModel = async () => {
+    if (!canEditSensitive) return
     if (!channelId) return
     if (!pullName.trim()) {
       toast.error(t('Please enter model name'))
@@ -338,6 +349,7 @@ export function OllamaModelsDialog({
   }
 
   const deleteModel = async (modelName: string) => {
+    if (!canEditSensitive) return
     if (!channelId) return
     try {
       setIsDeleting(true)
@@ -370,6 +382,13 @@ export function OllamaModelsDialog({
 
   if (!open) return null
 
+  let unavailableNotice: string | null = null
+  if (!isOllamaChannel) {
+    unavailableNotice = t('This channel is not an Ollama channel.')
+  } else if (!canEditSensitive) {
+    unavailableNotice = t('Access Forbidden')
+  }
+
   return (
     <Dialog
       open={open}
@@ -389,9 +408,9 @@ export function OllamaModelsDialog({
         </Button>
       }
     >
-      {!isOllamaChannel ? (
+      {unavailableNotice !== null ? (
         <div className='text-muted-foreground py-8 text-center'>
-          {t('This channel is not an Ollama channel.')}
+          {unavailableNotice}
         </div>
       ) : (
         <div className='space-y-4 py-2 pr-1'>
@@ -551,10 +570,11 @@ export function OllamaModelsDialog({
                             size='sm'
                             className='text-destructive hover:text-destructive'
                             onClick={() => {
+                              if (!canEditSensitive) return
                               setDeleteTarget(m.id)
                               setDeleteOpen(true)
                             }}
-                            disabled={!channelId}
+                            disabled={!canEditSensitive || !channelId}
                           >
                             <Trash2 className='h-4 w-4' />
                           </Button>

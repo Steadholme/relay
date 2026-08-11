@@ -19,6 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 import type { TFunction } from 'i18next'
 import type { ReactNode } from 'react'
 
+import type { SurfaceSpec } from '@/lib/surface-requirements'
+
 /**
  * Section definition for settings pages
  */
@@ -26,6 +28,13 @@ export type SectionDefinition<TSettings, TExtraArgs extends unknown[] = []> = {
   id: string
   titleKey: string
   build: (settings: TSettings, ...extraArgs: TExtraArgs) => ReactNode
+  /**
+   * Optional governed surface for sections whose backing data lives behind a
+   * narrower capability than the page-level `systemSettings` requirement.
+   * Sidebar sub-items carrying a surface are hidden unless the session
+   * resolves it to `allow`; the page renders the governed fallback otherwise.
+   */
+  surface?: SurfaceSpec
 }
 
 /**
@@ -70,6 +79,7 @@ export function createSectionRegistry<
         urlStyle === 'path'
           ? `${basePath}/${section.id}`
           : `${basePath}?section=${section.id}`,
+      ...(section.surface ? { surface: section.surface } : {}),
     }))
   }
 

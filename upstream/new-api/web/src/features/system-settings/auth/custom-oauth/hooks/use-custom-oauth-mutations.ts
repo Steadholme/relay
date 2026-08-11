@@ -20,6 +20,9 @@ import { useMutation, useQueryClient } from '@tanstack/react-query'
 import i18next from 'i18next'
 import { toast } from 'sonner'
 
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
+
 import {
   createCustomOAuthProvider,
   updateCustomOAuthProvider,
@@ -40,10 +43,21 @@ function useInvalidateOnSuccess() {
 
 export function useCreateProvider() {
   const invalidate = useInvalidateOnSuccess()
+  const canCreate = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsOAuth.actions.providerCreate
+  )
 
   return useMutation({
-    mutationFn: (data: Omit<CustomOAuthProvider, 'id'>) =>
-      createCustomOAuthProvider(data),
+    mutationFn: (data: Omit<CustomOAuthProvider, 'id'>) => {
+      if (!canCreate) {
+        return Promise.reject(
+          new Error(
+            i18next.t('Your current access does not include this action.')
+          )
+        )
+      }
+      return createCustomOAuthProvider(data)
+    },
     onSuccess: (res) => {
       if (res.success) {
         toast.success(i18next.t('Provider created successfully'))
@@ -58,6 +72,9 @@ export function useCreateProvider() {
 
 export function useUpdateProvider() {
   const invalidate = useInvalidateOnSuccess()
+  const canWrite = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsOAuth.actions.providerWrite
+  )
 
   return useMutation({
     mutationFn: ({
@@ -66,7 +83,16 @@ export function useUpdateProvider() {
     }: {
       id: number
       data: Partial<CustomOAuthProvider>
-    }) => updateCustomOAuthProvider(id, data),
+    }) => {
+      if (!canWrite) {
+        return Promise.reject(
+          new Error(
+            i18next.t('Your current access does not include this action.')
+          )
+        )
+      }
+      return updateCustomOAuthProvider(id, data)
+    },
     onSuccess: (res) => {
       if (res.success) {
         toast.success(i18next.t('Provider updated successfully'))
@@ -81,9 +107,21 @@ export function useUpdateProvider() {
 
 export function useDeleteProvider() {
   const invalidate = useInvalidateOnSuccess()
+  const canDelete = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsOAuth.actions.providerDelete
+  )
 
   return useMutation({
-    mutationFn: (id: number) => deleteCustomOAuthProvider(id),
+    mutationFn: (id: number) => {
+      if (!canDelete) {
+        return Promise.reject(
+          new Error(
+            i18next.t('Your current access does not include this action.')
+          )
+        )
+      }
+      return deleteCustomOAuthProvider(id)
+    },
     onSuccess: (res) => {
       if (res.success) {
         toast.success(i18next.t('Provider deleted successfully'))
@@ -97,8 +135,21 @@ export function useDeleteProvider() {
 }
 
 export function useDiscoverEndpoints() {
+  const canDiscover = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsOAuth.actions.providerDiscover
+  )
+
   return useMutation({
-    mutationFn: (wellKnownUrl: string) => discoverOIDCEndpoints(wellKnownUrl),
+    mutationFn: (wellKnownUrl: string) => {
+      if (!canDiscover) {
+        return Promise.reject(
+          new Error(
+            i18next.t('Your current access does not include this action.')
+          )
+        )
+      }
+      return discoverOIDCEndpoints(wellKnownUrl)
+    },
     onSuccess: (res: DiscoveryResponse) => {
       if (res.success) {
         toast.success(i18next.t('OIDC endpoints discovered successfully'))

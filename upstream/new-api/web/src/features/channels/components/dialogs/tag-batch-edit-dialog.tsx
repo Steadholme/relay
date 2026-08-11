@@ -30,6 +30,8 @@ import { Input } from '@/components/ui/input'
 import { Label } from '@/components/ui/label'
 import { Skeleton } from '@/components/ui/skeleton'
 import { Textarea } from '@/components/ui/textarea'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   getTagModels,
@@ -62,11 +64,17 @@ export function TagBatchEditDialog({
   const [models, setModels] = useState('')
   const [modelMapping, setModelMapping] = useState('')
   const [groups, setGroups] = useState<string[]>([])
+  // Ancillary option lists only load with their own capability.
+  const canReadGroups = useSurfaceAllowed(SURFACE_REQUIREMENTS.groupOptions)
+  const canReadChannelModels = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.channels.queries.channelModels
+  )
 
   // Fetch available groups
   const { data: groupsData, isLoading: isLoadingGroups } = useQuery({
     queryKey: ['groups'],
     queryFn: getGroups,
+    enabled: canReadGroups,
   })
 
   // Transform groups to multi-select options
@@ -98,9 +106,8 @@ export function TagBatchEditDialog({
       }
 
       // Fetch all available models (for future use if needed)
-      const allModelsResponse = await getAllModels()
-      if (allModelsResponse.success && allModelsResponse.data) {
-        // Available models could be used for autocomplete in the future
+      if (canReadChannelModels) {
+        await getAllModels()
       }
 
       // Initialize new tag with current tag name

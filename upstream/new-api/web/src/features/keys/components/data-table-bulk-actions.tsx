@@ -29,7 +29,9 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { copyToClipboard } from '@/lib/copy-to-clipboard'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { type ApiKey } from '../types'
 import { ApiKeysMultiDeleteDialog } from './api-keys-multi-delete-dialog'
@@ -44,11 +46,18 @@ export function DataTableBulkActions<TData>({
 }: DataTableBulkActionsProps<TData>) {
   const { t } = useTranslation()
   const { resolveRealKeysBatch } = useApiKeys()
+  const canCopyKeysBatch = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.actions.batchKeyView
+  )
+  const canDeleteBatch = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.actions.batchDelete
+  )
   const [showDeleteConfirm, setShowDeleteConfirm] = useState(false)
   const [isCopying, setIsCopying] = useState(false)
   const selectedRows = table.getFilteredSelectedRowModel().rows
 
   const handleBatchCopy = useCallback(async () => {
+    if (!canCopyKeysBatch) return
     if (selectedRows.length === 0) return
 
     setIsCopying(true)
@@ -78,54 +87,61 @@ export function DataTableBulkActions<TData>({
     } finally {
       setIsCopying(false)
     }
-  }, [selectedRows, resolveRealKeysBatch, t])
+  }, [canCopyKeysBatch, selectedRows, resolveRealKeysBatch, t])
 
   return (
     <>
       <BulkActionsToolbar table={table} entityName='API key'>
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='outline'
-                size='icon'
-                className='size-8'
-                onClick={handleBatchCopy}
-                disabled={isCopying}
-                aria-label={t('Copy selected keys')}
-              />
-            }
-          >
-            {isCopying ? (
-              <Loader2 className='size-4 animate-spin' />
-            ) : (
-              <Copy className='size-4' />
-            )}
-          </TooltipTrigger>
-          <TooltipContent>
-            <p>{t('Copy selected keys')}</p>
-          </TooltipContent>
-        </Tooltip>
+        {canCopyKeysBatch && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant='outline'
+                  size='icon'
+                  className='size-8'
+                  onClick={handleBatchCopy}
+                  disabled={isCopying}
+                  aria-label={t('Copy selected keys')}
+                />
+              }
+            >
+              {isCopying ? (
+                <Loader2 className='size-4 animate-spin' />
+              ) : (
+                <Copy className='size-4' />
+              )}
+            </TooltipTrigger>
+            <TooltipContent>
+              <p>{t('Copy selected keys')}</p>
+            </TooltipContent>
+          </Tooltip>
+        )}
 
-        <Tooltip>
-          <TooltipTrigger
-            render={
-              <Button
-                variant='destructive'
-                size='icon'
-                onClick={() => setShowDeleteConfirm(true)}
-                className='size-8'
-                aria-label={t('Delete selected API keys')}
-              />
-            }
-          >
-            <Trash2 />
-            <span className='sr-only'>{t('Delete selected API keys')}</span>
-          </TooltipTrigger>
-          <TooltipContent>
-            <p>{t('Delete selected API keys')}</p>
-          </TooltipContent>
-        </Tooltip>
+        {canDeleteBatch && (
+          <Tooltip>
+            <TooltipTrigger
+              render={
+                <Button
+                  variant='destructive'
+                  size='icon'
+                  onClick={() => {
+                    if (!canDeleteBatch) return
+                    setShowDeleteConfirm(true)
+                  }}
+                  className='size-8'
+                  aria-label={t('Delete selected API keys')}
+                />
+              }
+            >
+              <Trash2 />
+              <span className='sr-only'>{t('Delete selected API keys')}</span>
+            </TooltipTrigger>
+            <TooltipContent>
+              <p>{t('Delete selected API keys')}</p>
+            </TooltipContent>
+          </Tooltip>
+        )}
       </BulkActionsToolbar>
 
       <ApiKeysMultiDeleteDialog

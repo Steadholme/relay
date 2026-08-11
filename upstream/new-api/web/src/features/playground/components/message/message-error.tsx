@@ -40,12 +40,12 @@ import { useTranslation } from 'react-i18next'
 
 import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { Button } from '@/components/ui/button'
-import { useAuthStore } from '@/stores/auth-store'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   FALLBACK_ERROR_CONTENT,
   getMessageErrorState,
-  isAdminRole,
   MODEL_PRICING_SETTINGS_PATH,
 } from '../../lib'
 import type { Message } from '../../types'
@@ -66,8 +66,12 @@ export function MessageError({
   actions,
 }: MessageErrorProps) {
   const { t } = useTranslation()
-  const user = useAuthStore((s) => s.auth.user)
-  const errorState = getMessageErrorState(message, isAdminRole(user?.role))
+  // The pricing-settings shortcut only appears for sessions that could
+  // actually write pricing — capability for managed, admin role for legacy.
+  const canWritePricing = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.playground.actions.pricingWrite
+  )
+  const errorState = getMessageErrorState(message, canWritePricing)
 
   if (!errorState) {
     return null

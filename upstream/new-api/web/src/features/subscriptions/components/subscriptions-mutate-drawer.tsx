@@ -61,7 +61,9 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   createPlan,
@@ -104,6 +106,15 @@ export function SubscriptionsMutateDrawer({
   const [pancakeProducts, setPancakeProducts] = useState<
     { id: string; name: string; status: string }[]
   >([])
+  // Ancillary option lists only load with their own capability; minting a
+  // Pancake product is a separately governed payment-provider write.
+  const canReadGroups = useSurfaceAllowed(SURFACE_REQUIREMENTS.groupOptions)
+  const canReadCatalog = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsPricing
+  )
+  const canWritePaymentProvider = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsPayment.actions.providerWrite
+  )
 
   const schema = getPlanFormSchema(t)
   const form = useForm<PlanFormValues>({
@@ -118,30 +129,34 @@ export function SubscriptionsMutateDrawer({
       } else {
         form.reset(PLAN_FORM_DEFAULTS)
       }
-      getGroups()
-        .then((res) => {
-          if (res.success) setGroupOptions(res.data || [])
-        })
-        .catch(() => {})
+      if (canReadGroups) {
+        getGroups()
+          .then((res) => {
+            if (res.success) setGroupOptions(res.data || [])
+          })
+          .catch(() => {})
+      }
       // Best-effort — empty list still lets the operator use "+ Create".
-      listWaffoPancakeSubscriptionProductOptions()
-        .then((res) => {
-          if (
-            res.message === 'success' &&
-            typeof res.data === 'object' &&
-            res.data &&
-            Array.isArray((res.data as { products?: unknown }).products)
-          ) {
-            setPancakeProducts(
-              (res.data as { products: typeof pancakeProducts }).products
-            )
-          } else {
-            setPancakeProducts([])
-          }
-        })
-        .catch(() => setPancakeProducts([]))
+      if (canReadCatalog) {
+        listWaffoPancakeSubscriptionProductOptions()
+          .then((res) => {
+            if (
+              res.message === 'success' &&
+              typeof res.data === 'object' &&
+              res.data &&
+              Array.isArray((res.data as { products?: unknown }).products)
+            ) {
+              setPancakeProducts(
+                (res.data as { products: typeof pancakeProducts }).products
+              )
+            } else {
+              setPancakeProducts([])
+            }
+          })
+          .catch(() => setPancakeProducts([]))
+      }
     }
-  }, [open, currentRow, form])
+  }, [open, currentRow, form, canReadGroups, canReadCatalog])
 
   const durationUnit = form.watch('duration_unit')
   const resetPeriod = form.watch('quota_reset_period')
@@ -183,6 +198,7 @@ export function SubscriptionsMutateDrawer({
   // controller) using persisted creds + the form's title/price, then
   // pins the returned PROD_ ID into the form field.
   const handleCreatePancakeProduct = async () => {
+    if (!canWritePaymentProvider) return
     const title = form.getValues('title').trim()
     const priceAmount = Number(form.getValues('price_amount') || 0)
     if (!title) {
@@ -818,25 +834,29 @@ export function SubscriptionsMutateDrawer({
                             ))}
                           </SelectContent>
                         </Select>
-                        <Button
-                          type='button'
-                          variant='outline'
-                          onClick={handleCreatePancakeProduct}
-                          disabled={
-                            creatingPancakeProduct || !pancakeCreateReady
-                          }
-                          className='shrink-0'
-                        >
-                          {creatingPancakeProduct
-                            ? t('Creating...')
-                            : `+ ${t('Create')}`}
-                        </Button>
-                      </div>
-                      <FormDescription>
-                        {t(
-                          'Creates a Pancake product in the saved store using this plan’s title and price. Requires Waffo Pancake to be fully configured in Payment settings first.'
+                        {canWritePaymentProvider && (
+                          <Button
+                            type='button'
+                            variant='outline'
+                            onClick={handleCreatePancakeProduct}
+                            disabled={
+                              creatingPancakeProduct || !pancakeCreateReady
+                            }
+                            className='shrink-0'
+                          >
+                            {creatingPancakeProduct
+                              ? t('Creating...')
+                              : `+ ${t('Create')}`}
+                          </Button>
                         )}
-                      </FormDescription>
+                      </div>
+                      {canWritePaymentProvider && (
+                        <FormDescription>
+                          {t(
+                            'Creates a Pancake product in the saved store using this plan’s title and price. Requires Waffo Pancake to be fully configured in Payment settings first.'
+                          )}
+                        </FormDescription>
+                      )}
                       <FormMessage />
                     </FormItem>
                   )

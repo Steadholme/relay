@@ -63,6 +63,8 @@ import {
   SheetTitle,
 } from '@/components/ui/sheet'
 import { Textarea } from '@/components/ui/textarea'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { createPrefillGroup, updatePrefillGroup } from '../../api'
 import { ENDPOINT_TEMPLATES } from '../../constants'
@@ -96,6 +98,11 @@ export function PrefillGroupFormDrawer({
   const queryClient = useQueryClient()
   const isEdit = Boolean(currentGroup?.id)
   const [isSaving, setIsSaving] = useState(false)
+  const canSubmit = useSurfaceAllowed(
+    isEdit
+      ? SURFACE_REQUIREMENTS.prefillGroups.actions.write
+      : SURFACE_REQUIREMENTS.prefillGroups.actions.create
+  )
 
   const form = useForm<PrefillGroupFormValues>({
     resolver: zodResolver(prefillGroupFormSchema),
@@ -142,6 +149,7 @@ export function PrefillGroupFormDrawer({
   }
 
   const handleSubmit = async (values: PrefillGroupFormValues) => {
+    if (!canSubmit) return
     setIsSaving(true)
     const payload = {
       name: values.name.trim(),
@@ -397,7 +405,11 @@ export function PrefillGroupFormDrawer({
           >
             {t('Cancel')}
           </SheetClose>
-          <Button type='submit' form='prefill-group-form' disabled={isSaving}>
+          <Button
+            type='submit'
+            form='prefill-group-form'
+            disabled={!canSubmit || isSaving}
+          >
             {isSaving && <Loader2 className='mr-2 h-4 w-4 animate-spin' />}
             {isSaving
               ? t('Saving...')

@@ -16,48 +16,31 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { beforeAll as before, describe, test } from 'bun:test'
 import assert from 'node:assert/strict'
-import { after, describe, test } from 'node:test'
 
-import { Window } from 'happy-dom'
+import { createInstance } from 'i18next'
+import { act, useState } from 'react'
+import { I18nextProvider, initReactI18next } from 'react-i18next'
 
-const domWindow = new Window()
-const domGlobals = [
-  'window',
-  'document',
-  'navigator',
-  'HTMLElement',
-  'HTMLButtonElement',
-  'HTMLInputElement',
-  'SVGElement',
-  'Node',
-  'Element',
-  'Event',
-  'KeyboardEvent',
-  'PointerEvent',
-  'CustomEvent',
-  'MutationObserver',
-  'ResizeObserver',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-  'getComputedStyle',
-] as const
+// The DOM side-effect import must stay first: it installs happy-dom
+// globals before React and the component under test evaluate (see
+// lib/__tests__/dom-globals.ts).
+import { domWindow } from '@/lib/__tests__/dom-globals'
 
-for (const key of domGlobals) {
-  Object.defineProperty(globalThis, key, {
-    configurable: true,
-    value: domWindow[key],
-  })
-}
+// react-dom and the components under test must not evaluate during Bun's
+// module-graph pass (it breaks controlled-input onChange dispatch
+// process-wide); load them in before().
+let createRoot: (typeof import('react-dom/client'))['createRoot']
+let AutoGroupOrderEditor: (typeof import('../auto-group-order-editor'))['AutoGroupOrderEditor']
 
-const { act, useState } = await import('react')
-const { createRoot } = await import('react-dom/client')
-const { createInstance } = await import('i18next')
-const { I18nextProvider, initReactI18next } = await import('react-i18next')
-const { AutoGroupOrderEditor } = await import('../auto-group-order-editor')
+before(async () => {
+  ;({ createRoot } = await import('react-dom/client'))
+  ;({ AutoGroupOrderEditor } = await import('../auto-group-order-editor'))
+})
 
 const i18n = createInstance()
-await i18n.use(initReactI18next).init({
+void i18n.use(initReactI18next).init({
   lng: 'en',
   resources: {
     en: {
@@ -89,11 +72,6 @@ await i18n.use(initReactI18next).init({
     },
   },
 })
-
-const reactTestGlobals = globalThis as typeof globalThis & {
-  IS_REACT_ACT_ENVIRONMENT?: boolean
-}
-reactTestGlobals.IS_REACT_ACT_ENVIRONMENT = true
 
 const globalOptions = [
   { value: 'vip', label: 'VIP', desc: 'Priority access', ratio: 3 },
@@ -185,10 +163,6 @@ function findButton(container: ParentNode, label: string): HTMLButtonElement {
 }
 
 describe('Auto group order editor', () => {
-  after(() => {
-    domWindow.close()
-  })
-
   test('enforces the limit and exposes accessible reorder controls', async () => {
     const container = document.createElement('div')
     document.body.append(container)

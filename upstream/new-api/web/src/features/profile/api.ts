@@ -218,9 +218,8 @@ export async function getCheckinStatus(
 export async function performCheckin(
   turnstileToken?: string
 ): Promise<ApiResponse<CheckinResponse>> {
-  const url = turnstileToken
-    ? `/api/user/checkin?turnstile=${encodeURIComponent(turnstileToken)}`
-    : '/api/user/checkin'
-  const res = await api.post(url)
+  const res = await api.post(
+    `/api/user/checkin${turnstileToken ? `?turnstile=${encodeURIComponent(turnstileToken)}` : ''}`
+  )
   return res.data
 }

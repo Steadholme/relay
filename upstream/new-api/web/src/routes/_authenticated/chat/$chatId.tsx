@@ -29,12 +29,16 @@ import {
   chatLinkRequiresApiKey,
   resolveChatUrl,
 } from '@/features/chat/lib/chat-links'
+import { useSurfaceDecision } from '@/hooks/use-route-access'
+import { assertRouteAccess } from '@/lib/enterprise-route-guard'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 export const Route = createFileRoute('/_authenticated/chat/$chatId')({
-  loader: async ({ params }) => {
+  beforeLoad: async ({ params }) => {
     if (!Number.isInteger(Number(params.chatId))) {
       throw redirect({ to: '/dashboard' })
     }
+    await assertRouteAccess(SURFACE_REQUIREMENTS.chat)
   },
   component: ChatRouteComponent,
 })
@@ -55,6 +59,11 @@ function ChatRouteComponent() {
     if (!preset || !isWebLink) return false
     return chatLinkRequiresApiKey(preset.url ?? '')
   }, [isWebLink, preset])
+
+  // Mid-session authority flips (projection expiry/revocation) resolve here:
+  // the route guard already stopped denied sessions from entering, and the
+  // gated hook keeps both token requests inert while access is not allowed.
+  const chatAccess = useSurfaceDecision(SURFACE_REQUIREMENTS.chat)
 
   const {
     data: activeKey,
@@ -108,6 +117,22 @@ function ChatRouteComponent() {
         <Button variant='outline' render={<Link to='/dashboard' />}>
           {t('Return to dashboard')}
         </Button>
+      </div>
+    )
+  }
+
+  if (requiresActiveKey && chatAccess !== 'allow') {
+    // Governed mid-session state: no token request fired, so show the
+    // denied/unavailable panel rather than spinning or embedding a keyless
+    // frame.
+    return (
+      <div className='flex h-full flex-col items-center justify-center p-6'>
+        <Alert variant='destructive' className='max-w-xl'>
+          <AlertTitle>{t('Unable to open chat')}</AlertTitle>
+          <AlertDescription>
+            {t('Your current access does not include this action.')}
+          </AlertDescription>
+        </Alert>
       </div>
     )
   }

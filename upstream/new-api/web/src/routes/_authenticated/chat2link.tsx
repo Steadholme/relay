@@ -22,11 +22,16 @@ import { useEffect, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { Alert, AlertDescription, AlertTitle } from '@/components/ui/alert'
 import { useActiveChatKey } from '@/features/chat/hooks/use-active-chat-key'
 import { useChatPresets } from '@/features/chat/hooks/use-chat-presets'
 import { resolveChatUrl } from '@/features/chat/lib/chat-links'
+import { useSurfaceDecision } from '@/hooks/use-route-access'
+import { assertRouteAccess } from '@/lib/enterprise-route-guard'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 export const Route = createFileRoute('/_authenticated/chat2link')({
+  beforeLoad: () => assertRouteAccess(SURFACE_REQUIREMENTS.chat),
   component: Chat2LinkPage,
 })
 
@@ -34,6 +39,9 @@ function Chat2LinkPage() {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const { chatPresets, serverAddress } = useChatPresets()
+  // Mid-session authority flips (projection expiry/revocation) resolve here:
+  // the route guard already stopped denied sessions from entering.
+  const chatAccess = useSurfaceDecision(SURFACE_REQUIREMENTS.chat)
 
   const firstWebPreset = useMemo(
     () => chatPresets.find((p) => p.type === 'web'),
@@ -45,6 +53,7 @@ function Chat2LinkPage() {
   )
 
   useEffect(() => {
+    if (chatAccess !== 'allow') return
     if (!firstWebPreset) {
       if (chatPresets.length > 0) {
         toast.error(t('No available Web chat links'))
@@ -74,6 +83,7 @@ function Chat2LinkPage() {
       window.location.href = url
     }
   }, [
+    chatAccess,
     firstWebPreset,
     activeKey,
     keyError,
@@ -82,6 +92,21 @@ function Chat2LinkPage() {
     navigate,
     t,
   ])
+
+  if (chatAccess !== 'allow') {
+    // Governed mid-session state: the key requests stayed inert, so render
+    // the denied/unavailable panel instead of redirecting forever.
+    return (
+      <div className='flex h-full flex-col items-center justify-center p-6'>
+        <Alert variant='destructive' className='max-w-xl'>
+          <AlertTitle>{t('Unable to open chat')}</AlertTitle>
+          <AlertDescription>
+            {t('Your current access does not include this action.')}
+          </AlertDescription>
+        </Alert>
+      </div>
+    )
+  }
 
   return (
     <div className='flex h-full flex-col items-center justify-center gap-3'>

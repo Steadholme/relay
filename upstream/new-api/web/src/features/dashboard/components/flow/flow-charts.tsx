@@ -84,8 +84,10 @@ import type {
   FlowOverflowMode,
   FlowRole,
 } from '@/features/dashboard/types'
+import { useAuthorizationMode, useScopeAccess } from '@/hooks/use-route-access'
 import { formatQuota } from '@/lib/format'
 import { ROLE } from '@/lib/roles'
+import { SCOPE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { computeTimeRange } from '@/lib/time'
 import { useChartTheme } from '@/lib/use-chart-theme'
 import { cn } from '@/lib/utils'
@@ -257,8 +259,14 @@ export function FlowCharts(props: FlowChartsProps) {
   const { resolvedTheme, themeReady } = useChartTheme()
   const chartInstanceRef = useRef<IVChart | null>(null)
   const user = useAuthStore((state) => state.auth.user)
-  const isRoot = Boolean(user?.role && user.role >= ROLE.SUPER_ADMIN)
-  const isAdmin = Boolean(user?.role && user.role >= ROLE.ADMIN)
+  const authorizationMode = useAuthorizationMode()
+  // The fleet-wide flow scope is capability-driven for managed sessions; the
+  // numeric role is only ever consulted inside an explicit legacy session.
+  const flowScope = useScopeAccess(SCOPE_REQUIREMENTS.dashboardFlow)
+  const isAdmin = flowScope.canAll
+  const isRoot =
+    authorizationMode === 'legacy' &&
+    Boolean(user?.role && user.role >= ROLE.SUPER_ADMIN)
   let flowRole: FlowRole = 'user'
   if (isRoot) {
     flowRole = 'root'
@@ -336,6 +344,8 @@ export function FlowCharts(props: FlowChartsProps) {
     isLoading,
   } = useQuery({
     queryKey: ['dashboard', 'flow', flowQueryParams, flowRole],
+    // Never fire the flow query without at least the self-scope capability.
+    enabled: flowScope.canAll || flowScope.canSelf,
     queryFn: () => getFlowQuotaDates(flowQueryParams, isAdmin),
     select: (res) =>
       requireSuccessfulFlowRows(res, t('Please try again later.')),

@@ -31,9 +31,9 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
-import { ROLE } from '@/lib/roles'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
-import { useAuthStore } from '@/stores/auth-store'
 
 import { ModelsChartPreferences } from './components/models/models-chart-preferences'
 import { ModelsFilter } from './components/models/models-filter-dialog'
@@ -195,7 +195,6 @@ export function Dashboard() {
   const { t } = useTranslation()
   const navigate = useNavigate()
   const params = route.useParams()
-  const userRole = useAuthStore((state) => state.auth.user?.role)
   const activeSection = (params.section ??
     DASHBOARD_DEFAULT_SECTION) as DashboardSectionId
 
@@ -244,13 +243,23 @@ export function Dashboard() {
   )
 
   const meta = SECTION_META[activeSection] ?? SECTION_META.overview
-  const isAdmin = Boolean(userRole && userRole >= ROLE.ADMIN)
+  // Users tab and the performance overview each resolve their own surface:
+  // per-user quota analytics (quota.user-read) and fleet performance
+  // (performance.read). Legacy sessions keep role >= ADMIN.
+  const canViewUsersAnalytics = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.dashboard.queries.usersData
+  )
+  const canViewPerformance = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.dashboard.queries.performance
+  )
   const visibleSections = useMemo(
     () =>
       DASHBOARD_SECTION_IDS.filter(
-        (section) => section !== 'overview' && (section !== 'users' || isAdmin)
+        (section) =>
+          section !== 'overview' &&
+          (section !== 'users' || canViewUsersAnalytics)
       ),
-    [isAdmin]
+    [canViewUsersAnalytics]
   )
   const handleSectionChange = useCallback(
     (section: string) => {
@@ -355,7 +364,7 @@ export function Dashboard() {
                   />
                 </Suspense>
               </FadeIn>
-              {isAdmin && (
+              {canViewPerformance && (
                 <FadeIn delay={0.05}>
                   <Suspense fallback={<PerformanceOverviewFallback />}>
                     <LazyPerformanceOverview />

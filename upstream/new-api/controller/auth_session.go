@@ -35,22 +35,25 @@ func RefreshAuth(c *gin.Context) {
 		writeAuthSessionError(c, err)
 		return
 	}
-	if common.SSOOnlyMode && user.Id != expectedSluiceUserID {
+	if common.SSOOnlyMode && (user.Id != expectedSluiceUserID || bundle.Session.LoginMethod != "sso:sluice") {
 		_, _ = model.RevokeUserSession(user.Id, bundle.Session.SID, "sluice_identity_mismatch")
 		service.ClearRefreshCookie(c)
 		writeAuthSessionError(c, service.ErrAuthTokenInvalid)
 		return
 	}
 	service.WriteRefreshCookie(c, bundle.RefreshToken)
+	attachEnterpriseProjection(c, bundle)
 	c.JSON(http.StatusOK, gin.H{
 		"success": true,
 		"message": "",
 		"data": gin.H{
-			"access_token":      bundle.AccessToken,
-			"token_type":        bundle.TokenType,
-			"access_expires_at": bundle.AccessExpiresAt,
-			"user":              buildSelfUserData(user),
-			"session":           bundle.Session,
+			"access_token":       bundle.AccessToken,
+			"token_type":         bundle.TokenType,
+			"access_expires_at":  bundle.AccessExpiresAt,
+			"authorization_mode": bundle.AuthorizationMode,
+			"user":               buildSelfUserDataForRequest(c, user),
+			"session":            bundle.Session,
+			"enterprise":         bundle.Enterprise,
 		},
 	})
 }
@@ -223,13 +226,59 @@ func setAuthNoStore(c *gin.Context) {
 	c.Header("Cache-Control", "no-store")
 }
 
-func authRotationData(bundle *service.AuthBundle) gin.H {
+func authRotationData(c *gin.Context, bundle *service.AuthBundle) gin.H {
+	attachEnterpriseProjection(c, bundle)
 	return gin.H{
-		"access_token":      bundle.AccessToken,
-		"token_type":        bundle.TokenType,
-		"access_expires_at": bundle.AccessExpiresAt,
-		"session":           bundle.Session,
+		"access_token":       bundle.AccessToken,
+		"token_type":         bundle.TokenType,
+		"access_expires_at":  bundle.AccessExpiresAt,
+		"authorization_mode": bundle.AuthorizationMode,
+		"session":            bundle.Session,
+		"enterprise":         bundle.Enterprise,
 	}
+}
+
+func attachEnterpriseProjection(c *gin.Context, bundle *service.AuthBundle) {
+	if bundle == nil {
+		return
+	}
+
+	bundle.AuthorizationMode = service.AuthorizationModeLegacy
+	bundle.Enterprise = nil
+	managed := common.SSOOnlyMode || bundle.Session.LoginMethod == "sso:sluice"
+	var subject string
+	if principal, ok := middleware.GetDashboardPrincipal(c); ok && principal.Managed {
+		managed = true
+		canonical, err := service.CanonicalEnterpriseSubject(principal.Subject)
+		if err == nil {
+			subject = canonical
+		}
+	}
+	if !managed {
+		bundle.Enterprise = nil
+		return
+	}
+	bundle.AuthorizationMode = service.AuthorizationModeManaged
+
+	if subject == "" {
+		identity, ok := middleware.GetSluiceIdentity(c)
+		if ok {
+			canonical, err := service.CanonicalEnterpriseSubject(identity.Subject)
+			if err == nil {
+				subject = canonical
+			}
+		}
+	}
+	if subject == "" {
+		bundle.Enterprise = service.EnterpriseFailureProjection(service.ErrAuthTokenInvalid)
+		return
+	}
+	projection, err := service.LoadEnterpriseCapabilityProjection(c.Request.Context(), subject)
+	if err != nil {
+		bundle.Enterprise = service.EnterpriseFailureProjection(err)
+		return
+	}
+	bundle.Enterprise = projection
 }
 
 func dashboardBearer(header string) (string, bool) {

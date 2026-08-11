@@ -31,7 +31,9 @@ import {
 } from '@/components/ui/card'
 import { IconBadge } from '@/components/ui/icon-badge'
 import { Switch } from '@/components/ui/switch'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { api } from '@/lib/api'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { useAuthStore } from '@/stores/auth-store'
 
 type SidebarModuleConfig = {
@@ -54,6 +56,12 @@ export function SidebarModulesCard() {
   const [config, setConfig] = useState<SidebarModulesConfig>({})
   const currentUser = useAuthStore((s) => s.auth.user)
   const setUser = useAuthStore((s) => s.auth.setUser)
+  // Saving persists through PUT /api/user/self (user.self-write); the card is
+  // normally hidden by the caller without it, but the save handler itself
+  // must also reject fail-closed.
+  const canWriteSelf = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.profile.actions.selfWrite
+  )
 
   const sectionDefs: SectionDef[] = [
     {
@@ -168,6 +176,7 @@ export function SidebarModulesCard() {
   }
 
   const handleSave = async () => {
+    if (!canWriteSelf) return
     setLoading(true)
     try {
       const serialized = JSON.stringify(config)
@@ -272,7 +281,7 @@ export function SidebarModulesCard() {
           <Button variant='outline' onClick={handleReset}>
             {t('Reset to Default')}
           </Button>
-          <Button onClick={handleSave} disabled={loading}>
+          <Button onClick={handleSave} disabled={!canWriteSelf || loading}>
             {loading ? t('Saving...') : t('Save Changes')}
           </Button>
         </div>

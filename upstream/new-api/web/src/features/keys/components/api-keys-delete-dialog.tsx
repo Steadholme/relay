@@ -30,6 +30,8 @@ import {
   AlertDialogHeader,
   AlertDialogTitle,
 } from '@/components/ui/alert-dialog'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { deleteApiKey } from '../api'
 import { ERROR_MESSAGES, SUCCESS_MESSAGES } from '../constants'
@@ -38,9 +40,13 @@ import { useApiKeys } from './api-keys-provider'
 export function ApiKeysDeleteDialog() {
   const { t } = useTranslation()
   const { open, setOpen, currentRow, triggerRefresh } = useApiKeys()
+  const canDelete = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.actions.delete
+  )
   const [isDeleting, setIsDeleting] = useState(false)
 
   const handleDelete = async () => {
+    if (!canDelete) return
     if (!currentRow) return
 
     setIsDeleting(true)

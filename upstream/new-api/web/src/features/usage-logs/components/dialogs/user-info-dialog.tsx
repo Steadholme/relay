@@ -23,7 +23,9 @@ import { toast } from 'sonner'
 
 import { Dialog } from '@/components/dialog'
 import { Label } from '@/components/ui/label'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { formatQuota, formatCompactNumber } from '@/lib/format'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { getUserInfo } from '../../api'
 import type { UserInfo } from '../../types'
@@ -42,9 +44,15 @@ export function UserInfoDialog({
   const { t } = useTranslation()
   const [userInfo, setUserInfo] = useState<UserInfo | null>(null)
   const [isLoading, setIsLoading] = useState(false)
+  // Defensive gate: a denied session never issues GET /api/user/:id, even if
+  // the dialog is opened programmatically.
+  const canViewUserDetail = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.usageLogUserDetail
+  )
 
   const fetchUserInfo = useCallback(
     async (id: number) => {
+      if (!canViewUserDetail) return
       setIsLoading(true)
       try {
         const result = await getUserInfo(id)
@@ -61,14 +69,14 @@ export function UserInfoDialog({
         setIsLoading(false)
       }
     },
-    [t]
+    [t, canViewUserDetail]
   )
 
   useEffect(() => {
-    if (open && userId) {
+    if (open && userId && canViewUserDetail) {
       fetchUserInfo(userId)
     }
-  }, [open, userId, fetchUserInfo])
+  }, [open, userId, canViewUserDetail, fetchUserInfo])
 
   const InfoItem = ({
     label,

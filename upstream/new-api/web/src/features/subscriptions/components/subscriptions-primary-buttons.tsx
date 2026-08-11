@@ -20,12 +20,20 @@ import { Plus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { useSubscriptions } from './subscriptions-provider'
 
 export function SubscriptionsPrimaryButtons() {
   const { t } = useTranslation()
   const { setOpen, complianceConfirmed } = useSubscriptions()
+  const canCreatePlan = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.subscriptions.actions.planCreate
+  )
+
+  if (!canCreatePlan) return null
+
   return (
     <div className='flex gap-2'>
       <Button

@@ -16,8 +16,14 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import {
+  afterAll as after,
+  afterEach,
+  beforeAll as before,
+  describe,
+  test,
+} from 'bun:test'
 import assert from 'node:assert/strict'
-import { after, afterEach, describe, test } from 'node:test'
 
 import { Window } from 'happy-dom'
 
@@ -53,26 +59,54 @@ for (const key of domGlobals) {
   })
 }
 
-const { act } = await import('react')
-const { createRoot } = await import('react-dom/client')
-const { createInstance } = await import('i18next')
-const { I18nextProvider, initReactI18next } = await import('react-i18next')
-const { QueryClient, QueryClientProvider } =
-  await import('@tanstack/react-query')
-const { api } = await import('@/lib/api')
-const { ApiKeysProvider } = await import('../api-keys-provider')
-const { ApiKeysMutateDrawer } = await import('../api-keys-mutate-drawer')
-
-const i18n = createInstance()
-await i18n.use(initReactI18next).init({
-  lng: 'en',
-  resources: { en: { translation: {} } },
-})
-
 const reactTestGlobals = globalThis as typeof globalThis & {
   IS_REACT_ACT_ENVIRONMENT?: boolean
 }
 reactTestGlobals.IS_REACT_ACT_ENVIRONMENT = true
+
+// Deferred module references. react-dom (and anything whose import graph
+// reaches it) must evaluate AFTER the happy-dom globals above are installed;
+// a static import would evaluate react-dom during Bun's module-graph pass and
+// its controlled-input onChange dispatch never fires (observed under Bun
+// 1.3.14 + happy-dom). Top-level await is not an option either: Bun's
+// node:test shim mis-registers describe() blocks in files that suspend module
+// evaluation (oven-sh/bun#5090). before() preserves the same load order
+// without suspending the module.
+let act: (typeof import('react'))['act']
+let createRoot: (typeof import('react-dom/client'))['createRoot']
+let I18nextProvider: (typeof import('react-i18next'))['I18nextProvider']
+let QueryClient: (typeof import('@tanstack/react-query'))['QueryClient']
+let QueryClientProvider: (typeof import('@tanstack/react-query'))['QueryClientProvider']
+let i18n: import('i18next').i18n
+let api: (typeof import('@/lib/api'))['api']
+let useAuthStore: (typeof import('@/stores/auth-store'))['useAuthStore']
+let ApiKeysProvider: (typeof import('../api-keys-provider'))['ApiKeysProvider']
+let ApiKeysMutateDrawer: (typeof import('../api-keys-mutate-drawer'))['ApiKeysMutateDrawer']
+
+before(async () => {
+  ;({ act } = await import('react'))
+  ;({ createRoot } = await import('react-dom/client'))
+  const { createInstance } = await import('i18next')
+  const { I18nextProvider: Provider, initReactI18next } =
+    await import('react-i18next')
+  I18nextProvider = Provider
+  ;({ QueryClient, QueryClientProvider } =
+    await import('@tanstack/react-query'))
+  ;({ api } = await import('@/lib/api'))
+  ;({ useAuthStore } = await import('@/stores/auth-store'))
+  ;({ ApiKeysProvider } = await import('../api-keys-provider'))
+  ;({ ApiKeysMutateDrawer } = await import('../api-keys-mutate-drawer'))
+
+  i18n = createInstance()
+  await i18n.use(initReactI18next).init({
+    lng: 'en',
+    resources: { en: { translation: {} } },
+  })
+
+  apiClient = api as unknown as MockableApi
+  originalGet = apiClient.get
+  originalPost = apiClient.post
+})
 
 type ApiMethod = (url: string, data?: unknown) => Promise<{ data: unknown }>
 type MockableApi = {
@@ -85,9 +119,9 @@ type RenderedDrawer = {
   root: ReturnType<typeof createRoot>
 }
 
-const apiClient = api as unknown as MockableApi
-const originalGet = apiClient.get
-const originalPost = apiClient.post
+let apiClient: MockableApi
+let originalGet: ApiMethod
+let originalPost: ApiMethod
 let renderedDrawer: RenderedDrawer | null = null
 
 function installApiFixtures(createdPayloads: Array<Record<string, unknown>>) {
@@ -194,6 +228,27 @@ async function renderCreateDrawer(): Promise<void> {
   )
   renderedDrawer = { host, queryClient, root }
 
+  // The drawer's queries and submit are capability-gated: an explicit legacy
+  // session keeps the pre-wire behavior (authenticated = allowed).
+  useAuthStore.getState().auth.setBundle({
+    access_token: 'token',
+    token_type: 'Bearer',
+    access_expires_at: Math.floor(Date.now() / 1000) + 3_600,
+    authorization_mode: 'legacy',
+    user: { id: 7, username: 'tester', role: 1 },
+    session: {
+      sid: 'sid-keys-drawer',
+      current: true,
+      login_method: 'password',
+      ip: '127.0.0.1',
+      user_agent: 'test',
+      created_at: 100,
+      last_active_at: 100,
+      expires_at: 4_000,
+    },
+    enterprise: null,
+  })
+
   await act(async () =>
     root.render(
       <QueryClientProvider client={queryClient}>
@@ -270,6 +325,7 @@ afterEach(async () => {
   apiClient.get = originalGet
   apiClient.post = originalPost
   domWindow.localStorage.clear()
+  useAuthStore.getState().auth.reset('idle')
   if (renderedDrawer) {
     await act(async () => renderedDrawer?.root.unmount())
     renderedDrawer.queryClient.clear()

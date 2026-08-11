@@ -20,7 +20,9 @@ import { useRef, useState, useCallback, useMemo } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { api, type ApiRequestConfig } from '@/lib/api'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { normalizeModelList } from '../lib/upstream-update-utils'
 
@@ -48,6 +50,11 @@ function getManualIgnoredModelCount(settings: unknown): number {
 
 export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
   const { t } = useTranslation()
+  // Applying upstream updates is a channel write; never fire it without the
+  // capability (managed) or the legacy role outcome.
+  const canApplyUpdates = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.channels.actions.write
+  )
 
   const [showModal, setShowModal] = useState(false)
   const [channel, setChannel] = useState<{
@@ -105,6 +112,10 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
       removeModels?: string[]
     } = {}) => {
       if (applyRef.current) return
+      if (!canApplyUpdates) {
+        closeModal()
+        return
+      }
       if (!channel?.id) {
         closeModal()
         return
@@ -158,11 +169,12 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
         setApplyLoading(false)
       }
     },
-    [channel, addModels, closeModal, refresh, t]
+    [channel, addModels, canApplyUpdates, closeModal, refresh, t]
   )
 
   const applyAllUpdates = useCallback(async () => {
     if (applyAllRef.current) return
+    if (!canApplyUpdates) return
     applyAllRef.current = true
     setApplyAllLoading(true)
     try {
@@ -203,7 +215,7 @@ export function useChannelUpstreamUpdates(refresh: () => Promise<void>) {
       applyAllRef.current = false
       setApplyAllLoading(false)
     }
-  }, [refresh, t])
+  }, [canApplyUpdates, refresh, t])
 
   const detectChannelUpdates = useCallback(
     async (ch: { id: number; [key: string]: unknown } | null) => {

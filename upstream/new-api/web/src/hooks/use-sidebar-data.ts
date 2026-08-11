@@ -37,7 +37,7 @@ import {
 import { useTranslation } from 'react-i18next'
 
 import { type SidebarData } from '@/components/layout/types'
-import { ROLE } from '@/lib/roles'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 /**
  * Root navigation groups for the application sidebar.
@@ -58,11 +58,13 @@ export function useSidebarData(): SidebarData {
             title: t('Playground'),
             url: '/playground',
             icon: FlaskConical,
+            surface: SURFACE_REQUIREMENTS.playground,
           },
           {
             title: t('Chat'),
             icon: MessageSquare,
             type: 'chat-presets',
+            surface: SURFACE_REQUIREMENTS.chat,
           },
         ],
       },
@@ -74,21 +76,25 @@ export function useSidebarData(): SidebarData {
             title: t('Overview'),
             url: '/dashboard/overview',
             icon: Activity,
+            surface: SURFACE_REQUIREMENTS.overview,
           },
           {
             title: t('Dashboard'),
             url: '/dashboard/models',
             icon: LayoutDashboard,
+            surface: SURFACE_REQUIREMENTS.dashboard,
           },
           {
             title: t('API Keys'),
             url: '/keys',
             icon: Key,
+            surface: SURFACE_REQUIREMENTS.apiKeys,
           },
           {
             title: t('Usage Logs'),
             url: '/usage-logs/common',
             icon: FileText,
+            surface: SURFACE_REQUIREMENTS.usageLogsEntry,
           },
           {
             title: t('Task Logs'),
@@ -96,6 +102,7 @@ export function useSidebarData(): SidebarData {
             activeUrls: ['/usage-logs/drawing'],
             configUrls: ['/usage-logs/drawing', '/usage-logs/task'],
             icon: ListTodo,
+            surface: SURFACE_REQUIREMENTS.taskLogsEntry,
           },
         ],
       },
@@ -107,11 +114,13 @@ export function useSidebarData(): SidebarData {
             title: t('Wallet'),
             url: '/wallet',
             icon: Wallet,
+            surface: SURFACE_REQUIREMENTS.wallet,
           },
           {
             title: t('Profile'),
             url: '/profile',
             icon: User,
+            surface: SURFACE_REQUIREMENTS.profile,
           },
         ],
       },
@@ -123,38 +132,44 @@ export function useSidebarData(): SidebarData {
             title: t('Channels'),
             url: '/channels',
             icon: Radio,
+            surface: SURFACE_REQUIREMENTS.channels,
           },
           {
             title: t('Models'),
-            url: '/models/metadata',
+            url: '/models',
             icon: Box,
+            surface: SURFACE_REQUIREMENTS.models,
           },
           {
             title: t('Users'),
             url: '/users',
             icon: Users,
+            surface: SURFACE_REQUIREMENTS.users,
           },
           {
             title: t('Redemption Codes'),
             url: '/redemption-codes',
             icon: Ticket,
+            surface: SURFACE_REQUIREMENTS.redemptionCodes,
           },
           {
             title: t('Subscriptions'),
             url: '/subscriptions',
             icon: CreditCard,
+            surface: SURFACE_REQUIREMENTS.subscriptions,
           },
           {
             title: t('System Info'),
             url: '/system-info',
             icon: ServerCog,
-            requiredRole: ROLE.SUPER_ADMIN,
+            surface: SURFACE_REQUIREMENTS.systemInfo,
           },
           {
             title: t('System Settings'),
             url: '/system-settings/site',
             activeUrls: ['/system-settings'],
             icon: Settings,
+            surface: SURFACE_REQUIREMENTS.systemSettings,
           },
         ],
       },

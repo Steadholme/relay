@@ -41,8 +41,10 @@ import {
 } from '@/components/ui/empty'
 import { Input } from '@/components/ui/input'
 import { Skeleton } from '@/components/ui/skeleton'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { useTableUrlState } from '@/hooks/use-table-url-state'
 import { formatQuota } from '@/lib/format'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 
 import { getApiKeys, searchApiKeys } from '../api'
@@ -191,6 +193,9 @@ export function ApiKeysTable() {
   const { refreshTrigger } = useApiKeys()
   const [now, setNow] = useState(() => Date.now())
   const columns = useApiKeysColumns(now)
+  // The list query resolves the same surface as the route guard: without an
+  // explicit allow it is never sent, even if the table somehow mounts.
+  const canRead = useSurfaceAllowed(SURFACE_REQUIREMENTS.apiKeys)
 
   useEffect(() => {
     const intervalId = window.setInterval(() => {
@@ -241,6 +246,7 @@ export function ApiKeysTable() {
       tokenFilter,
       refreshTrigger,
     ],
+    enabled: canRead,
     queryFn: async () => {
       const result = shouldSearch
         ? await searchApiKeys({

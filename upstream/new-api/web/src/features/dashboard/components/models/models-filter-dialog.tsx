@@ -46,9 +46,10 @@ import type {
   DashboardChartPreferences,
   DashboardFilters,
 } from '@/features/dashboard/types'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { getRollingDateRange, type TimeGranularity } from '@/lib/time'
 import { cn } from '@/lib/utils'
-import { useAuthStore } from '@/stores/auth-store'
 
 interface ModelsFilterProps {
   preferences: DashboardChartPreferences
@@ -98,9 +99,11 @@ const SectionDivider = ({ label }: { label: string }) => (
 
 export function ModelsFilter(props: ModelsFilterProps) {
   const { t } = useTranslation()
-  // 使用已缓存的用户数据，避免重复调用 API
-  const user = useAuthStore((state) => state.auth.user)
-  const isAdmin = user?.role && user.role >= 10
+  // Filtering by another user's name requires the fleet quota scope; managed
+  // sessions resolve it from the capability projection, never from local role.
+  const canFilterByUsername = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.dashboard.queries.modelFilterUsername
+  )
 
   const [open, setOpen] = useState(false)
   const [filters, setFilters] = useState<DashboardFilters>(
@@ -283,8 +286,8 @@ export function ModelsFilter(props: ModelsFilterProps) {
             </Select>
           </div>
 
-          {/* Admin-only fields */}
-          {isAdmin && (
+          {/* Cross-user filters require the fleet quota scope */}
+          {canFilterByUsername && (
             <>
               <SectionDivider label={t('Admin Only')} />
 

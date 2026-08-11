@@ -20,11 +20,13 @@ import type { QueryClient } from '@tanstack/react-query'
 import axios from 'axios'
 import { t } from 'i18next'
 
+import { isEnterpriseCapabilityProjection } from '@/lib/admin-permissions'
 import { publishAuthSessionEvent } from '@/lib/auth-session-sync'
 import {
   useAuthStore,
   type AuthBootstrapState,
   type AuthBundle,
+  type AuthorizationMode,
   type AuthUser,
   type LoginSession,
 } from '@/stores/auth-store'
@@ -56,7 +58,14 @@ export interface AuthTokenRotation {
   access_token: string
   token_type: string
   access_expires_at: number
+  // Mandatory on the wire: a rotation re-declares the session's authority
+  // mode. Missing, null, or malformed values fail validation and the rotation
+  // is rejected outright (fail closed, prior projection dropped).
+  authorization_mode: AuthorizationMode
   session: LoginSession
+  // Fresh projection snapshot issued with the rotated token. A rotation that
+  // omits it drops the previous snapshot (fail-closed replace, never reuse).
+  enterprise?: AuthBundle['enterprise']
 }
 
 export class AuthRotationError extends Error {
@@ -126,12 +135,23 @@ function hasValidTokenFields(value: Record<string, unknown>): boolean {
   )
 }
 
+function isAuthorizationMode(value: unknown): value is AuthorizationMode {
+  return value === 'managed' || value === 'legacy'
+}
+
 export function isAuthBundle(value: unknown): value is AuthBundle {
   if (!isRecord(value)) return false
   return (
     hasValidTokenFields(value) &&
     isAuthUser(value.user) &&
-    isLoginSession(value.session)
+    isLoginSession(value.session) &&
+    // The authorization mode is mandatory on the wire: a bundle that omits
+    // it, nulls it, or carries an unknown value is not a valid session and
+    // must never be accepted (no implicit legacy fallback).
+    isAuthorizationMode(value.authorization_mode) &&
+    (value.enterprise === undefined ||
+      value.enterprise === null ||
+      isEnterpriseCapabilityProjection(value.enterprise))
   )
 }
 
@@ -141,7 +161,11 @@ function isAuthTokenRotation(value: unknown): value is AuthTokenRotation {
     hasValidTokenFields(value) &&
     value.token_type === 'Bearer' &&
     isLoginSession(value.session) &&
-    value.session.current
+    value.session.current &&
+    isAuthorizationMode(value.authorization_mode) &&
+    (value.enterprise === undefined ||
+      value.enterprise === null ||
+      isEnterpriseCapabilityProjection(value.enterprise))
   )
 }
 
@@ -157,16 +181,30 @@ export function applyAuthBundle(
   }
 }
 
+// dropManagedProjection clears the managed capability snapshot so every
+// governed surface resolves unavailable (fail closed) until a fresh,
+// validated projection arrives. Used when a rotation response cannot be
+// trusted to carry the session's current authority.
+function dropManagedProjection(): void {
+  useAuthStore.getState().auth.setEnterprise(null)
+}
+
 export function applyAuthRotation(value: unknown): void {
   if (!isAuthTokenRotation(value)) {
+    // A rotation that fails validation must never leave the previous managed
+    // projection actionable: drop the snapshot so governed surfaces fail
+    // closed instead of acting on the stale one.
+    dropManagedProjection()
     throw new AuthRotationError('Invalid authentication rotation response')
   }
 
   const auth = useAuthStore.getState().auth
   if (!auth.user || !auth.session) {
+    dropManagedProjection()
     throw new AuthRotationError('Authentication rotation has no active session')
   }
   if (value.session.sid !== auth.session.sid) {
+    dropManagedProjection()
     throw new AuthRotationError('Authentication rotation session mismatch')
   }
 
@@ -175,8 +213,13 @@ export function applyAuthRotation(value: unknown): void {
       access_token: value.access_token,
       token_type: value.token_type,
       access_expires_at: value.access_expires_at,
+      // Rotation re-declares the session's authorization mode (mandatory,
+      // already validated) and replaces the projection snapshot outright; the
+      // previous snapshot is never reused.
+      authorization_mode: value.authorization_mode,
       session: value.session,
       user: auth.user,
+      enterprise: value.enterprise ?? null,
     },
     false
   )
@@ -351,12 +394,18 @@ function currentValidAuthBundle(): AuthBundle | null {
   ) {
     return null
   }
+  // A stored session without a declared mode is not a valid session: force a
+  // fresh, strictly validated refresh instead of reconstructing one locally.
+  const authorizationMode = auth.authorizationMode
+  if (!authorizationMode) return null
   return {
     access_token: auth.accessToken,
     token_type: 'Bearer',
     access_expires_at: auth.accessExpiresAt,
+    authorization_mode: authorizationMode,
     user: auth.user,
     session: auth.session,
+    enterprise: auth.enterprise,
   }
 }
 

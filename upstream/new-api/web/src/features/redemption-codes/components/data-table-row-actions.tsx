@@ -33,6 +33,8 @@ import {
   TooltipContent,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { updateRedemptionStatus } from '../api'
 import { REDEMPTION_STATUS, SUCCESS_MESSAGES } from '../constants'
@@ -74,31 +76,43 @@ export function DataTableRowActions<TData>({
 
   const canEdit = isEnabled && !isExpired
   const canToggle = !isUsed && !isExpired
+  // Capability gates (managed projection / legacy role) layer on top of the
+  // business-state rules above.
+  const canWrite = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.redemptionCodes.actions.write
+  )
+  const canDelete = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.redemptionCodes.actions.delete
+  )
+
+  if (!canWrite && !canDelete) return null
 
   return (
     <div className='-ml-1.5 flex items-center gap-1'>
-      <Tooltip>
-        <TooltipTrigger
-          render={
-            <Button
-              variant='ghost'
-              size='icon-sm'
-              onClick={() => {
-                setCurrentRow(redemption)
-                setOpen('update')
-              }}
-              disabled={!canEdit}
-              aria-label={t('Edit')}
-            />
-          }
-        >
-          <Edit />
-        </TooltipTrigger>
-        <TooltipContent>{t('Edit')}</TooltipContent>
-      </Tooltip>
+      {canWrite && (
+        <Tooltip>
+          <TooltipTrigger
+            render={
+              <Button
+                variant='ghost'
+                size='icon-sm'
+                onClick={() => {
+                  setCurrentRow(redemption)
+                  setOpen('update')
+                }}
+                disabled={!canEdit}
+                aria-label={t('Edit')}
+              />
+            }
+          >
+            <Edit />
+          </TooltipTrigger>
+          <TooltipContent>{t('Edit')}</TooltipContent>
+        </Tooltip>
+      )}
 
       <DataTableRowActionMenu ariaLabel={t('Open menu')} modal={false}>
-        {canToggle && (
+        {canWrite && canToggle && (
           <DropdownMenuItem onClick={handleToggleStatus}>
             {isEnabled ? (
               <>
@@ -117,19 +131,21 @@ export function DataTableRowActions<TData>({
             )}
           </DropdownMenuItem>
         )}
-        {canToggle && <DropdownMenuSeparator />}
-        <DropdownMenuItem
-          onClick={() => {
-            setCurrentRow(redemption)
-            setOpen('delete')
-          }}
-          className='text-destructive focus:text-destructive'
-        >
-          {t('Delete')}
-          <DropdownMenuShortcut>
-            <Trash2 size={16} />
-          </DropdownMenuShortcut>
-        </DropdownMenuItem>
+        {canWrite && canToggle && canDelete && <DropdownMenuSeparator />}
+        {canDelete && (
+          <DropdownMenuItem
+            onClick={() => {
+              setCurrentRow(redemption)
+              setOpen('delete')
+            }}
+            className='text-destructive focus:text-destructive'
+          >
+            {t('Delete')}
+            <DropdownMenuShortcut>
+              <Trash2 size={16} />
+            </DropdownMenuShortcut>
+          </DropdownMenuItem>
+        )}
       </DataTableRowActionMenu>
     </div>
   )

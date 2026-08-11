@@ -43,9 +43,15 @@ export async function getUserQuotaDates(
   },
   isAdmin = false
 ) {
-  const endpoint = isAdmin ? '/api/data' : '/api/data/self'
+  if (isAdmin) {
+    const res = await api.get<{ success: boolean; data: QuotaDataItem[] }>(
+      '/api/data',
+      { params }
+    )
+    return res.data
+  }
   const res = await api.get<{ success: boolean; data: QuotaDataItem[] }>(
-    endpoint,
+    '/api/data/self',
     { params }
   )
   return res.data
@@ -75,12 +81,19 @@ export async function getFlowQuotaDates(
   },
   isAdmin = false
 ) {
-  const endpoint = isAdmin ? '/api/data/flow' : '/api/data/flow/self'
+  if (isAdmin) {
+    const res = await api.get<{
+      success: boolean
+      data?: FlowQuotaDataItem[]
+      message?: string
+    }>('/api/data/flow', { params })
+    return res.data
+  }
   const res = await api.get<{
     success: boolean
     data?: FlowQuotaDataItem[]
     message?: string
-  }>(endpoint, { params })
+  }>('/api/data/flow/self', { params })
   return res.data
 }
 

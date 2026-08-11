@@ -18,7 +18,6 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { api } from '@/lib/api'
 
-import { SLUICE_EXCHANGE_PATH } from './constants'
 import type { SluiceExchangeResponse } from './lib/exchange'
 
 /**
@@ -29,7 +28,7 @@ import type { SluiceExchangeResponse } from './lib/exchange'
  * failed exchange surfaces through the SSO screen instead of a toast/redirect.
  */
 export async function requestSluiceExchange(): Promise<SluiceExchangeResponse> {
-  const res = await api.post(SLUICE_EXCHANGE_PATH, undefined, {
+  const res = await api.post('/api/user/auth/sluice', undefined, {
     skipAuthRefresh: true,
     skipErrorHandler: true,
     skipBusinessError: true,

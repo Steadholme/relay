@@ -21,7 +21,9 @@ import { getRouteApi } from '@tanstack/react-router'
 import { useTranslation } from 'react-i18next'
 
 import { Skeleton } from '@/components/ui/skeleton'
+import { useScopeAccess } from '@/hooks/use-route-access'
 import { formatLogQuota } from '@/lib/format'
+import { SCOPE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 
 import { getLogStats, getUserLogStats } from '../api'
@@ -49,12 +51,20 @@ function StatBadge(props: {
 
 export function CommonLogsStats() {
   const { t } = useTranslation()
-  const { isAdminView: isAdmin } = useLogsViewScope()
+  const { isAdminView } = useLogsViewScope('common')
+  const statsScope = useScopeAccess(SCOPE_REQUIREMENTS.usageLogStats)
   const searchParams = route.useSearch()
   const { sensitiveVisible } = useUsageLogsContext()
 
+  // The stats endpoints carry their own capability keys (log.stat-read for
+  // the fleet view, log.self-read for the own view). Never fire a request
+  // the session cannot authorize.
+  const isAdmin = isAdminView && statsScope.canAll
+  const statsEnabled = isAdmin || (!isAdminView && statsScope.canSelf)
+
   const { data: stats, isLoading } = useQuery({
     queryKey: ['usage-logs-stats', isAdmin, searchParams],
+    enabled: statsEnabled,
     queryFn: async () => {
       const params = buildApiParams({
         page: 1,
@@ -74,6 +84,10 @@ export function CommonLogsStats() {
     },
     placeholderData: (previousData) => previousData,
   })
+
+  if (!statsEnabled) {
+    return null
+  }
 
   if (isLoading) {
     return (

@@ -23,6 +23,8 @@ import {
   useSystemOptions,
 } from '@/features/system-settings/hooks/use-system-options'
 import useDialogState from '@/hooks/use-dialog'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { type PlanRecord, type SubscriptionsDialogType } from '../types'
 
@@ -49,7 +51,12 @@ export function SubscriptionsProvider({
   const [open, setOpen] = useDialogState<SubscriptionsDialogType>(null)
   const [currentRow, setCurrentRow] = useState<PlanRecord | null>(null)
   const [refreshTrigger, setRefreshTrigger] = useState(0)
-  const { data } = useSystemOptions()
+  // The compliance flag lives in system options (setting.read); never fire
+  // that query without the capability — the flag then reads as unconfirmed.
+  const canReadOptions = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.subscriptions.queries.options
+  )
+  const { data } = useSystemOptions({ enabled: canReadOptions })
   const complianceOptions = getOptionValue(data?.data, {
     'payment_setting.compliance_confirmed': false,
     'payment_setting.compliance_terms_version': '',

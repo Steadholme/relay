@@ -1,6 +1,7 @@
 package middleware
 
 import (
+	"errors"
 	"net/http"
 	"strings"
 	"time"
@@ -10,6 +11,7 @@ import (
 )
 
 const sluiceIdentityContextKey = "sluice_identity"
+const sluiceMFAContextKey = "sluice_mfa_assertion"
 
 // SSOOnlyRouteGuard makes native NewAPI authentication surfaces disappear in
 // SSO-only deployments. Relay token management under /api/token and token
@@ -51,16 +53,12 @@ func isNativeAuthRoute(path string) bool {
 
 func RequireSluiceIdentity() gin.HandlerFunc {
 	return func(c *gin.Context) {
-		identity, err := verifySluiceIdentity(c)
+		identity, err := resolveSluiceIdentity(c)
 		if err != nil {
-			c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
-				"success": false,
-				"code":    "SSO_IDENTITY_INVALID",
-				"message": "authenticated gateway identity is required",
-			})
+			writeSluiceIdentityError(c, err)
 			return
 		}
-		c.Set(sluiceIdentityContextKey, identity)
+		_ = identity
 		c.Next()
 	}
 }
@@ -81,12 +79,82 @@ func GetSluiceIdentity(c *gin.Context) (common.GatewayIdentity, bool) {
 			return identity, true
 		}
 	}
-	identity, err := verifySluiceIdentity(c)
+	identity, err := resolveSluiceIdentity(c)
 	if err != nil {
 		return common.GatewayIdentity{}, false
 	}
-	c.Set(sluiceIdentityContextKey, identity)
 	return identity, true
+}
+
+func GetSluiceMFAAssertion(c *gin.Context) (common.GatewayMFAAssertion, bool) {
+	value, exists := c.Get(sluiceMFAContextKey)
+	if !exists {
+		return common.GatewayMFAAssertion{}, false
+	}
+	assertion, ok := value.(common.GatewayMFAAssertion)
+	return assertion, ok
+}
+
+func resolveSluiceIdentity(c *gin.Context) (common.GatewayIdentity, error) {
+	var identity common.GatewayIdentity
+	if value, exists := c.Get(sluiceIdentityContextKey); exists {
+		if cached, ok := value.(common.GatewayIdentity); ok {
+			identity = cached
+		}
+	}
+	if identity.Subject == "" {
+		verified, err := verifySluiceIdentity(c)
+		if err != nil {
+			return common.GatewayIdentity{}, err
+		}
+		identity = verified
+	}
+	if common.TrustedMFAEnabled {
+		if _, ok := GetSluiceMFAAssertion(c); ok {
+			return identity, nil
+		}
+		assertion, verifyErr := common.VerifyGatewayMFAHeaders(
+			c.Request.Header,
+			common.MFAAssertionHMACKey,
+			common.MFAAssertionPreviousHMACKey,
+			identity.Subject,
+			common.MFAAssertionRoute,
+			common.MFAAssertionAudience,
+			time.Now(),
+		)
+		if verifyErr != nil {
+			return common.GatewayIdentity{}, verifyErr
+		}
+		c.Set(sluiceMFAContextKey, assertion)
+	}
+	c.Set(sluiceIdentityContextKey, identity)
+	return identity, nil
+}
+
+func writeSluiceIdentityError(c *gin.Context, err error) {
+	c.Header("Cache-Control", "private, no-store")
+	if errors.Is(err, common.ErrGatewayMFAKey) {
+		c.Header("Retry-After", "5")
+		c.AbortWithStatusJSON(http.StatusServiceUnavailable, gin.H{
+			"success": false,
+			"code":    "MFA_VERIFIER_UNAVAILABLE",
+			"message": http.StatusText(http.StatusServiceUnavailable),
+		})
+		return
+	}
+	if errors.Is(err, common.ErrGatewayMFAInvalid) {
+		c.AbortWithStatusJSON(http.StatusForbidden, gin.H{
+			"success": false,
+			"code":    "MFA_ASSERTION_INVALID",
+			"message": http.StatusText(http.StatusForbidden),
+		})
+		return
+	}
+	c.AbortWithStatusJSON(http.StatusUnauthorized, gin.H{
+		"success": false,
+		"code":    "SSO_IDENTITY_INVALID",
+		"message": "authenticated gateway identity is required",
+	})
 }
 
 func verifySluiceIdentity(c *gin.Context) (common.GatewayIdentity, error) {

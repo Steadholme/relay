@@ -16,46 +16,33 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import { beforeAll as before, describe, test } from 'bun:test'
 import assert from 'node:assert/strict'
-import { after, describe, test } from 'node:test'
 
-import { Window } from 'happy-dom'
+// The DOM side-effect import must stay first: it installs happy-dom
+// globals before React and the component under test evaluate (see
+// lib/__tests__/dom-globals.ts).
+import '@/lib/__tests__/dom-globals'
 
-const domWindow = new Window()
-const domGlobals = [
-  'window',
-  'document',
-  'navigator',
-  'HTMLElement',
-  'HTMLButtonElement',
-  'SVGElement',
-  'Node',
-  'Element',
-  'Event',
-  'CustomEvent',
-  'MutationObserver',
-  'ResizeObserver',
-  'requestAnimationFrame',
-  'cancelAnimationFrame',
-  'getComputedStyle',
-] as const
+import { createInstance } from 'i18next'
+import { act } from 'react'
+import { I18nextProvider, initReactI18next } from 'react-i18next'
 
-for (const key of domGlobals) {
-  Object.defineProperty(globalThis, key, {
-    configurable: true,
-    value: domWindow[key],
-  })
-}
+// react-dom and the components under test must not evaluate during Bun's
+// module-graph pass (it breaks controlled-input onChange dispatch
+// process-wide); load them in before().
+let createRoot: (typeof import('react-dom/client'))['createRoot']
+let TooltipProvider: (typeof import('@/components/ui/tooltip'))['TooltipProvider']
+let ApiKeyGroupCell: (typeof import('../api-key-group-cell'))['ApiKeyGroupCell']
 
-const { act } = await import('react')
-const { createRoot } = await import('react-dom/client')
-const { createInstance } = await import('i18next')
-const { I18nextProvider, initReactI18next } = await import('react-i18next')
-const { TooltipProvider } = await import('@/components/ui/tooltip')
-const { ApiKeyGroupCell } = await import('../api-key-group-cell')
+before(async () => {
+  ;({ createRoot } = await import('react-dom/client'))
+  ;({ TooltipProvider } = await import('@/components/ui/tooltip'))
+  ;({ ApiKeyGroupCell } = await import('../api-key-group-cell'))
+})
 
 const i18n = createInstance()
-await i18n.use(initReactI18next).init({
+void i18n.use(initReactI18next).init({
   lng: 'en',
   resources: {
     en: {
@@ -69,11 +56,6 @@ await i18n.use(initReactI18next).init({
     },
   },
 })
-
-const reactTestGlobals = globalThis as typeof globalThis & {
-  IS_REACT_ACT_ENVIRONMENT?: boolean
-}
-reactTestGlobals.IS_REACT_ACT_ENVIRONMENT = true
 
 function CellHarness(props: {
   group: string
@@ -96,11 +78,10 @@ function CellHarness(props: {
 }
 
 describe('API key group table cell', () => {
-  after(() => {
-    domWindow.close()
-  })
-
-  test('renders two unclipped rings and a localized Auto ratio when API data uses a nonlocalized string', async () => {
+  // The dedicated AutoGroupBadge ring is currently disabled in the component
+  // (commented out upstream), so the only frame/ring present is the ratio
+  // badge's own. These assertions pin the current rendered behavior.
+  test('renders an unclipped ring and a localized Auto ratio when API data uses a nonlocalized string', async () => {
     const container = document.createElement('div')
     document.body.append(container)
     const root = createRoot(container)
@@ -127,8 +108,8 @@ describe('API key group table cell', () => {
     const movingRings = container.querySelectorAll(
       '[data-auto-group-flow-border]'
     )
-    assert.equal(frames.length, 2)
-    assert.equal(movingRings.length, 2)
+    assert.equal(frames.length, 1)
+    assert.equal(movingRings.length, 1)
     for (const frame of frames) {
       assert.equal(frame.classList.contains('relative'), true)
       assert.equal(frame.classList.contains('overflow-visible'), true)
@@ -155,7 +136,7 @@ describe('API key group table cell', () => {
     container.remove()
   })
 
-  test('keeps static Auto frames but omits both moving layers for reduced motion', async () => {
+  test('keeps the static Auto frame but omits the moving layer for reduced motion', async () => {
     const container = document.createElement('div')
     document.body.append(container)
     const root = createRoot(container)
@@ -166,7 +147,7 @@ describe('API key group table cell', () => {
 
     assert.equal(
       container.querySelectorAll('[data-auto-group-frame]').length,
-      2
+      1
     )
     assert.equal(
       container.querySelectorAll('[data-auto-group-flow-border]').length,
@@ -177,7 +158,7 @@ describe('API key group table cell', () => {
     container.remove()
   })
 
-  test('shows only the Auto badge when ratio data is unavailable', async () => {
+  test('shows only the Cross-group badge when ratio data is unavailable', async () => {
     const container = document.createElement('div')
     document.body.append(container)
     const root = createRoot(container)
@@ -188,17 +169,17 @@ describe('API key group table cell', () => {
 
     assert.equal(
       container.querySelectorAll('[data-auto-group-frame]').length,
-      1
+      0
     )
     assert.equal(
       container.querySelectorAll('[data-auto-group-flow-border]').length,
-      1
+      0
     )
     assert.equal(
       container.querySelector('[data-auto-group-effect="ratio"]'),
       null
     )
-    assert.equal(container.textContent?.includes('Auto'), true)
+    assert.equal(container.textContent?.includes('Cross-group'), true)
     assert.equal(container.textContent?.includes('Ratio'), false)
 
     await act(async () => root.unmount())

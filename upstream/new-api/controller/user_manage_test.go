@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service/authz"
 
@@ -32,7 +33,8 @@ func setupManageUserTestDB(t *testing.T) *gorm.DB {
 	require.NoError(t, err)
 	model.DB, model.LOG_DB = db, db
 	require.NoError(t, db.AutoMigrate(
-		&model.User{}, &model.UserSession{}, &model.Log{}, &model.CasbinRule{}, &model.AuthzRole{},
+		&model.User{}, &model.UserSession{}, &model.Token{}, &model.ExternalIdentityClaim{},
+		&model.SluiceSubjectLifecycle{}, &model.Log{}, &model.CasbinRule{}, &model.AuthzRole{},
 	))
 
 	t.Cleanup(func() {
@@ -57,6 +59,24 @@ func performManageUserRequest(t *testing.T, body string) *httptest.ResponseRecor
 	c.Set("id", 9999)
 	c.Set("role", common.RoleRootUser)
 	c.Set("username", "root-operator")
+	ManageUser(c)
+	return recorder
+}
+
+func performManagedEnterpriseUserRequest(t *testing.T, body string, targetID int) *httptest.ResponseRecorder {
+	t.Helper()
+	gin.SetMode(gin.TestMode)
+	recorder := httptest.NewRecorder()
+	c, _ := gin.CreateTestContext(recorder)
+	c.Request = httptest.NewRequest(http.MethodPost, "/api/user/manage", strings.NewReader(body))
+	c.Request.Header.Set("Content-Type", "application/json")
+	c.Set("id", 9999)
+	c.Set("role", common.RoleCommonUser)
+	c.Set("username", "enterprise-operator")
+	c.Set("dashboard_principal", middleware.DashboardPrincipal{UserID: 9999, Subject: "user:operator", Managed: true})
+	c.Set("enterprise_permission", "newapi.user.admin-manage")
+	c.Set("enterprise_resource_type", "user")
+	c.Set("enterprise_resource_id", fmt.Sprintf("%d", targetID))
 	ManageUser(c)
 	return recorder
 }
@@ -86,6 +106,46 @@ func TestManageUserDisableAdvancesAuthVersionOnceAndRevokesSession(t *testing.T)
 	var session model.UserSession
 	require.NoError(t, db.First(&session, "sid = ?", "managed-disable-session").Error)
 	assert.Equal(t, model.UserSessionStatusRevoked, session.Status)
+}
+
+func TestManageUserDisableTakesManualOwnershipFromFrozenLifecycle(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	const subject = "keystone-manage-user-manual-disable"
+	user := model.User{
+		Username: "managed-lifecycle-disabled-user", Password: "password", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1,
+	}
+	require.NoError(t, db.Create(&user).Error)
+	require.NoError(t, db.Create(&model.ExternalIdentityClaim{
+		Provider: model.ExternalIdentityProviderSluice, Subject: subject, UserId: user.Id,
+	}).Error)
+
+	_, err := model.ApplySluiceLifecycleEvent(model.SluiceLifecycleEvent{
+		Subject: subject, State: model.SluiceLifecycleStateFrozen,
+		SourceEventID: "evt-manage-freeze", SourceVersion: 1, CorrelationID: "corr-manage-freeze",
+	})
+	require.NoError(t, err)
+	var row model.SluiceSubjectLifecycle
+	require.NoError(t, db.First(&row, "subject = ?", subject).Error)
+	require.True(t, row.DisabledByLifecycle)
+
+	recorder := performManageUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"disable"}`, user.Id))
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Contains(t, recorder.Body.String(), `"success":true`)
+	require.NoError(t, db.First(&row, "subject = ?", subject).Error)
+	require.False(t, row.DisabledByLifecycle, "manual disable must own the already-disabled state")
+
+	_, err = model.ApplySluiceLifecycleEvent(model.SluiceLifecycleEvent{
+		Subject: subject, State: model.SluiceLifecycleStateActive,
+		SourceEventID: "evt-manage-active", SourceVersion: 2, CorrelationID: "corr-manage-active",
+	})
+	require.NoError(t, err)
+	var persisted model.User
+	require.NoError(t, db.First(&persisted, user.Id).Error)
+	require.Equal(t, common.UserStatusDisabled, persisted.Status)
+	require.NoError(t, db.First(&row, "subject = ?", subject).Error)
+	require.Equal(t, model.SluiceLifecycleStateActive, row.State)
+	require.False(t, row.DisabledByLifecycle)
 }
 
 func TestManageUserDemoteAdvancesAuthVersionAndRevokesSessionsOnce(t *testing.T) {
@@ -158,4 +218,63 @@ func TestManageUserDeleteReturnsImmediatelyAndUnknownActionFails(t *testing.T) {
 	require.NoError(t, db.First(&unchanged, unchanged.Id).Error)
 	assert.EqualValues(t, 1, unchanged.AuthVersion)
 	assert.Equal(t, common.UserStatusEnabled, unchanged.Status)
+}
+
+func TestManagedEnterpriseUserCapabilityDoesNotDependOnLocalRoleHierarchy(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	target := model.User{
+		Username: "enterprise-root-target", Password: "password", Role: common.RoleRootUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "enterprise-root",
+	}
+	require.NoError(t, db.Create(&target).Error)
+
+	recorder := performManagedEnterpriseUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"disable"}`, target.Id), target.Id)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Contains(t, recorder.Body.String(), `"success":true`)
+
+	var updated model.User
+	require.NoError(t, db.First(&updated, target.Id).Error)
+	assert.Equal(t, common.UserStatusDisabled, updated.Status)
+}
+
+func TestManagedEnterpriseRequestCannotCreateLocalCasbinAuthority(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Set("id", 9999)
+	context.Set("role", common.RoleRootUser)
+	context.Set("dashboard_principal", middleware.DashboardPrincipal{UserID: 9999, Subject: "user:operator", Managed: true})
+	context.Set("enterprise_permission", "newapi.user.admin-write")
+	context.Set("enterprise_resource_type", "user")
+	context.Set("enterprise_resource_id", "42")
+
+	var touched bool
+	err := db.Transaction(func(tx *gorm.DB) error {
+		var err error
+		touched, err = updateAdminPermissionsForUserInTx(context, tx, 42, common.RoleAdminUser, map[string]map[string]bool{
+			"channel": {"read": true},
+		})
+		return err
+	})
+	require.ErrorContains(t, err, "disabled for managed identities")
+	require.False(t, touched)
+	var count int64
+	require.NoError(t, db.Model(&model.CasbinRule{}).Count(&count).Error)
+	require.Zero(t, count)
+}
+
+func TestManagedEnterpriseRequestCannotMutateLocalRole(t *testing.T) {
+	db := setupManageUserTestDB(t)
+	target := model.User{
+		Username: "enterprise-common-target", Password: "password", Role: common.RoleCommonUser,
+		Status: common.UserStatusEnabled, Group: "default", AuthVersion: 1, AffCode: "enterprise-common-role",
+	}
+	require.NoError(t, db.Create(&target).Error)
+
+	recorder := performManagedEnterpriseUserRequest(t, fmt.Sprintf(`{"id":%d,"action":"promote"}`, target.Id), target.Id)
+	require.Equal(t, http.StatusOK, recorder.Code)
+	require.Contains(t, recorder.Body.String(), `"success":false`)
+
+	var unchanged model.User
+	require.NoError(t, db.First(&unchanged, target.Id).Error)
+	require.Equal(t, common.RoleCommonUser, unchanged.Role)
 }

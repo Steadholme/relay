@@ -12,6 +12,7 @@ RUN CGO_ENABLED=1 GOOS=linux go build -buildvcs=false \
     -o /out/CLIProxyAPI ./cmd/server/
 
 FROM debian:bookworm-slim@sha256:f06537653ac770703bc45b4b113475bd402f451e85223f0f2837acbf89ab020a
+ARG CPA_PANEL_SHA256=88e1c7d0d0586d8e305e4ee18a61f57236ba1fffbfa89182cf7832bc83218a8f
 RUN apt-get update \
     && apt-get install -y --no-install-recommends ca-certificates tzdata wget \
     && rm -rf /var/lib/apt/lists/* \
@@ -19,8 +20,12 @@ RUN apt-get update \
     && chown -R 65532:65532 /opt/cpa /var/lib/cpa /run/cpa
 COPY --from=builder /out/CLIProxyAPI /opt/cpa/CLIProxyAPI
 COPY integration/cpa-entrypoint.sh /opt/cpa/entrypoint.sh
+COPY assets/cpa/management.html /opt/cpa/management.html
 COPY upstream/cli-proxy-api/LICENSE /licenses/CLIProxyAPI-LICENSE
-RUN chmod 0555 /opt/cpa/CLIProxyAPI /opt/cpa/entrypoint.sh
+COPY assets/cpa/LICENSE /licenses/CPA-Management-Center-LICENSE
+RUN echo "${CPA_PANEL_SHA256}  /opt/cpa/management.html" | sha256sum -c - \
+    && chmod 0555 /opt/cpa/CLIProxyAPI /opt/cpa/entrypoint.sh \
+    && chmod 0444 /opt/cpa/management.html /licenses/CLIProxyAPI-LICENSE /licenses/CPA-Management-Center-LICENSE
 USER 65532:65532
 EXPOSE 8317
 WORKDIR /var/lib/cpa

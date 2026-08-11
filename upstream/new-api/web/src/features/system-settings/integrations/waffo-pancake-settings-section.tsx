@@ -32,6 +32,8 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Textarea } from '@/components/ui/textarea'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { removeTrailingSlash } from './utils'
 import {
@@ -79,6 +81,14 @@ export function WaffoPancakeSettingsSection({
   onSelectedBindingChange,
 }: Props) {
   const { t } = useTranslation()
+  // Catalog verification is a pricing read; minting a store/product pair is a
+  // payment-provider write. Both stay fail-closed for managed sessions.
+  const canReadCatalog = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsPricing
+  )
+  const canWriteProvider = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsPayment.actions.providerWrite
+  )
 
   const [phase, setPhase] = React.useState<'idle' | 'verifying'>('idle')
   const [catalog, setCatalog] = React.useState<CatalogStore[]>([])
@@ -152,6 +162,7 @@ export function WaffoPancakeSettingsSection({
       privateKey: string,
       preselect?: { storeID?: string; productID?: string }
     ) => {
+      if (!canReadCatalog) return
       const serial = ++fetchSerialRef.current
       let stores: CatalogStore[]
       try {
@@ -220,12 +231,13 @@ export function WaffoPancakeSettingsSection({
       }
       setPhase('idle')
     },
-    [onSelectedBindingChange, productID, t]
+    [canReadCatalog, onSelectedBindingChange, productID, t]
   )
 
   const watchedMerchantID = values.WaffoPancakeMerchantID || ''
   const watchedPrivateKey = values.WaffoPancakePrivateKey || ''
   React.useEffect(() => {
+    if (!canReadCatalog) return
     const m = watchedMerchantID.trim()
     const k = watchedPrivateKey.trim()
     if (!m || !k) return
@@ -237,7 +249,12 @@ export function WaffoPancakeSettingsSection({
       void verifyAndFetchCatalog(m, k)
     }, 800)
     return () => clearTimeout(timer)
-  }, [watchedMerchantID, watchedPrivateKey, verifyAndFetchCatalog])
+  }, [
+    canReadCatalog,
+    watchedMerchantID,
+    watchedPrivateKey,
+    verifyAndFetchCatalog,
+  ])
 
   // Initial-load verify: GET /api/option/ strips PrivateKey so a returning
   // admin opens the page with empty key. Send blank creds in the body —
@@ -245,6 +262,7 @@ export function WaffoPancakeSettingsSection({
   const initialLoadRef = React.useRef(false)
   React.useEffect(() => {
     if (initialLoadRef.current) return
+    if (!canReadCatalog) return
     if (!defaultValues.WaffoPancakeMerchantID.trim()) return
     initialLoadRef.current = true
     const timer = window.setTimeout(() => {
@@ -252,7 +270,11 @@ export function WaffoPancakeSettingsSection({
       void verifyAndFetchCatalog('', '')
     }, 0)
     return () => window.clearTimeout(timer)
-  }, [defaultValues.WaffoPancakeMerchantID, verifyAndFetchCatalog])
+  }, [
+    canReadCatalog,
+    defaultValues.WaffoPancakeMerchantID,
+    verifyAndFetchCatalog,
+  ])
 
   // Returns typed creds when the operator edited either field; otherwise
   // blanks so the backend falls back to persisted creds. Without this,
@@ -270,6 +292,7 @@ export function WaffoPancakeSettingsSection({
   // The minted product's SuccessURL is pinned to the current Return URL
   // field, so we prompt before creating when that field is empty.
   const handleCreatePair = async () => {
+    if (!canWriteProvider) return
     if (!credsReady) {
       toast.error(
         t('Fill in both Merchant ID and API Private Key before creating.')
@@ -509,17 +532,19 @@ export function WaffoPancakeSettingsSection({
                 }
                 className='flex-1'
               />
-              <Button
-                type='button'
-                variant='outline'
-                onClick={handleCreatePair}
-                disabled={creatingPair || verifying || !credsReady}
-                className='shrink-0'
-              >
-                {creatingPair
-                  ? t('Creating...')
-                  : `+ ${t('Create')} ${DEFAULT_NEW_PAIR_NAME}`}
-              </Button>
+              {canWriteProvider && (
+                <Button
+                  type='button'
+                  variant='outline'
+                  onClick={handleCreatePair}
+                  disabled={creatingPair || verifying || !credsReady}
+                  className='shrink-0'
+                >
+                  {creatingPair
+                    ? t('Creating...')
+                    : `+ ${t('Create')} ${DEFAULT_NEW_PAIR_NAME}`}
+                </Button>
+              )}
             </div>
             <p className='text-muted-foreground text-xs'>
               {t(

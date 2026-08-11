@@ -1,0 +1,594 @@
+{
+  "schema_version": 1,
+  "permissions": [
+    { "key": "newapi.ability.read", "risk": "low" },
+    { "key": "newapi.ability.repair", "risk": "high" },
+    { "key": "newapi.channel.operate", "risk": "medium" },
+    { "key": "newapi.channel.read", "risk": "low" },
+    { "key": "newapi.channel.secret-view", "risk": "critical" },
+    { "key": "newapi.channel.sensitive-write", "risk": "critical" },
+    { "key": "newapi.channel.write", "risk": "high" },
+    { "key": "newapi.checkin.read", "risk": "low" },
+    { "key": "newapi.checkin.write", "risk": "medium" },
+    { "key": "newapi.console.enter", "risk": "critical", "principal_class": "human" },
+    { "key": "newapi.deployment.create", "risk": "high" },
+    { "key": "newapi.deployment.delete", "risk": "critical" },
+    { "key": "newapi.deployment.log-read", "risk": "low" },
+    { "key": "newapi.deployment.read", "risk": "low" },
+    { "key": "newapi.deployment.test", "risk": "medium" },
+    { "key": "newapi.deployment.write", "risk": "high" },
+    { "key": "newapi.finance.compliance-write", "risk": "critical" },
+    { "key": "newapi.finance.payment-create", "risk": "critical" },
+    { "key": "newapi.finance.provider-write", "risk": "critical" },
+    { "key": "newapi.finance.subscription-purchase", "risk": "critical" },
+    { "key": "newapi.finance.topup-complete", "risk": "critical" },
+    { "key": "newapi.finance.topup-create", "risk": "critical" },
+    { "key": "newapi.finance.topup-read", "risk": "low" },
+    { "key": "newapi.finance.topup-read-all", "risk": "low" },
+    { "key": "newapi.group.create", "risk": "high" },
+    { "key": "newapi.group.delete", "risk": "critical" },
+    { "key": "newapi.group.read", "risk": "low" },
+    { "key": "newapi.group.self-read", "risk": "low" },
+    { "key": "newapi.group.write", "risk": "high" },
+    { "key": "newapi.jml.apply", "risk": "critical", "principal_class": "service" },
+    { "key": "newapi.log.affinity-read", "risk": "low" },
+    { "key": "newapi.log.cleanup", "risk": "critical" },
+    { "key": "newapi.log.read", "risk": "low" },
+    { "key": "newapi.log.self-read", "risk": "low" },
+    { "key": "newapi.log.stat-read", "risk": "low" },
+    { "key": "newapi.midjourney.read", "risk": "low" },
+    { "key": "newapi.midjourney.self-read", "risk": "low" },
+    { "key": "newapi.model.catalog-read", "risk": "low" },
+    { "key": "newapi.model.channel-read", "risk": "low" },
+    { "key": "newapi.model.metadata-create", "risk": "high" },
+    { "key": "newapi.model.metadata-delete", "risk": "critical" },
+    { "key": "newapi.model.metadata-read", "risk": "low" },
+    { "key": "newapi.model.metadata-write", "risk": "high" },
+    { "key": "newapi.model.missing-read", "risk": "low" },
+    { "key": "newapi.model.playground-use", "risk": "medium" },
+    { "key": "newapi.model.self-read", "risk": "low" },
+    { "key": "newapi.model.upstream-preview", "risk": "medium" },
+    { "key": "newapi.model.upstream-sync", "risk": "high" },
+    { "key": "newapi.oauth.binding-delete", "risk": "critical" },
+    { "key": "newapi.oauth.binding-read", "risk": "low" },
+    { "key": "newapi.oauth.provider-create", "risk": "high" },
+    { "key": "newapi.oauth.provider-delete", "risk": "critical" },
+    { "key": "newapi.oauth.provider-discover", "risk": "medium" },
+    { "key": "newapi.oauth.provider-read", "risk": "low" },
+    { "key": "newapi.oauth.provider-write", "risk": "high" },
+    { "key": "newapi.oauth.self-bind", "risk": "high" },
+    { "key": "newapi.performance.log-delete", "risk": "critical" },
+    { "key": "newapi.performance.log-read", "risk": "low" },
+    { "key": "newapi.performance.manage", "risk": "critical" },
+    { "key": "newapi.performance.read", "risk": "low" },
+    { "key": "newapi.permission.catalog-read", "risk": "low" },
+    { "key": "newapi.pricing.payment-quote", "risk": "medium" },
+    { "key": "newapi.pricing.read", "risk": "low" },
+    { "key": "newapi.pricing.subscription-read", "risk": "low" },
+    { "key": "newapi.pricing.sync", "risk": "high" },
+    { "key": "newapi.pricing.write", "risk": "critical" },
+    { "key": "newapi.quota.affiliation-transfer", "risk": "critical" },
+    { "key": "newapi.quota.flow-read", "risk": "low" },
+    { "key": "newapi.quota.manage", "risk": "critical" },
+    { "key": "newapi.quota.read", "risk": "low" },
+    { "key": "newapi.quota.self-read", "risk": "low" },
+    { "key": "newapi.quota.user-read", "risk": "low" },
+    { "key": "newapi.redemption.create", "risk": "critical" },
+    { "key": "newapi.redemption.delete", "risk": "critical" },
+    { "key": "newapi.redemption.read", "risk": "low" },
+    { "key": "newapi.redemption.write", "risk": "high" },
+    { "key": "newapi.setting.read", "risk": "low" },
+    { "key": "newapi.setting.self-write", "risk": "high" },
+    { "key": "newapi.setting.write", "risk": "critical" },
+    { "key": "newapi.subscription.bind", "risk": "critical" },
+    { "key": "newapi.subscription.delete", "risk": "critical" },
+    { "key": "newapi.subscription.invalidate", "risk": "critical" },
+    { "key": "newapi.subscription.plan-create", "risk": "high" },
+    { "key": "newapi.subscription.plan-read", "risk": "low" },
+    { "key": "newapi.subscription.plan-write", "risk": "high" },
+    { "key": "newapi.subscription.self-read", "risk": "low" },
+    { "key": "newapi.subscription.self-write", "risk": "high" },
+    { "key": "newapi.subscription.user-create", "risk": "critical" },
+    { "key": "newapi.subscription.user-read", "risk": "low" },
+    { "key": "newapi.subscription.user-reset", "risk": "critical" },
+    { "key": "newapi.system.cache-manage", "risk": "critical" },
+    { "key": "newapi.system.cache-read", "risk": "low" },
+    { "key": "newapi.system.instance-delete", "risk": "critical" },
+    { "key": "newapi.system.instance-read", "risk": "low" },
+    { "key": "newapi.system.status-test", "risk": "medium" },
+    { "key": "newapi.system.task-read", "risk": "low" },
+    { "key": "newapi.system.task-run", "risk": "critical" },
+    { "key": "newapi.task.content-read", "risk": "medium" },
+    { "key": "newapi.task.read", "risk": "low" },
+    { "key": "newapi.task.self-read", "risk": "low" },
+    { "key": "newapi.token.auto-group-read", "risk": "low" },
+    { "key": "newapi.token.batch-delete", "risk": "critical" },
+    { "key": "newapi.token.batch-key-view", "risk": "critical" },
+    { "key": "newapi.token.create", "risk": "high" },
+    { "key": "newapi.token.delete", "risk": "critical" },
+    { "key": "newapi.token.key-view", "risk": "critical" },
+    { "key": "newapi.token.read", "risk": "low" },
+    { "key": "newapi.token.write", "risk": "high" },
+    { "key": "newapi.user.access-token-rotate", "risk": "critical" },
+    { "key": "newapi.user.admin-create", "risk": "critical" },
+    { "key": "newapi.user.admin-delete", "risk": "critical" },
+    { "key": "newapi.user.admin-manage", "risk": "critical" },
+    { "key": "newapi.user.admin-read", "risk": "low" },
+    { "key": "newapi.user.admin-write", "risk": "high" },
+    { "key": "newapi.user.affiliation-read", "risk": "low" },
+    { "key": "newapi.user.binding-delete", "risk": "critical" },
+    { "key": "newapi.user.passkey-read", "risk": "low" },
+    { "key": "newapi.user.passkey-write", "risk": "critical" },
+    { "key": "newapi.user.security-read", "risk": "low" },
+    { "key": "newapi.user.security-reset", "risk": "critical" },
+    { "key": "newapi.user.security-verify", "risk": "high" },
+    { "key": "newapi.user.self-delete", "risk": "critical" },
+    { "key": "newapi.user.self-read", "risk": "low" },
+    { "key": "newapi.user.self-write", "risk": "high" },
+    { "key": "newapi.user.session-read", "risk": "low" },
+    { "key": "newapi.user.session-revoke", "risk": "critical" },
+    { "key": "newapi.user.twofa-read", "risk": "low" },
+    { "key": "newapi.user.twofa-write", "risk": "critical" },
+    { "key": "newapi.vendor.create", "risk": "high" },
+    { "key": "newapi.vendor.delete", "risk": "critical" },
+    { "key": "newapi.vendor.read", "risk": "low" },
+    { "key": "newapi.vendor.write", "risk": "high" }
+  ],
+  "entries": [
+    {
+      "name": "ai-console",
+      "host": "ai.w33d.xyz",
+      "permission": "newapi.console.enter",
+      "principal_class": "human",
+      "auth": "sluice-sso"
+    }
+  ],
+  "route_groups": [
+    {
+      "base_path": "/api",
+      "legacy": { "mode": "authenticated" },
+      "routes": [
+        { "method": "GET", "path": "/models", "permission": "newapi.model.catalog-read", "resource": { "type": "model", "source": "collection" } },
+        { "method": "GET", "path": "/status/test", "permission": "newapi.system.status-test", "resource": { "type": "system", "source": "static", "id": "control-plane" }, "legacy": { "mode": "admin" } },
+        { "method": "POST", "path": "/oauth/email/bind", "permission": "newapi.oauth.self-bind", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/oauth/wechat/bind", "permission": "newapi.oauth.self-bind", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/oauth/telegram/bind/start", "permission": "newapi.oauth.self-bind", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/verify", "permission": "newapi.user.security-verify", "resource": { "type": "user", "source": "principal" } }
+      ]
+    },
+    {
+      "base_path": "/api/user",
+      "legacy": { "mode": "authenticated" },
+      "routes": [
+        { "method": "GET", "path": "/sessions", "permission": "newapi.user.session-read", "resource": { "type": "user", "source": "principal" } },
+        { "method": "DELETE", "path": "/sessions/:sid", "permission": "newapi.user.session-revoke", "resource": { "type": "session", "source": "path", "field": "sid", "format": "identifier" } },
+        { "method": "POST", "path": "/sessions/revoke-others", "permission": "newapi.user.session-revoke", "resource": { "type": "session", "source": "collection" } },
+        { "method": "GET", "path": "/self/groups", "permission": "newapi.group.self-read", "resource": { "type": "user", "source": "principal" } },
+        { "method": "GET", "path": "/self", "permission": "newapi.user.self-read", "resource": { "type": "user", "source": "principal" } },
+        { "method": "GET", "path": "/models", "permission": "newapi.model.self-read", "resource": { "type": "user", "source": "principal" } },
+        { "method": "PUT", "path": "/self", "permission": "newapi.user.self-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "DELETE", "path": "/self", "permission": "newapi.user.self-delete", "resource": { "type": "user", "source": "principal" } },
+        { "method": "GET", "path": "/token", "permission": "newapi.user.access-token-rotate", "resource": { "type": "user", "source": "principal" }, "audit": true },
+        { "method": "GET", "path": "/passkey", "permission": "newapi.user.passkey-read", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/passkey/register/begin", "permission": "newapi.user.passkey-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/passkey/register/finish", "permission": "newapi.user.passkey-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/passkey/verify/begin", "permission": "newapi.user.passkey-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/passkey/verify/finish", "permission": "newapi.user.passkey-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "DELETE", "path": "/passkey", "permission": "newapi.user.passkey-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "GET", "path": "/aff", "permission": "newapi.user.affiliation-read", "resource": { "type": "user", "source": "principal" } },
+        { "method": "GET", "path": "/topup/info", "permission": "newapi.pricing.read", "resource": { "type": "pricing", "source": "static", "id": "topup" } },
+        { "method": "GET", "path": "/topup/self", "permission": "newapi.finance.topup-read", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/topup", "permission": "newapi.finance.topup-create", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/pay", "permission": "newapi.finance.payment-create", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/amount", "permission": "newapi.pricing.payment-quote", "resource": { "type": "pricing", "source": "static", "id": "epay" } },
+        { "method": "POST", "path": "/stripe/pay", "permission": "newapi.finance.payment-create", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/stripe/amount", "permission": "newapi.pricing.payment-quote", "resource": { "type": "pricing", "source": "static", "id": "stripe" } },
+        { "method": "POST", "path": "/creem/pay", "permission": "newapi.finance.payment-create", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/waffo/amount", "permission": "newapi.pricing.payment-quote", "resource": { "type": "pricing", "source": "static", "id": "waffo" } },
+        { "method": "POST", "path": "/waffo/pay", "permission": "newapi.finance.payment-create", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/waffo-pancake/amount", "permission": "newapi.pricing.payment-quote", "resource": { "type": "pricing", "source": "static", "id": "waffo-pancake" } },
+        { "method": "POST", "path": "/waffo-pancake/pay", "permission": "newapi.finance.payment-create", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/aff_transfer", "permission": "newapi.quota.affiliation-transfer", "resource": { "type": "user", "source": "principal" } },
+        { "method": "PUT", "path": "/setting", "permission": "newapi.setting.self-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "GET", "path": "/2fa/status", "permission": "newapi.user.twofa-read", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/2fa/setup", "permission": "newapi.user.twofa-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/2fa/enable", "permission": "newapi.user.twofa-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/2fa/disable", "permission": "newapi.user.twofa-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/2fa/backup_codes", "permission": "newapi.user.twofa-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "GET", "path": "/checkin", "permission": "newapi.checkin.read", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/checkin", "permission": "newapi.checkin.write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "GET", "path": "/oauth/bindings", "permission": "newapi.oauth.binding-read", "resource": { "type": "user", "source": "principal" } },
+        { "method": "DELETE", "path": "/oauth/bindings/:provider_id", "permission": "newapi.oauth.binding-delete", "resource": { "type": "oauth-provider", "source": "path", "field": "provider_id", "format": "integer" } },
+
+        { "method": "GET", "path": "/", "permission": "newapi.user.admin-read", "resource": { "type": "user", "source": "collection" }, "legacy": { "mode": "admin" } },
+        { "method": "GET", "path": "/topup", "permission": "newapi.finance.topup-read-all", "resource": { "type": "topup", "source": "collection" }, "legacy": { "mode": "admin" } },
+        { "method": "POST", "path": "/topup/complete", "permission": "newapi.finance.topup-complete", "resource": { "type": "topup", "source": "collection" }, "legacy": { "mode": "admin" } },
+        { "method": "GET", "path": "/search", "permission": "newapi.user.admin-read", "resource": { "type": "user", "source": "collection" }, "legacy": { "mode": "admin" } },
+        { "method": "GET", "path": "/:id/oauth/bindings", "permission": "newapi.oauth.binding-read", "resource": { "type": "user", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "admin" } },
+        { "method": "DELETE", "path": "/:id/oauth/bindings/:provider_id", "permission": "newapi.oauth.binding-delete", "resource": { "type": "user", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "admin" } },
+        { "method": "DELETE", "path": "/:id/bindings/:binding_type", "permission": "newapi.user.binding-delete", "resource": { "type": "user", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "admin" } },
+        { "method": "GET", "path": "/:id", "permission": "newapi.user.admin-read", "resource": { "type": "user", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "admin" } },
+        { "method": "POST", "path": "/", "permission": "newapi.user.admin-create", "resource": { "type": "user", "source": "collection" }, "legacy": { "mode": "admin" } },
+        { "method": "POST", "path": "/manage", "permission": "newapi.user.admin-manage", "resource": { "type": "user", "source": "body", "field": "id", "format": "integer" }, "legacy": { "mode": "admin" } },
+        { "method": "PUT", "path": "/", "permission": "newapi.user.admin-write", "resource": { "type": "user", "source": "body", "field": "id", "format": "integer" }, "legacy": { "mode": "admin" } },
+        { "method": "DELETE", "path": "/:id", "permission": "newapi.user.admin-delete", "resource": { "type": "user", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "admin" } },
+        { "method": "DELETE", "path": "/:id/reset_passkey", "permission": "newapi.user.security-reset", "resource": { "type": "user", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "admin" } },
+        { "method": "GET", "path": "/2fa/stats", "permission": "newapi.user.security-read", "resource": { "type": "user", "source": "collection" }, "legacy": { "mode": "admin" } },
+        { "method": "DELETE", "path": "/:id/2fa", "permission": "newapi.user.security-reset", "resource": { "type": "user", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "admin" } }
+      ]
+    },
+    {
+      "base_path": "/api/subscription",
+      "legacy": { "mode": "authenticated" },
+      "routes": [
+        { "method": "GET", "path": "/plans", "permission": "newapi.pricing.subscription-read", "resource": { "type": "subscription-plan", "source": "collection" } },
+        { "method": "GET", "path": "/self", "permission": "newapi.subscription.self-read", "resource": { "type": "user", "source": "principal" } },
+        { "method": "PUT", "path": "/self/preference", "permission": "newapi.subscription.self-write", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/balance/pay", "permission": "newapi.finance.subscription-purchase", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/epay/pay", "permission": "newapi.finance.subscription-purchase", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/stripe/pay", "permission": "newapi.finance.subscription-purchase", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/creem/pay", "permission": "newapi.finance.subscription-purchase", "resource": { "type": "user", "source": "principal" } },
+        { "method": "POST", "path": "/waffo-pancake/pay", "permission": "newapi.finance.subscription-purchase", "resource": { "type": "user", "source": "principal" } }
+      ]
+    },
+    {
+      "base_path": "/api/subscription/admin",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/plans", "permission": "newapi.subscription.plan-read", "resource": { "type": "subscription-plan", "source": "collection" } },
+        { "method": "POST", "path": "/plans", "permission": "newapi.subscription.plan-create", "resource": { "type": "subscription-plan", "source": "collection" } },
+        { "method": "PUT", "path": "/plans/:id", "permission": "newapi.subscription.plan-write", "resource": { "type": "subscription-plan", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "PATCH", "path": "/plans/:id", "permission": "newapi.subscription.plan-write", "resource": { "type": "subscription-plan", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/bind", "permission": "newapi.subscription.bind", "resource": { "type": "subscription", "source": "collection" } },
+        { "method": "POST", "path": "/plans/:id/subscriptions/reset", "permission": "newapi.subscription.user-reset", "resource": { "type": "subscription-plan", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "GET", "path": "/users/:id/subscriptions", "permission": "newapi.subscription.user-read", "resource": { "type": "user", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/users/:id/subscriptions", "permission": "newapi.subscription.user-create", "resource": { "type": "user", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/users/:id/subscriptions/reset", "permission": "newapi.subscription.user-reset", "resource": { "type": "user", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/user_subscriptions/:id/invalidate", "permission": "newapi.subscription.invalidate", "resource": { "type": "subscription", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "DELETE", "path": "/user_subscriptions/:id", "permission": "newapi.subscription.delete", "resource": { "type": "subscription", "source": "path", "field": "id", "format": "integer" } }
+      ]
+    },
+    {
+      "base_path": "/api/option",
+      "legacy": { "mode": "root" },
+      "routes": [
+        { "method": "GET", "path": "/", "permission": "newapi.setting.read", "resource": { "type": "setting", "source": "static", "id": "system" } },
+        { "method": "PUT", "path": "/", "permission": "newapi.setting.write", "resource": { "type": "setting", "source": "static", "id": "system" } },
+        { "method": "POST", "path": "/payment_compliance", "permission": "newapi.finance.compliance-write", "resource": { "type": "setting", "source": "static", "id": "payment-compliance" } },
+        { "method": "GET", "path": "/channel_affinity_cache", "permission": "newapi.system.cache-read", "resource": { "type": "cache", "source": "static", "id": "channel-affinity" } },
+        { "method": "DELETE", "path": "/channel_affinity_cache", "permission": "newapi.system.cache-manage", "resource": { "type": "cache", "source": "static", "id": "channel-affinity" } },
+        { "method": "POST", "path": "/rest_model_ratio", "permission": "newapi.pricing.write", "resource": { "type": "pricing", "source": "static", "id": "model-ratio" } },
+        { "method": "GET", "path": "/waffo-pancake/catalog", "permission": "newapi.pricing.read", "resource": { "type": "pricing", "source": "static", "id": "waffo-pancake" } },
+        { "method": "POST", "path": "/waffo-pancake/pair", "permission": "newapi.finance.provider-write", "resource": { "type": "payment-provider", "source": "static", "id": "waffo-pancake" } },
+        { "method": "POST", "path": "/waffo-pancake/save", "permission": "newapi.finance.provider-write", "resource": { "type": "payment-provider", "source": "static", "id": "waffo-pancake" } },
+        { "method": "POST", "path": "/waffo-pancake/subscription-product", "permission": "newapi.finance.provider-write", "resource": { "type": "payment-provider", "source": "static", "id": "waffo-pancake" } },
+        { "method": "GET", "path": "/waffo-pancake/subscription-product-options", "permission": "newapi.pricing.read", "resource": { "type": "pricing", "source": "static", "id": "waffo-pancake-subscription" } }
+      ]
+    },
+    {
+      "base_path": "/api/custom-oauth-provider",
+      "legacy": { "mode": "root" },
+      "routes": [
+        { "method": "POST", "path": "/discovery", "permission": "newapi.oauth.provider-discover", "resource": { "type": "oauth-provider", "source": "collection" } },
+        { "method": "GET", "path": "/", "permission": "newapi.oauth.provider-read", "resource": { "type": "oauth-provider", "source": "collection" } },
+        { "method": "GET", "path": "/:id", "permission": "newapi.oauth.provider-read", "resource": { "type": "oauth-provider", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/", "permission": "newapi.oauth.provider-create", "resource": { "type": "oauth-provider", "source": "collection" } },
+        { "method": "PUT", "path": "/:id", "permission": "newapi.oauth.provider-write", "resource": { "type": "oauth-provider", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "DELETE", "path": "/:id", "permission": "newapi.oauth.provider-delete", "resource": { "type": "oauth-provider", "source": "path", "field": "id", "format": "integer" } }
+      ]
+    },
+    {
+      "base_path": "/api/performance",
+      "legacy": { "mode": "root" },
+      "routes": [
+        { "method": "GET", "path": "/stats", "permission": "newapi.performance.read", "resource": { "type": "performance", "source": "static", "id": "runtime" } },
+        { "method": "DELETE", "path": "/disk_cache", "permission": "newapi.performance.manage", "resource": { "type": "cache", "source": "static", "id": "disk" } },
+        { "method": "POST", "path": "/reset_stats", "permission": "newapi.performance.manage", "resource": { "type": "performance", "source": "static", "id": "statistics" } },
+        { "method": "POST", "path": "/gc", "permission": "newapi.performance.manage", "resource": { "type": "performance", "source": "static", "id": "garbage-collector" } },
+        { "method": "GET", "path": "/logs", "permission": "newapi.performance.log-read", "resource": { "type": "system-log", "source": "collection" } },
+        { "method": "DELETE", "path": "/logs", "permission": "newapi.performance.log-delete", "resource": { "type": "system-log", "source": "collection" } }
+      ]
+    },
+    {
+      "base_path": "/api/ratio_sync",
+      "legacy": { "mode": "root" },
+      "routes": [
+        { "method": "GET", "path": "/channels", "permission": "newapi.pricing.sync", "resource": { "type": "channel", "source": "collection" } },
+        { "method": "POST", "path": "/fetch", "permission": "newapi.pricing.sync", "resource": { "type": "channel", "source": "collection" } }
+      ]
+    },
+    {
+      "base_path": "/api/channel",
+      "legacy": { "mode": "casbin", "resource": "channel", "action": "read" },
+      "routes": [
+        { "method": "POST", "path": "/:id/key", "permission": "newapi.channel.secret-view", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "root" } },
+        { "method": "GET", "path": "/", "permission": "newapi.channel.read", "resource": { "type": "channel", "source": "collection" } },
+        { "method": "GET", "path": "/search", "permission": "newapi.channel.read", "resource": { "type": "channel", "source": "collection" } },
+        { "method": "GET", "path": "/models", "permission": "newapi.model.channel-read", "resource": { "type": "channel", "source": "collection" } },
+        { "method": "GET", "path": "/models_enabled", "permission": "newapi.ability.read", "resource": { "type": "ability", "source": "collection" } },
+        { "method": "GET", "path": "/ops", "permission": "newapi.channel.read", "resource": { "type": "channel", "source": "collection" } },
+        { "method": "GET", "path": "/:id", "permission": "newapi.channel.read", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "GET", "path": "/test", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } },
+        { "method": "GET", "path": "/test/:id", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } },
+        { "method": "GET", "path": "/update_balance", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" }, "audit": true },
+        { "method": "GET", "path": "/update_balance/:id", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" }, "audit": true },
+        { "method": "POST", "path": "/", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "sensitive_write" } },
+        { "method": "PUT", "path": "/", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "body", "field": "id", "format": "integer" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "write" } },
+        { "method": "POST", "path": "/status/batch", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } },
+        { "method": "POST", "path": "/:id/status", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } },
+        { "method": "DELETE", "path": "/disabled", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "sensitive_write" } },
+        { "method": "POST", "path": "/tag/disabled", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } },
+        { "method": "POST", "path": "/tag/enabled", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } },
+        { "method": "PUT", "path": "/tag", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "write" } },
+        { "method": "DELETE", "path": "/:id", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "sensitive_write" } },
+        { "method": "POST", "path": "/batch", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "sensitive_write" } },
+        { "method": "POST", "path": "/fix", "permission": "newapi.ability.repair", "resource": { "type": "ability", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } },
+        { "method": "GET", "path": "/fetch_models/:id", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } },
+        { "method": "POST", "path": "/fetch_models", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "sensitive_write" } },
+        { "method": "POST", "path": "/:id/codex/refresh", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "sensitive_write" } },
+        { "method": "GET", "path": "/:id/codex/usage", "permission": "newapi.channel.read", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "GET", "path": "/:id/codex/usage/reset-credits", "permission": "newapi.channel.read", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/:id/codex/usage/reset", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } },
+        { "method": "POST", "path": "/ollama/pull", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "sensitive_write" } },
+        { "method": "POST", "path": "/ollama/pull/stream", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "sensitive_write" } },
+        { "method": "DELETE", "path": "/ollama/delete", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "sensitive_write" } },
+        { "method": "GET", "path": "/ollama/version/:id", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "sensitive_write" } },
+        { "method": "POST", "path": "/batch/tag", "permission": "newapi.channel.write", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "write" } },
+        { "method": "GET", "path": "/tag/models", "permission": "newapi.channel.read", "resource": { "type": "channel", "source": "collection" } },
+        { "method": "POST", "path": "/copy/:id", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "path", "field": "id", "format": "integer" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "sensitive_write" } },
+        { "method": "POST", "path": "/multi_key/manage", "permission": "newapi.channel.sensitive-write", "resource": { "type": "channel", "source": "body", "field": "channel_id", "format": "integer" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } },
+        { "method": "POST", "path": "/upstream_updates/apply", "permission": "newapi.channel.write", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "write" } },
+        { "method": "POST", "path": "/upstream_updates/apply_all", "permission": "newapi.channel.write", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "write" } },
+        { "method": "POST", "path": "/upstream_updates/detect", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } },
+        { "method": "POST", "path": "/upstream_updates/detect_all", "permission": "newapi.channel.operate", "resource": { "type": "channel", "source": "collection" }, "legacy": { "mode": "casbin", "resource": "channel", "action": "operate" } }
+      ]
+    },
+    {
+      "base_path": "/api/authz",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/catalog", "permission": "newapi.permission.catalog-read", "resource": { "type": "permission", "source": "collection" } }
+      ]
+    },
+    {
+      "base_path": "/api/token",
+      "legacy": { "mode": "authenticated" },
+      "routes": [
+        { "method": "GET", "path": "/", "permission": "newapi.token.read", "resource": { "type": "token", "source": "collection" } },
+        { "method": "GET", "path": "/search", "permission": "newapi.token.read", "resource": { "type": "token", "source": "collection" } },
+        { "method": "GET", "path": "/auto-groups", "permission": "newapi.token.auto-group-read", "resource": { "type": "group", "source": "collection" } },
+        { "method": "GET", "path": "/:id", "permission": "newapi.token.read", "resource": { "type": "token", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/:id/key", "permission": "newapi.token.key-view", "resource": { "type": "token", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/", "permission": "newapi.token.create", "resource": { "type": "token", "source": "collection" } },
+        { "method": "PUT", "path": "/", "permission": "newapi.token.write", "resource": { "type": "token", "source": "body", "field": "id", "format": "integer" } },
+        { "method": "DELETE", "path": "/:id", "permission": "newapi.token.delete", "resource": { "type": "token", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/batch", "permission": "newapi.token.batch-delete", "resource": { "type": "token", "source": "collection" } },
+        { "method": "POST", "path": "/batch/keys", "permission": "newapi.token.batch-key-view", "resource": { "type": "token", "source": "collection" } }
+      ]
+    },
+    {
+      "base_path": "/api/redemption",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/", "permission": "newapi.redemption.read", "resource": { "type": "redemption", "source": "collection" } },
+        { "method": "GET", "path": "/search", "permission": "newapi.redemption.read", "resource": { "type": "redemption", "source": "collection" } },
+        { "method": "GET", "path": "/:id", "permission": "newapi.redemption.read", "resource": { "type": "redemption", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/", "permission": "newapi.redemption.create", "resource": { "type": "redemption", "source": "collection" } },
+        { "method": "PUT", "path": "/", "permission": "newapi.redemption.write", "resource": { "type": "redemption", "source": "body", "field": "id", "format": "integer" } },
+        { "method": "DELETE", "path": "/invalid", "permission": "newapi.redemption.delete", "resource": { "type": "redemption", "source": "collection" } },
+        { "method": "DELETE", "path": "/:id", "permission": "newapi.redemption.delete", "resource": { "type": "redemption", "source": "path", "field": "id", "format": "integer" } }
+      ]
+    },
+    {
+      "base_path": "/api/log",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/", "permission": "newapi.log.read", "resource": { "type": "log", "source": "collection" } },
+        { "method": "GET", "path": "/stat", "permission": "newapi.log.stat-read", "resource": { "type": "log", "source": "collection" } },
+        { "method": "GET", "path": "/self/stat", "permission": "newapi.log.self-read", "resource": { "type": "user", "source": "principal" }, "legacy": { "mode": "authenticated" } },
+        { "method": "GET", "path": "/channel_affinity_usage_cache", "permission": "newapi.log.affinity-read", "resource": { "type": "cache", "source": "static", "id": "channel-affinity-usage" } },
+        { "method": "GET", "path": "/search", "permission": "newapi.log.read", "resource": { "type": "log", "source": "collection" } },
+        { "method": "GET", "path": "/self", "permission": "newapi.log.self-read", "resource": { "type": "user", "source": "principal" }, "legacy": { "mode": "authenticated" } },
+        { "method": "GET", "path": "/self/search", "permission": "newapi.log.self-read", "resource": { "type": "user", "source": "principal" }, "legacy": { "mode": "authenticated" } }
+      ]
+    },
+    {
+      "base_path": "/api/system-task",
+      "legacy": { "mode": "root" },
+      "routes": [
+        { "method": "POST", "path": "/log-cleanup", "permission": "newapi.log.cleanup", "resource": { "type": "log", "source": "collection" } },
+        { "method": "GET", "path": "/list", "permission": "newapi.system.task-read", "resource": { "type": "system-task", "source": "collection" } },
+        { "method": "GET", "path": "/current", "permission": "newapi.system.task-read", "resource": { "type": "system-task", "source": "static", "id": "current" } },
+        { "method": "GET", "path": "/:task_id", "permission": "newapi.system.task-read", "resource": { "type": "system-task", "source": "path", "field": "task_id", "format": "identifier" } }
+      ]
+    },
+    {
+      "base_path": "/api/system-info",
+      "legacy": { "mode": "root" },
+      "routes": [
+        { "method": "GET", "path": "/instances", "permission": "newapi.system.instance-read", "resource": { "type": "system-instance", "source": "collection" } },
+        { "method": "DELETE", "path": "/stale-instances", "permission": "newapi.system.instance-delete", "resource": { "type": "system-instance", "source": "collection" } },
+        { "method": "DELETE", "path": "/instances/:node_name", "permission": "newapi.system.instance-delete", "resource": { "type": "system-instance", "source": "path", "field": "node_name", "format": "identifier" } }
+      ]
+    },
+    {
+      "base_path": "/api/data",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/", "permission": "newapi.quota.read", "resource": { "type": "quota", "source": "collection" } },
+        { "method": "GET", "path": "/users", "permission": "newapi.quota.user-read", "resource": { "type": "user", "source": "collection" } },
+        { "method": "GET", "path": "/self", "permission": "newapi.quota.self-read", "resource": { "type": "user", "source": "principal" }, "legacy": { "mode": "authenticated" } },
+        { "method": "GET", "path": "/flow", "permission": "newapi.quota.flow-read", "resource": { "type": "quota", "source": "collection" } },
+        { "method": "GET", "path": "/flow/self", "permission": "newapi.quota.self-read", "resource": { "type": "user", "source": "principal" }, "legacy": { "mode": "authenticated" } }
+      ]
+    },
+    {
+      "base_path": "/api/group",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/", "permission": "newapi.group.read", "resource": { "type": "group", "source": "collection" } }
+      ]
+    },
+    {
+      "base_path": "/api/prefill_group",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/", "permission": "newapi.group.read", "resource": { "type": "prefill-group", "source": "collection" } },
+        { "method": "POST", "path": "/", "permission": "newapi.group.create", "resource": { "type": "prefill-group", "source": "collection" } },
+        { "method": "PUT", "path": "/", "permission": "newapi.group.write", "resource": { "type": "prefill-group", "source": "collection" } },
+        { "method": "DELETE", "path": "/:id", "permission": "newapi.group.delete", "resource": { "type": "prefill-group", "source": "path", "field": "id", "format": "integer" } }
+      ]
+    },
+    {
+      "base_path": "/api/mj",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/self", "permission": "newapi.midjourney.self-read", "resource": { "type": "user", "source": "principal" }, "legacy": { "mode": "authenticated" } },
+        { "method": "GET", "path": "/", "permission": "newapi.midjourney.read", "resource": { "type": "midjourney-task", "source": "collection" } }
+      ]
+    },
+    {
+      "base_path": "/api/task",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/self", "permission": "newapi.task.self-read", "resource": { "type": "user", "source": "principal" }, "legacy": { "mode": "authenticated" } },
+        { "method": "GET", "path": "/", "permission": "newapi.task.read", "resource": { "type": "task", "source": "collection" } }
+      ]
+    },
+    {
+      "base_path": "/api/vendors",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/", "permission": "newapi.vendor.read", "resource": { "type": "vendor", "source": "collection" } },
+        { "method": "GET", "path": "/search", "permission": "newapi.vendor.read", "resource": { "type": "vendor", "source": "collection" } },
+        { "method": "GET", "path": "/:id", "permission": "newapi.vendor.read", "resource": { "type": "vendor", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/", "permission": "newapi.vendor.create", "resource": { "type": "vendor", "source": "collection" } },
+        { "method": "PUT", "path": "/", "permission": "newapi.vendor.write", "resource": { "type": "vendor", "source": "body", "field": "id", "format": "integer" } },
+        { "method": "DELETE", "path": "/:id", "permission": "newapi.vendor.delete", "resource": { "type": "vendor", "source": "path", "field": "id", "format": "integer" } }
+      ]
+    },
+    {
+      "base_path": "/api/models",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/sync_upstream/preview", "permission": "newapi.model.upstream-preview", "resource": { "type": "model", "source": "collection" } },
+        { "method": "POST", "path": "/sync_upstream", "permission": "newapi.model.upstream-sync", "resource": { "type": "model", "source": "collection" } },
+        { "method": "GET", "path": "/missing", "permission": "newapi.model.missing-read", "resource": { "type": "model", "source": "collection" } },
+        { "method": "GET", "path": "/", "permission": "newapi.model.metadata-read", "resource": { "type": "model", "source": "collection" } },
+        { "method": "GET", "path": "/search", "permission": "newapi.model.metadata-read", "resource": { "type": "model", "source": "collection" } },
+        { "method": "GET", "path": "/:id", "permission": "newapi.model.metadata-read", "resource": { "type": "model", "source": "path", "field": "id", "format": "integer" } },
+        { "method": "POST", "path": "/", "permission": "newapi.model.metadata-create", "resource": { "type": "model", "source": "collection" } },
+        { "method": "PUT", "path": "/", "permission": "newapi.model.metadata-write", "resource": { "type": "model", "source": "body", "field": "id", "format": "integer" } },
+        { "method": "DELETE", "path": "/:id", "permission": "newapi.model.metadata-delete", "resource": { "type": "model", "source": "path", "field": "id", "format": "integer" } }
+      ]
+    },
+    {
+      "base_path": "/api/deployments",
+      "legacy": { "mode": "admin" },
+      "routes": [
+        { "method": "GET", "path": "/settings", "permission": "newapi.deployment.read", "resource": { "type": "deployment-setting", "source": "static", "id": "io-net" } },
+        { "method": "POST", "path": "/settings/test-connection", "permission": "newapi.deployment.test", "resource": { "type": "deployment-setting", "source": "static", "id": "io-net" } },
+        { "method": "GET", "path": "/", "permission": "newapi.deployment.read", "resource": { "type": "deployment", "source": "collection" } },
+        { "method": "GET", "path": "/search", "permission": "newapi.deployment.read", "resource": { "type": "deployment", "source": "collection" } },
+        { "method": "POST", "path": "/test-connection", "permission": "newapi.deployment.test", "resource": { "type": "deployment", "source": "collection" } },
+        { "method": "GET", "path": "/hardware-types", "permission": "newapi.deployment.read", "resource": { "type": "deployment-hardware", "source": "collection" } },
+        { "method": "GET", "path": "/locations", "permission": "newapi.deployment.read", "resource": { "type": "deployment-location", "source": "collection" } },
+        { "method": "GET", "path": "/available-replicas", "permission": "newapi.deployment.read", "resource": { "type": "deployment", "source": "collection" } },
+        { "method": "POST", "path": "/price-estimation", "permission": "newapi.pricing.payment-quote", "resource": { "type": "deployment", "source": "collection" } },
+        { "method": "GET", "path": "/check-name", "permission": "newapi.deployment.read", "resource": { "type": "deployment", "source": "collection" } },
+        { "method": "POST", "path": "/", "permission": "newapi.deployment.create", "resource": { "type": "deployment", "source": "collection" } },
+        { "method": "GET", "path": "/:id", "permission": "newapi.deployment.read", "resource": { "type": "deployment", "source": "path", "field": "id", "format": "identifier" } },
+        { "method": "GET", "path": "/:id/logs", "permission": "newapi.deployment.log-read", "resource": { "type": "deployment", "source": "path", "field": "id", "format": "identifier" } },
+        { "method": "GET", "path": "/:id/containers", "permission": "newapi.deployment.read", "resource": { "type": "deployment", "source": "path", "field": "id", "format": "identifier" } },
+        { "method": "GET", "path": "/:id/containers/:container_id", "permission": "newapi.deployment.read", "resource": { "type": "deployment-container", "source": "path", "field": "container_id", "format": "identifier" } },
+        { "method": "PUT", "path": "/:id", "permission": "newapi.deployment.write", "resource": { "type": "deployment", "source": "path", "field": "id", "format": "identifier" } },
+        { "method": "PUT", "path": "/:id/name", "permission": "newapi.deployment.write", "resource": { "type": "deployment", "source": "path", "field": "id", "format": "identifier" } },
+        { "method": "POST", "path": "/:id/extend", "permission": "newapi.finance.payment-create", "resource": { "type": "deployment", "source": "path", "field": "id", "format": "identifier" } },
+        { "method": "DELETE", "path": "/:id", "permission": "newapi.deployment.delete", "resource": { "type": "deployment", "source": "path", "field": "id", "format": "identifier" } }
+      ]
+    },
+    {
+      "base_path": "/pg",
+      "legacy": { "mode": "authenticated" },
+      "routes": [
+        { "method": "POST", "path": "/chat/completions", "permission": "newapi.model.playground-use", "resource": { "type": "model", "source": "collection" } }
+      ]
+    },
+    {
+      "base_path": "/v1/videos",
+      "legacy": { "mode": "authenticated" },
+      "routes": [
+        { "method": "GET", "path": "/:task_id/content", "permission": "newapi.task.content-read", "resource": { "type": "task", "source": "path", "field": "task_id", "format": "identifier" }, "auth": "dashboard-or-opaque-api-key" }
+      ]
+    }
+  ],
+  "machine_endpoints": [
+    {
+      "method": "POST",
+      "path": "/internal/v1/jml/subjects/lifecycle",
+      "handler": "controller.ApplyJMLSubjectLifecycle",
+      "permission": "newapi.jml.apply",
+      "principal_class": "service",
+      "auth": "dedicated-service-token",
+      "resource": { "type": "jml-subject", "source": "body", "field": "subject", "format": "identifier" },
+      "audit": true
+    }
+  ],
+  "machine_data_plane": [
+    { "prefix": "/v1/", "principal_class": "machine", "auth": "opaque-api-key", "owner": "holdfast-ai-platform", "reason": "OpenAI-compatible opaque-key data plane", "issued_at": 1765000000, "expires_at": 1798000000, "approval_ref": "W33D-IGA-FLEET-PEP-CONVERGENCE-20260806-V1" },
+    { "prefix": "/v1beta/", "principal_class": "machine", "auth": "opaque-api-key", "owner": "holdfast-ai-platform", "reason": "Gemini-compatible opaque-key data plane", "issued_at": 1765000000, "expires_at": 1798000000, "approval_ref": "W33D-IGA-FLEET-PEP-CONVERGENCE-20260806-V1" },
+    { "prefix": "/kling/v1/", "principal_class": "machine", "auth": "opaque-api-key", "owner": "holdfast-ai-platform", "reason": "Kling opaque-key data plane", "issued_at": 1765000000, "expires_at": 1798000000, "approval_ref": "W33D-IGA-FLEET-PEP-CONVERGENCE-20260806-V1" },
+    { "prefix": "/jimeng/", "principal_class": "machine", "auth": "opaque-api-key", "owner": "holdfast-ai-platform", "reason": "Jimeng opaque-key data plane", "issued_at": 1765000000, "expires_at": 1798000000, "approval_ref": "W33D-IGA-FLEET-PEP-CONVERGENCE-20260806-V1" },
+    { "prefix": "/mj/", "principal_class": "machine", "auth": "opaque-api-key", "owner": "holdfast-ai-platform", "reason": "Midjourney opaque-key data plane", "issued_at": 1765000000, "expires_at": 1798000000, "approval_ref": "W33D-IGA-FLEET-PEP-CONVERGENCE-20260806-V1" },
+    { "prefix": "/:mode/mj/", "principal_class": "machine", "auth": "opaque-api-key", "owner": "holdfast-ai-platform", "reason": "Midjourney mode opaque-key data plane", "issued_at": 1765000000, "expires_at": 1798000000, "approval_ref": "W33D-IGA-FLEET-PEP-CONVERGENCE-20260806-V1" },
+    { "prefix": "/suno/", "principal_class": "machine", "auth": "opaque-api-key", "owner": "holdfast-ai-platform", "reason": "Suno opaque-key data plane", "issued_at": 1765000000, "expires_at": 1798000000, "approval_ref": "W33D-IGA-FLEET-PEP-CONVERGENCE-20260806-V1" },
+    { "prefix": "/dashboard/billing/", "principal_class": "machine", "auth": "opaque-api-key", "owner": "holdfast-ai-platform", "reason": "OpenAI billing compatibility opaque-key plane", "issued_at": 1765000000, "expires_at": 1798000000, "approval_ref": "W33D-IGA-FLEET-PEP-CONVERGENCE-20260806-V1" }
+  ],
+  "exemptions": [
+    { "method": "GET", "path": "/healthz", "reason": "health" },
+    { "method": "GET", "path": "/readyz", "reason": "health" },
+    { "method": "GET", "path": "/api/setup", "reason": "bootstrap" },
+    { "method": "POST", "path": "/api/setup", "reason": "bootstrap" },
+    { "method": "GET", "path": "/api/status", "reason": "public-status" },
+    { "method": "GET", "path": "/api/uptime/status", "reason": "public-status" },
+    { "method": "GET", "path": "/api/notice", "reason": "public-content" },
+    { "method": "GET", "path": "/api/user-agreement", "reason": "public-content" },
+    { "method": "GET", "path": "/api/privacy-policy", "reason": "public-content" },
+    { "method": "GET", "path": "/api/about", "reason": "public-content" },
+    { "method": "GET", "path": "/api/home_page_content", "reason": "public-content" },
+    { "method": "GET", "path": "/api/pricing", "reason": "public-or-config-authenticated-content" },
+    { "method": "GET", "path": "/api/perf-metrics/summary", "reason": "public-or-config-authenticated-content" },
+    { "method": "GET", "path": "/api/perf-metrics", "reason": "public-or-config-authenticated-content" },
+    { "method": "GET", "path": "/api/rankings", "reason": "public-or-config-authenticated-content" },
+    { "method": "GET", "path": "/api/verification", "reason": "anonymous-auth-flow" },
+    { "method": "GET", "path": "/api/reset_password", "reason": "anonymous-auth-flow" },
+    { "method": "POST", "path": "/api/user/reset", "reason": "anonymous-auth-flow" },
+    { "method": "POST", "path": "/api/oauth/state", "reason": "oauth-callback-flow" },
+    { "method": "GET", "path": "/api/oauth/wechat", "reason": "oauth-callback-flow" },
+    { "method": "GET", "path": "/api/oauth/telegram/login", "reason": "oauth-callback-flow" },
+    { "method": "GET", "path": "/api/oauth/telegram/bind/:flow_token", "reason": "oauth-callback-flow" },
+    { "method": "GET", "path": "/api/oauth/:provider", "reason": "oauth-callback-flow" },
+    { "method": "GET", "path": "/api/ratio_config", "reason": "public-pricing-config" },
+    { "method": "POST", "path": "/api/stripe/webhook", "reason": "signed-provider-webhook" },
+    { "method": "POST", "path": "/api/creem/webhook", "reason": "signed-provider-webhook" },
+    { "method": "POST", "path": "/api/waffo/webhook", "reason": "signed-provider-webhook" },
+    { "method": "POST", "path": "/api/waffo-pancake/webhook/:env", "reason": "signed-provider-webhook" },
+    { "method": "POST", "path": "/api/user/auth/sluice", "reason": "login" },
+    { "method": "POST", "path": "/api/user/auth/refresh", "reason": "session-refresh" },
+    { "method": "POST", "path": "/api/user/auth/logout", "reason": "logout" },
+    { "method": "POST", "path": "/api/user/register", "reason": "anonymous-auth-flow" },
+    { "method": "POST", "path": "/api/user/login", "reason": "login" },
+    { "method": "POST", "path": "/api/user/login/2fa", "reason": "login" },
+    { "method": "POST", "path": "/api/user/passkey/login/begin", "reason": "login" },
+    { "method": "POST", "path": "/api/user/passkey/login/finish", "reason": "login" },
+    { "method": "POST", "path": "/api/user/epay/notify", "reason": "signed-provider-webhook" },
+    { "method": "GET", "path": "/api/user/epay/notify", "reason": "signed-provider-webhook" },
+    { "method": "GET", "path": "/api/user/groups", "reason": "public-registration-catalog" },
+    { "method": "POST", "path": "/api/subscription/epay/notify", "reason": "signed-provider-webhook" },
+    { "method": "GET", "path": "/api/subscription/epay/notify", "reason": "signed-provider-webhook" },
+    { "method": "GET", "path": "/api/subscription/epay/return", "reason": "provider-return" },
+    { "method": "POST", "path": "/api/subscription/epay/return", "reason": "provider-return" },
+    { "method": "GET", "path": "/api/usage/token/", "reason": "opaque-api-key-usage" },
+    { "method": "GET", "path": "/api/log/token", "reason": "opaque-api-key-log" }
+  ]
+}

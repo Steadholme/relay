@@ -29,7 +29,9 @@ import {
   DropdownMenuSeparator,
   DropdownMenuShortcut,
 } from '@/components/ui/dropdown-menu'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { formatTimestampToDate } from '@/lib/format'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { getDeploymentStatusConfig } from '../constants'
 import {
@@ -48,6 +50,20 @@ export function useDeploymentsColumns(opts: {
 }): ColumnDef<Deployment>[] {
   const { t } = useTranslation()
   const STATUS = getDeploymentStatusConfig(t)
+  const canReadLogs = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsDeployments.actions.logRead
+  )
+  const canWrite = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsDeployments.actions.write
+  )
+  const canDelete = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsDeployments.actions.delete
+  )
+  // Extending a deployment is a billing flow: the entry point follows the
+  // payment-quote capability, never deployment.write.
+  const canExtendQuote = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsDeployments.actions.extendQuote
+  )
 
   return [
     {
@@ -257,14 +273,16 @@ export function useDeploymentsColumns(opts: {
 
         return (
           <div className='-ml-2.5 flex items-center gap-1'>
-            <Button
-              variant='ghost'
-              size='icon-sm'
-              onClick={() => opts.onViewLogs(id)}
-              aria-label={t('View logs')}
-            >
-              <Eye />
-            </Button>
+            {canReadLogs && (
+              <Button
+                variant='ghost'
+                size='icon-sm'
+                onClick={() => opts.onViewLogs(id)}
+                aria-label={t('View logs')}
+              >
+                <Eye />
+              </Button>
+            )}
             <DataTableRowActionMenu ariaLabel={t('Open menu')}>
               <DropdownMenuItem onClick={() => opts.onViewDetails(id)}>
                 {t('View details')}
@@ -272,34 +290,49 @@ export function useDeploymentsColumns(opts: {
                   <Info size={16} />
                 </DropdownMenuShortcut>
               </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => opts.onUpdateConfig(id)}>
-                {t('Update configuration')}
-                <DropdownMenuShortcut>
-                  <Settings2 size={16} />
-                </DropdownMenuShortcut>
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => opts.onExtend(id)}>
-                {t('Extend deployment')}
-                <DropdownMenuShortcut>
-                  <Timer size={16} />
-                </DropdownMenuShortcut>
-              </DropdownMenuItem>
-              <DropdownMenuItem onClick={() => opts.onRename(id, currentName)}>
-                {t('Rename deployment')}
-                <DropdownMenuShortcut>
-                  <Pencil size={16} />
-                </DropdownMenuShortcut>
-              </DropdownMenuItem>
-              <DropdownMenuSeparator />
-              <DropdownMenuItem
-                onClick={() => opts.onDelete(row.original)}
-                className='text-destructive focus:text-destructive'
-              >
-                {t('Delete')}
-                <DropdownMenuShortcut>
-                  <Trash2 size={16} />
-                </DropdownMenuShortcut>
-              </DropdownMenuItem>
+              {canWrite && (
+                <DropdownMenuItem onClick={() => opts.onUpdateConfig(id)}>
+                  {t('Update configuration')}
+                  <DropdownMenuShortcut>
+                    <Settings2 size={16} />
+                  </DropdownMenuShortcut>
+                </DropdownMenuItem>
+              )}
+              {canExtendQuote && (
+                <DropdownMenuItem
+                  onClick={() => {
+                    if (!canExtendQuote) return
+                    opts.onExtend(id)
+                  }}
+                >
+                  {t('Extend deployment')}
+                  <DropdownMenuShortcut>
+                    <Timer size={16} />
+                  </DropdownMenuShortcut>
+                </DropdownMenuItem>
+              )}
+              {canWrite && (
+                <DropdownMenuItem
+                  onClick={() => opts.onRename(id, currentName)}
+                >
+                  {t('Rename deployment')}
+                  <DropdownMenuShortcut>
+                    <Pencil size={16} />
+                  </DropdownMenuShortcut>
+                </DropdownMenuItem>
+              )}
+              {canDelete && <DropdownMenuSeparator />}
+              {canDelete && (
+                <DropdownMenuItem
+                  onClick={() => opts.onDelete(row.original)}
+                  className='text-destructive focus:text-destructive'
+                >
+                  {t('Delete')}
+                  <DropdownMenuShortcut>
+                    <Trash2 size={16} />
+                  </DropdownMenuShortcut>
+                </DropdownMenuItem>
+              )}
             </DataTableRowActionMenu>
           </div>
         )

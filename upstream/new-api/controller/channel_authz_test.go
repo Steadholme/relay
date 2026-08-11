@@ -9,6 +9,7 @@ import (
 	"testing"
 
 	"github.com/QuantumNous/new-api/common"
+	"github.com/QuantumNous/new-api/middleware"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/gin-gonic/gin"
 	"github.com/stretchr/testify/assert"
@@ -156,6 +157,22 @@ func TestChannelStatusValidation(t *testing.T) {
 	assert.True(t, isManageableChannelStatus(common.ChannelStatusManuallyDisabled))
 	assert.False(t, isManageableChannelStatus(common.ChannelStatusAutoDisabled))
 	assert.False(t, isManageableChannelStatus(0))
+}
+
+func TestSensitiveChannelAuthorizationUsesExactManagedCapability(t *testing.T) {
+	gin.SetMode(gin.TestMode)
+	context, _ := gin.CreateTestContext(httptest.NewRecorder())
+	context.Set("id", 42)
+	context.Set("role", common.RoleCommonUser)
+	context.Set("dashboard_principal", middleware.DashboardPrincipal{UserID: 42, Subject: "user:alice", Managed: true})
+	context.Set("enterprise_permission", "newapi.channel.sensitive-write")
+	context.Set("enterprise_resource_type", "channel")
+	context.Set("enterprise_resource_id", "7")
+	assert.True(t, canWriteSensitiveChannel(context))
+
+	context.Set("enterprise_permission", "newapi.channel.write")
+	context.Set("role", common.RoleRootUser)
+	assert.False(t, canWriteSensitiveChannel(context), "a non-sensitive managed capability cannot reveal or alter channel secrets")
 }
 
 // TestChannelFieldsAreClassified guards the fail-closed sensitivity check: every

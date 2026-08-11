@@ -35,7 +35,7 @@ func TestVerifyGatewayIdentityExactContract(t *testing.T) {
 	require.Equal(t, groups, identity.GroupsRaw)
 	require.Equal(t, []string{"infra-admins", "users"}, identity.Groups)
 	require.Equal(t, "user@example.test", identity.Email)
-	require.True(t, identity.IsAdmin())
+	require.Equal(t, []string{"infra-admins", "users"}, identity.Groups)
 }
 
 func TestVerifyGatewayIdentityWindowAndRawGroups(t *testing.T) {

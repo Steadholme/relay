@@ -22,6 +22,8 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { ConfirmDialog } from '@/components/confirm-dialog'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { batchDeleteApiKeys } from '../api'
 import { ERROR_MESSAGES } from '../constants'
@@ -41,10 +43,14 @@ export function ApiKeysMultiDeleteDialog<TData>({
 }: ApiKeysMultiDeleteDialogProps<TData>) {
   const { t } = useTranslation()
   const { triggerRefresh } = useApiKeys()
+  const canDeleteBatch = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.actions.batchDelete
+  )
   const [isDeleting, setIsDeleting] = useState(false)
   const selectedRows = table.getFilteredSelectedRowModel().rows
 
   const handleConfirm = async () => {
+    if (!canDeleteBatch) return
     setIsDeleting(true)
     try {
       const ids = selectedRows.map((row) => (row.original as ApiKey).id)

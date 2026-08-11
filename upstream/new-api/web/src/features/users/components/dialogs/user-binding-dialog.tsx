@@ -44,7 +44,9 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { api } from '@/lib/api'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   getUser,
@@ -168,17 +170,31 @@ export function UserBindingDialog(props: Props) {
   const [showBoundOnly, setShowBoundOnly] = useState(true)
   const [unbindTarget, setUnbindTarget] = useState<BindingItem | null>(null)
   const [unbinding, setUnbinding] = useState(false)
+  // Built-in and custom-OAuth unbinds are distinct backend permissions; the
+  // bindings fetch itself requires oauth.binding-read.
+  const canReadBindings = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.users.actions.bindingsRead
+  )
+  const canDeleteBuiltin = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.users.actions.bindingDeleteBuiltin
+  )
+  const canDeleteCustom = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.users.actions.bindingDeleteCustom
+  )
 
   const fetchData = useCallback(async () => {
     if (!props.userId) return
     setLoading(true)
     try {
+      const bindingsPromise = canReadBindings
+        ? getUserOAuthBindings(props.userId).catch(() => ({
+            success: false,
+            data: [],
+          }))
+        : Promise.resolve({ success: false, data: [] })
       const [userRes, oauthRes, statusRes] = await Promise.all([
         getUser(props.userId),
-        getUserOAuthBindings(props.userId).catch(() => ({
-          success: false,
-          data: [],
-        })),
+        bindingsPromise,
         api
           .get('/api/status')
           .then((r) => r.data)
@@ -201,7 +217,7 @@ export function UserBindingDialog(props: Props) {
     } finally {
       setLoading(false)
     }
-  }, [props.userId, t])
+  }, [props.userId, canReadBindings, t])
 
   useEffect(() => {
     if (props.open && props.userId) {
@@ -282,8 +298,12 @@ export function UserBindingDialog(props: Props) {
 
   const boundCount = allBindings.filter((b) => b.isBound).length
 
+  const canUnbind = (binding: BindingItem) =>
+    binding.type === 'builtin' ? canDeleteBuiltin : canDeleteCustom
+
   const handleUnbind = async () => {
     if (!unbindTarget || !props.userId) return
+    if (!canUnbind(unbindTarget)) return
     setUnbinding(true)
     try {
       let res
@@ -411,12 +431,15 @@ export function UserBindingDialog(props: Props) {
                           </p>
                         </div>
                       </div>
-                      {binding.isBound && (
+                      {binding.isBound && canUnbind(binding) && (
                         <Button
                           variant='ghost'
                           size='sm'
                           className='text-destructive hover:text-destructive h-7 w-7 shrink-0 p-0'
-                          onClick={() => setUnbindTarget(binding)}
+                          onClick={() => {
+                            if (!canUnbind(binding)) return
+                            setUnbindTarget(binding)
+                          }}
                         >
                           <Unlink className='h-3.5 w-3.5' />
                         </Button>

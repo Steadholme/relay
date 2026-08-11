@@ -16,11 +16,7 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
-export {
-  SLUICE_DEFAULT_REDIRECT,
-  SLUICE_EXCHANGE_PATH,
-  SLUICE_LOGOUT_URL,
-} from './constants'
+export { SLUICE_DEFAULT_REDIRECT, SLUICE_LOGOUT_URL } from './constants'
 export {
   ensureSluiceSession,
   getSsoOnly,

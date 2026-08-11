@@ -60,6 +60,12 @@ interface DeploymentAccessGuardProps {
   connectionOk: boolean | null
   connectionError: string | null
   onRetry: () => void
+  // The settings read itself is denied: show an explicit unavailable state
+  // (never a fake connection failure).
+  settingsDenied?: boolean
+  // The connection check is denied while the settings read is allowed: the
+  // content stays usable behind a non-blocking unavailable notice.
+  testDenied?: boolean
 }
 
 function LoadingStep({
@@ -101,6 +107,8 @@ export function DeploymentAccessGuard({
   connectionOk,
   connectionError,
   onRetry,
+  settingsDenied = false,
+  testDenied = false,
 }: DeploymentAccessGuardProps) {
   const { t } = useTranslation()
   const navigate = useNavigate()
@@ -110,6 +118,31 @@ export function DeploymentAccessGuard({
       to: '/system-settings/models/$section',
       params: { section: 'model-deployment' },
     })
+  }
+
+  // Settings read denied: explicit unavailable panel, no retry affordance.
+  if (settingsDenied) {
+    return (
+      <div className='mx-auto mt-8 max-w-md'>
+        <div className='text-center'>
+          <div className='bg-muted mx-auto mb-4 flex h-16 w-16 items-center justify-center rounded-2xl'>
+            <WifiOff className='text-muted-foreground h-8 w-8' />
+          </div>
+          <h3 className='mb-6 text-xl font-semibold'>
+            {t('Deployment settings are not available for this account')}
+          </h3>
+        </div>
+        <Alert variant='default'>
+          <AlertCircle className='h-4 w-4' />
+          <AlertTitle>{t('Access unavailable')}</AlertTitle>
+          <AlertDescription>
+            {t(
+              'Your account does not have access to model deployment settings. Contact your administrator if you need access.'
+            )}
+          </AlertDescription>
+        </Alert>
+      </div>
+    )
   }
 
   // Combined loading state with step indicator
@@ -199,5 +232,20 @@ export function DeploymentAccessGuard({
     )
   }
 
-  return <>{children}</>
+  return (
+    <>
+      {testDenied ? (
+        <Alert variant='default' className='mb-4'>
+          <AlertCircle className='h-4 w-4' />
+          <AlertTitle>{t('Connection check unavailable')}</AlertTitle>
+          <AlertDescription>
+            {t(
+              'Your account cannot run the deployment connection check, so connectivity status is not shown.'
+            )}
+          </AlertDescription>
+        </Alert>
+      ) : null}
+      {children}
+    </>
+  )
 }

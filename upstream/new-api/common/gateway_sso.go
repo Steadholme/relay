@@ -69,12 +69,3 @@ func VerifyGatewayIdentity(subject, email, groups, signature string, now time.Ti
 		Groups:    parsedGroups,
 	}, nil
 }
-
-func (identity GatewayIdentity) IsAdmin() bool {
-	for _, group := range identity.Groups {
-		if group == "admins" || group == "infra-admins" {
-			return true
-		}
-	}
-	return false
-}

@@ -13,8 +13,10 @@ import (
 	"github.com/QuantumNous/new-api/common"
 	"github.com/QuantumNous/new-api/model"
 	"github.com/QuantumNous/new-api/service"
+	"github.com/alicebob/miniredis/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/glebarez/sqlite"
+	"github.com/go-redis/redis/v8"
 	"github.com/golang-jwt/jwt/v5"
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
@@ -29,7 +31,10 @@ func setupDashboardAuthMiddlewareTest(t *testing.T) {
 	previousSecret := common.SessionSecret
 	db, err := gorm.Open(sqlite.Open(":memory:"), &gorm.Config{})
 	require.NoError(t, err)
-	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}))
+	sqlDB, err := db.DB()
+	require.NoError(t, err)
+	sqlDB.SetMaxOpenConns(1)
+	require.NoError(t, db.AutoMigrate(&model.User{}, &model.UserSession{}, &model.ExternalIdentityClaim{}, &model.SluiceSubjectLifecycle{}, &model.Token{}))
 	model.DB = db
 	common.SetMainDatabaseType(common.DatabaseTypeSQLite)
 	common.RedisEnabled = false
@@ -39,7 +44,129 @@ func setupDashboardAuthMiddlewareTest(t *testing.T) {
 		common.SetMainDatabaseType(previousType)
 		common.RedisEnabled = previousRedis
 		common.SessionSecret = previousSecret
+		_ = sqlDB.Close()
 	})
+}
+
+func useDashboardAuthMiniRedis(t *testing.T) *miniredis.Miniredis {
+	t.Helper()
+	server := miniredis.RunT(t)
+	previousRedis := common.RedisEnabled
+	previousClient := common.RDB
+	previousFrequency := common.SyncFrequency
+	client := redis.NewClient(&redis.Options{Addr: server.Addr()})
+	common.RedisEnabled = true
+	common.RDB = client
+	common.SyncFrequency = 60
+	t.Cleanup(func() {
+		_ = client.Close()
+		common.RedisEnabled = previousRedis
+		common.RDB = previousClient
+		common.SyncFrequency = previousFrequency
+	})
+	return server
+}
+
+func seedManagedRelayToken(t *testing.T, subject, key string) (*model.User, *model.Token) {
+	t.Helper()
+	user, created, err := model.ResolveOrCreateSluiceUser(common.GatewayIdentity{
+		Subject: subject,
+		Email:   subject + "@example.test",
+	})
+	require.NoError(t, err)
+	require.True(t, created)
+	token := &model.Token{
+		UserId: user.Id, Key: key, Name: key, Status: common.TokenStatusEnabled,
+		CreatedTime: common.GetTimestamp(), ExpiredTime: -1, UnlimitedQuota: true,
+	}
+	require.NoError(t, token.Insert())
+	return user, token
+}
+
+func cacheStaleRelayToken(t *testing.T, key string, token *model.Token) {
+	t.Helper()
+	snapshot := *token
+	snapshot.Key = ""
+	require.NoError(t, common.RedisHSetObj(
+		"token:"+common.GenerateHMAC(key),
+		&snapshot,
+		time.Hour,
+	))
+}
+
+func relayTokenGuardStatus(middleware gin.HandlerFunc, key string) int {
+	router := gin.New()
+	router.GET("/v1/models", middleware, func(c *gin.Context) { c.Status(http.StatusNoContent) })
+	request := httptest.NewRequest(http.MethodGet, "/v1/models", nil)
+	request.Header.Set("Authorization", "Bearer sk-"+key)
+	response := httptest.NewRecorder()
+	router.ServeHTTP(response, request)
+	return response.Code
+}
+
+func TestManagedRelayTokenLifecycleGuardRejectsDelayedStaleCache(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	useDashboardAuthMiniRedis(t)
+	const (
+		subject = "keystone-managed-token-cache"
+		key     = "managed-token-cache-key"
+	)
+	_, token := seedManagedRelayToken(t, subject, key)
+
+	_, err := model.ApplySluiceLifecycleEvent(model.SluiceLifecycleEvent{
+		Subject: subject, State: model.SluiceLifecycleStateFrozen,
+		SourceEventID: "evt-freeze", SourceVersion: 1, CorrelationID: "corr-freeze",
+	})
+	require.NoError(t, err)
+	cacheStaleRelayToken(t, key, token)
+	for name, guard := range map[string]gin.HandlerFunc{
+		"relay":     TokenAuth(),
+		"read-only": TokenAuthReadOnly(),
+	} {
+		t.Run("frozen "+name, func(t *testing.T) {
+			require.Equal(t, http.StatusForbidden, relayTokenGuardStatus(guard, key))
+		})
+	}
+
+	_, err = model.ApplySluiceLifecycleEvent(model.SluiceLifecycleEvent{
+		Subject: subject, State: model.SluiceLifecycleStateActive,
+		SourceEventID: "evt-rehire", SourceVersion: 2, CorrelationID: "corr-rehire",
+	})
+	require.NoError(t, err)
+	// Simulate a cache fill that arrives after both revocation and rehire. The
+	// durable exact-key lookup must still see the soft-deleted token.
+	cacheStaleRelayToken(t, key, token)
+	for name, guard := range map[string]gin.HandlerFunc{
+		"relay":     TokenAuth(),
+		"read-only": TokenAuthReadOnly(),
+	} {
+		t.Run("rehired "+name, func(t *testing.T) {
+			require.Equal(t, http.StatusUnauthorized, relayTokenGuardStatus(guard, key))
+		})
+	}
+}
+
+func TestManagedRelayTokenLifecycleGuardFailsClosedWhenDatabaseIsUnavailable(t *testing.T) {
+	setupDashboardAuthMiddlewareTest(t)
+	useDashboardAuthMiniRedis(t)
+	const (
+		subject = "keystone-managed-token-store"
+		key     = "managed-token-store-key"
+	)
+	_, token := seedManagedRelayToken(t, subject, key)
+	cacheStaleRelayToken(t, key, token)
+	sqlDB, err := model.DB.DB()
+	require.NoError(t, err)
+	require.NoError(t, sqlDB.Close())
+
+	for name, guard := range map[string]gin.HandlerFunc{
+		"relay":     TokenAuth(),
+		"read-only": TokenAuthReadOnly(),
+	} {
+		t.Run(name, func(t *testing.T) {
+			require.Equal(t, http.StatusServiceUnavailable, relayTokenGuardStatus(guard, key))
+		})
+	}
 }
 
 func issueExpiredDashboardAccessToken(t *testing.T, identity service.AuthIdentity) string {

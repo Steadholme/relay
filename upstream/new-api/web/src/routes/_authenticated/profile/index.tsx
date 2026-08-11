@@ -19,7 +19,10 @@ For commercial licensing, please contact support@quantumnous.com
 import { createFileRoute } from '@tanstack/react-router'
 
 import { Profile } from '@/features/profile'
+import { assertRouteAccess } from '@/lib/enterprise-route-guard'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 export const Route = createFileRoute('/_authenticated/profile/')({
+  beforeLoad: () => assertRouteAccess(SURFACE_REQUIREMENTS.profile),
   component: Profile,
 })

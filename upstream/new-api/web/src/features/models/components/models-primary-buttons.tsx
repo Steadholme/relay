@@ -35,79 +35,120 @@ import {
   DropdownMenuShortcut,
   DropdownMenuTrigger,
 } from '@/components/ui/dropdown-menu'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { useModels } from './models-provider'
 
 export function ModelsPrimaryButtons() {
   const { t } = useTranslation()
   const { setOpen, setCurrentRow } = useModels()
+  const canCreateModel = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsMetadata.actions.create
+  )
+  const canPreviewUpstream = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsMetadata.actions.upstreamPreview
+  )
+  const canSyncUpstream = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsMetadata.actions.upstreamSync
+  )
+  const canReadMissing = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsMetadata.queries.missing
+  )
+  const canReadPrefillGroups = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.prefillGroups
+  )
+  const canManageVendors = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.models.actions.vendorManage
+  )
+  const showUpstreamItems =
+    canPreviewUpstream || canSyncUpstream || canReadMissing
+  const showConfigItems = canReadPrefillGroups || canManageVendors
+  const showMenu = showUpstreamItems || showConfigItems
 
   const handleCreateModel = () => {
+    if (!canCreateModel) return
     setCurrentRow(null)
     setOpen('create-model')
   }
 
   const handleMissingModels = () => {
+    if (!canReadMissing) return
     setOpen('missing-models')
   }
 
   const handleSync = () => {
+    if (!canSyncUpstream) return
     setOpen('sync-wizard')
   }
 
   const handlePrefillGroups = () => {
+    if (!canReadPrefillGroups) return
     setOpen('prefill-groups')
   }
 
   const handleManageVendors = () => {
+    if (!canManageVendors) return
     setOpen('create-vendor') // Will be a separate vendors management dialog
   }
 
   return (
     <div className='flex items-center gap-2'>
       {/* Create Model */}
-      <Button onClick={handleCreateModel} size='sm'>
-        <Plus className='h-4 w-4' />
-        {t('Add Model')}
-      </Button>
+      {canCreateModel && (
+        <Button onClick={handleCreateModel} size='sm'>
+          <Plus className='h-4 w-4' />
+          {t('Add Model')}
+        </Button>
+      )}
 
       {/* More Actions */}
-      <DropdownMenu>
-        <DropdownMenuTrigger render={<Button variant='outline' size='sm' />}>
-          <MoreHorizontal className='h-4 w-4' />
-        </DropdownMenuTrigger>
-        <DropdownMenuContent align='end' className='w-56'>
-          <DropdownMenuItem onClick={handleMissingModels}>
-            {t('Missing Models')}
-            <DropdownMenuShortcut>
-              <AlertCircle className='h-4 w-4' />
-            </DropdownMenuShortcut>
-          </DropdownMenuItem>
+      {showMenu && (
+        <DropdownMenu>
+          <DropdownMenuTrigger render={<Button variant='outline' size='sm' />}>
+            <MoreHorizontal className='h-4 w-4' />
+          </DropdownMenuTrigger>
+          <DropdownMenuContent align='end' className='w-56'>
+            {canReadMissing && (
+              <DropdownMenuItem onClick={handleMissingModels}>
+                {t('Missing Models')}
+                <DropdownMenuShortcut>
+                  <AlertCircle className='h-4 w-4' />
+                </DropdownMenuShortcut>
+              </DropdownMenuItem>
+            )}
 
-          <DropdownMenuItem onClick={handleSync}>
-            {t('Sync Upstream')}
-            <DropdownMenuShortcut>
-              <RefreshCw className='h-4 w-4' />
-            </DropdownMenuShortcut>
-          </DropdownMenuItem>
+            {canSyncUpstream && (
+              <DropdownMenuItem onClick={handleSync}>
+                {t('Sync Upstream')}
+                <DropdownMenuShortcut>
+                  <RefreshCw className='h-4 w-4' />
+                </DropdownMenuShortcut>
+              </DropdownMenuItem>
+            )}
 
-          <DropdownMenuSeparator />
+            {showUpstreamItems && showConfigItems && <DropdownMenuSeparator />}
 
-          <DropdownMenuItem onClick={handlePrefillGroups}>
-            {t('Prefill Groups')}
-            <DropdownMenuShortcut>
-              <List className='h-4 w-4' />
-            </DropdownMenuShortcut>
-          </DropdownMenuItem>
+            {canReadPrefillGroups && (
+              <DropdownMenuItem onClick={handlePrefillGroups}>
+                {t('Prefill Groups')}
+                <DropdownMenuShortcut>
+                  <List className='h-4 w-4' />
+                </DropdownMenuShortcut>
+              </DropdownMenuItem>
+            )}
 
-          <DropdownMenuItem onClick={handleManageVendors}>
-            {t('Manage Vendors')}
-            <DropdownMenuShortcut>
-              <Building2 className='h-4 w-4' />
-            </DropdownMenuShortcut>
-          </DropdownMenuItem>
-        </DropdownMenuContent>
-      </DropdownMenu>
+            {canManageVendors && (
+              <DropdownMenuItem onClick={handleManageVendors}>
+                {t('Manage Vendors')}
+                <DropdownMenuShortcut>
+                  <Building2 className='h-4 w-4' />
+                </DropdownMenuShortcut>
+              </DropdownMenuItem>
+            )}
+          </DropdownMenuContent>
+        </DropdownMenu>
+      )}
     </div>
   )
 }

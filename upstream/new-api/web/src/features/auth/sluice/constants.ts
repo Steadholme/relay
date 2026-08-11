@@ -22,10 +22,6 @@ For commercial licensing, please contact support@quantumnous.com
 // mode the reverse proxy (Sluice) has already authenticated the browser and
 // injects the signed `X-Auth-*` headers on `POST /api/user/auth/sluice`.
 
-// Server-side exchange endpoint. The request carries no body; Sluice injects and
-// signs the identity headers at the proxy layer.
-export const SLUICE_EXCHANGE_PATH = '/api/user/auth/sluice'
-
 // Absolute Sluice estate logout URL. Must be absolute so logout leaves the ai
 // host entirely; navigating to the same path on the ai host would immediately
 // re-authenticate through the proxy.

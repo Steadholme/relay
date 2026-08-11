@@ -19,6 +19,8 @@ For commercial licensing, please contact support@quantumnous.com
 import { type LinkProps } from '@tanstack/react-router'
 import { type TFunction } from 'i18next'
 
+import { type SurfaceSpec } from '@/lib/surface-requirements'
+
 /**
  * Base navigation item type
  */
@@ -29,11 +31,13 @@ type BaseNavItem = {
   activeUrls?: (LinkProps['to'] | (string & {}))[]
   configUrls?: (LinkProps['to'] | (string & {}))[]
   /**
-   * Minimum role required to see this item in the sidebar. When set, the item
-   * is hidden for users whose role is below this threshold (see
-   * `useSidebarView`). Route-level guards still enforce access independently.
+   * Governed surface requirement for this item (see SURFACE_REQUIREMENTS).
+   * When set, the item is hidden unless the session resolves the surface to
+   * `allow` — managed sessions via the capability projection, legacy sessions
+   * via the surface's legacy requirement (see `useSidebarView`). Route-level
+   * guards still enforce access independently.
    */
-  requiredRole?: number
+  surface?: SurfaceSpec
 }
 
 /**

@@ -20,12 +20,15 @@ import { createFileRoute } from '@tanstack/react-router'
 import { z } from 'zod'
 
 import { Wallet } from '@/features/wallet'
+import { assertRouteAccess } from '@/lib/enterprise-route-guard'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 const walletSearchSchema = z.object({
   show_history: z.boolean().optional(),
 })
 
 export const Route = createFileRoute('/_authenticated/wallet/')({
+  beforeLoad: () => assertRouteAccess(SURFACE_REQUIREMENTS.wallet),
   component: RouteComponent,
   validateSearch: walletSearchSchema,
 })

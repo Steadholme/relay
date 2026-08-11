@@ -20,6 +20,9 @@ import i18next from 'i18next'
 import { useState, useCallback } from 'react'
 import { toast } from 'sonner'
 
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
+
 import {
   calculateAmount,
   calculateStripeAmount,
@@ -83,10 +86,22 @@ export function usePayment() {
   const [amount, setAmount] = useState<number>(0)
   const [calculating, setCalculating] = useState(false)
   const [processing, setProcessing] = useState(false)
+  // Quote and payment endpoints carry pricing.payment-quote /
+  // finance.payment-create for managed sessions; never fire without them.
+  const canQuote = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.wallet.queries.paymentQuote
+  )
+  const canPay = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.wallet.actions.paymentCreate
+  )
 
   // Calculate payment amount
   const calculatePaymentAmount = useCallback(
     async (topupAmount: number, paymentType: string) => {
+      if (!canQuote) {
+        setAmount(0)
+        return 0
+      }
       try {
         setCalculating(true)
         const calculatedAmount = await requestPaymentAmount(
@@ -102,12 +117,13 @@ export function usePayment() {
         setCalculating(false)
       }
     },
-    []
+    [canQuote]
   )
 
   // Process payment
   const processPayment = useCallback(
     async (topupAmount: number, paymentType: string) => {
+      if (!canPay) return false
       try {
         setProcessing(true)
 
@@ -154,7 +170,7 @@ export function usePayment() {
         setProcessing(false)
       }
     },
-    []
+    [canPay]
   )
 
   return {

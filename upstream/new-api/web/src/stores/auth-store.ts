@@ -18,7 +18,10 @@ For commercial licensing, please contact support@quantumnous.com
 */
 import { create } from 'zustand'
 
-import type { AdminCapabilities } from '@/lib/admin-permissions'
+import type {
+  AdminCapabilities,
+  EnterpriseCapabilityProjection,
+} from '@/lib/admin-permissions'
 
 export type UserPermissions = {
   sidebar_settings?: boolean
@@ -66,12 +69,27 @@ export interface LoginSession {
   expires_at: number
 }
 
+// Authorization mode declared by the backend for this session. `managed` means
+// the session's authority comes exclusively from the enterprise capability
+// projection; `legacy` means the local numeric role / admin-permission matrix
+// applies. The field is MANDATORY on the wire: a bundle or rotation without a
+// valid mode fails validation and is never accepted as a session. The store's
+// own `null` is reserved for the pre-auth / cleared state only.
+export type AuthorizationMode = 'managed' | 'legacy'
+
 export interface AuthBundle {
   access_token: string
   token_type: 'Bearer' | string
   access_expires_at: number
+  // Required on the wire — the backend declares the session's authority mode
+  // on every bundle. Missing, null, or malformed values fail validation
+  // (fail closed), never silently normalize to a legacy session.
+  authorization_mode: AuthorizationMode
   user: AuthUser
   session: LoginSession
+  // The managed enterprise capability projection, when the governance plane is
+  // wired. Absent on legacy/bootstrap deployments (treated as unmanaged).
+  enterprise?: EnterpriseCapabilityProjection | null
 }
 
 export type AuthBootstrapState = 'idle' | 'checking' | 'complete'
@@ -82,10 +100,15 @@ interface AuthState {
     accessToken: string | null
     accessExpiresAt: number | null
     session: LoginSession | null
+    // `null` is the local pre-auth / cleared state only; an accepted session
+    // bundle always carries the backend-declared mode.
+    authorizationMode: AuthorizationMode | null
+    enterprise: EnterpriseCapabilityProjection | null
     pending2FAFlowToken: string | null
     bootstrapState: AuthBootstrapState
     setBundle: (bundle: AuthBundle) => void
     setUser: (user: AuthUser | null) => void
+    setEnterprise: (enterprise: EnterpriseCapabilityProjection | null) => void
     setPending2FAFlowToken: (flowToken: string | null) => void
     setBootstrapState: (bootstrapState: AuthBootstrapState) => void
     reset: (bootstrapState?: AuthBootstrapState) => void
@@ -98,6 +121,8 @@ export const useAuthStore = create<AuthState>()((set) => ({
     accessToken: null,
     accessExpiresAt: null,
     session: null,
+    authorizationMode: null,
+    enterprise: null,
     pending2FAFlowToken: null,
     bootstrapState: 'idle',
     setBundle: (bundle) =>
@@ -109,6 +134,10 @@ export const useAuthStore = create<AuthState>()((set) => ({
           accessToken: bundle.access_token,
           accessExpiresAt: bundle.access_expires_at,
           session: bundle.session,
+          // The wire field is mandatory and validated before the bundle is
+          // accepted, so the store never carries null for a live session.
+          authorizationMode: bundle.authorization_mode,
+          enterprise: bundle.enterprise ?? null,
           pending2FAFlowToken: null,
           bootstrapState: 'complete',
         },
@@ -117,6 +146,11 @@ export const useAuthStore = create<AuthState>()((set) => ({
       set((state) => ({
         ...state,
         auth: { ...state.auth, user },
+      })),
+    setEnterprise: (enterprise) =>
+      set((state) => ({
+        ...state,
+        auth: { ...state.auth, enterprise },
       })),
     setPending2FAFlowToken: (pending2FAFlowToken) =>
       set((state) => ({
@@ -137,9 +171,23 @@ export const useAuthStore = create<AuthState>()((set) => ({
           accessToken: null,
           accessExpiresAt: null,
           session: null,
+          authorizationMode: null,
+          enterprise: null,
           pending2FAFlowToken: null,
           bootstrapState,
         },
       })),
   },
 }))
+
+// markEnterpriseProjectionStale synchronously revokes the managed projection's
+// `ready` status in place. It runs at the projection's expires_at boundary —
+// BEFORE any async refresh starts — so every route/sidebar/action decision
+// recomputes against a non-ready snapshot and fails closed immediately, even
+// if the refresh promise never resolves. A subsequent successful refresh
+// replaces the whole snapshot; a failed one leaves the fail-closed state.
+export function markEnterpriseProjectionStale(): void {
+  const current = useAuthStore.getState().auth.enterprise
+  if (!current || current.status !== 'ready') return
+  useAuthStore.getState().auth.setEnterprise({ ...current, status: 'stale' })
+}

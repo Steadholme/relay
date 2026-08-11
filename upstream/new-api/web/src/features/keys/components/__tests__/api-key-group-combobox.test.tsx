@@ -16,8 +16,13 @@ along with this program. If not, see <https://www.gnu.org/licenses/>.
 
 For commercial licensing, please contact support@quantumnous.com
 */
+import {
+  afterAll as after,
+  beforeAll as before,
+  describe,
+  test,
+} from 'bun:test'
 import assert from 'node:assert/strict'
-import { after, describe, test } from 'node:test'
 
 import { Window } from 'happy-dom'
 
@@ -66,32 +71,51 @@ function setReducedMotion(value: boolean) {
   reducedMotionMediaQuery.dispatchEvent(new domWindow.Event('change'))
 }
 
-const { act, useState } = await import('react')
-const { createRoot } = await import('react-dom/client')
-const { createInstance } = await import('i18next')
-const { I18nextProvider, initReactI18next } = await import('react-i18next')
-const { ApiKeyGroupCombobox } = await import('../api-key-group-combobox')
-
-const i18n = createInstance()
-await i18n.use(initReactI18next).init({
-  lng: 'en',
-  resources: {
-    en: {
-      translation: {
-        Auto: 'Auto',
-        Ratio: 'Ratio',
-        'Search...': 'Search...',
-        'No group found.': 'No group found.',
-        'Select a group': 'Select a group',
-      },
-    },
-  },
-})
-
 const reactTestGlobals = globalThis as typeof globalThis & {
   IS_REACT_ACT_ENVIRONMENT?: boolean
 }
 reactTestGlobals.IS_REACT_ACT_ENVIRONMENT = true
+
+// Deferred module references. react-dom (and anything whose import graph
+// reaches it) must evaluate AFTER the happy-dom globals above are installed;
+// a static import would evaluate react-dom during Bun's module-graph pass and
+// its controlled-input onChange dispatch never fires (observed under Bun
+// 1.3.14 + happy-dom). Top-level await is not an option either: Bun's
+// node:test shim mis-registers describe() blocks in files that suspend module
+// evaluation (oven-sh/bun#5090). before() preserves the same load order
+// without suspending the module.
+let act: (typeof import('react'))['act']
+let useState: (typeof import('react'))['useState']
+let createRoot: (typeof import('react-dom/client'))['createRoot']
+let I18nextProvider: (typeof import('react-i18next'))['I18nextProvider']
+let i18n: import('i18next').i18n
+let ApiKeyGroupCombobox: (typeof import('../api-key-group-combobox'))['ApiKeyGroupCombobox']
+
+before(async () => {
+  ;({ act, useState } = await import('react'))
+  ;({ createRoot } = await import('react-dom/client'))
+  const { createInstance } = await import('i18next')
+  const { I18nextProvider: Provider, initReactI18next } =
+    await import('react-i18next')
+  I18nextProvider = Provider
+  ;({ ApiKeyGroupCombobox } = await import('../api-key-group-combobox'))
+
+  i18n = createInstance()
+  await i18n.use(initReactI18next).init({
+    lng: 'en',
+    resources: {
+      en: {
+        translation: {
+          Auto: 'Auto',
+          Ratio: 'Ratio',
+          'Search...': 'Search...',
+          'No group found.': 'No group found.',
+          'Select a group': 'Select a group',
+        },
+      },
+    },
+  })
+})
 
 const options = [
   {

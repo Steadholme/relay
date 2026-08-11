@@ -119,6 +119,25 @@ func (h *Handler) handleOAuthCallback(c *gin.Context, req oauthCallbackRequest) 
 		return
 	}
 
+	authorization, errAuthorization := authorizeOAuthCallback(c.Request.Context(), c.Request.Header, state, canonicalProvider)
+	if errAuthorization != nil && authorization != oauthCallbackAuthorizationDeny {
+		c.Header("Cache-Control", "no-store")
+		c.Header("Retry-After", "5")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "error", "error": "authorization unavailable"})
+		return
+	}
+	if authorization == oauthCallbackAuthorizationDeny {
+		c.Header("Cache-Control", "private, no-store")
+		c.JSON(http.StatusForbidden, gin.H{"status": "error", "error": "forbidden"})
+		return
+	}
+	if authorization != oauthCallbackAuthorizationAllow {
+		c.Header("Cache-Control", "no-store")
+		c.Header("Retry-After", "5")
+		c.JSON(http.StatusServiceUnavailable, gin.H{"status": "error", "error": "authorization unavailable"})
+		return
+	}
+
 	if _, errWrite := WriteOAuthCallbackFileForPendingSession(h.cfg.AuthDir, canonicalProvider, state, code, errMsg); errWrite != nil {
 		if errors.Is(errWrite, errOAuthSessionNotPending) {
 			_, status, okSession := GetOAuthSession(state)

@@ -21,6 +21,12 @@ import { useMemo, useState, type ReactNode } from 'react'
 import { useTranslation } from 'react-i18next'
 
 import { SectionPageLayout } from '@/components/layout'
+import { ForbiddenError } from '@/features/errors/forbidden'
+import { GovernedAccessError } from '@/features/errors/governed-access-error'
+import { useAccessContext } from '@/hooks/use-route-access'
+import { evaluateSurface } from '@/lib/enterprise-route-guard'
+import type { SurfaceSpec } from '@/lib/surface-requirements'
+import { useAuthStore } from '@/stores/auth-store'
 
 import { useSystemOptions, getOptionValue } from '../hooks/use-system-options'
 import type { SystemOption } from '../types'
@@ -39,8 +45,16 @@ type SettingsPageProps<
     settings: TSettings,
     ...extraArgs: TExtraArgs
   ) => ReactNode
+  /**
+   * Section metadata. When the active section carries a governed `surface`
+   * the session cannot resolve to `allow`, the section content is never built
+   * and the governed fallback renders instead: an explicit managed deny shows
+   * the 403 page; an unevaluable authority shows the 503 page. Sections
+   * without a surface ride on the page-level requirement.
+   */
   getSectionMeta: (sectionId: TSectionId) => {
     titleKey: string
+    surface?: SurfaceSpec
   }
   extraArgs?: TExtraArgs
   loadingMessage?: string
@@ -112,10 +126,16 @@ export function SettingsPage<
 }: SettingsPageProps<TSettings, TSectionId, TExtraArgs>) {
   const { t } = useTranslation()
   const { data, isLoading } = useSystemOptions()
+  const accessContext = useAccessContext()
+  const user = useAuthStore((state) => state.auth.user)
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
   const params = useParams({ from: routePath as any })
   const activeSection = (params?.section ?? defaultSection) as TSectionId
   const sectionMeta = getSectionMeta(activeSection)
+  const sectionSurface = sectionMeta.surface
+  const sectionDecision = sectionSurface
+    ? evaluateSurface(sectionSurface, accessContext, user)
+    : 'allow'
 
   const settings = useMemo(() => {
     const baseSettings = getOptionValue(
@@ -126,6 +146,16 @@ export function SettingsPage<
       ? resolveSettings(baseSettings, data?.data)
       : baseSettings
   }, [data?.data, defaultSettings, resolveSettings])
+
+  // Governed fallbacks replace the whole page (they own the full viewport),
+  // and render before the loading state so a denied section never flashes
+  // settings chrome.
+  if (sectionDecision === 'unavailable') {
+    return <GovernedAccessError />
+  }
+  if (sectionDecision !== 'allow') {
+    return <ForbiddenError />
+  }
 
   if (isLoading) {
     return (

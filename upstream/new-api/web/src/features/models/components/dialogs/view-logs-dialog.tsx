@@ -51,6 +51,8 @@ import {
   SelectValue,
 } from '@/components/ui/select'
 import { Switch } from '@/components/ui/switch'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { getDeploymentLogs, listDeploymentContainers } from '../../api'
 
@@ -71,6 +73,11 @@ export function ViewLogsDialog({
   const [autoRefresh, setAutoRefresh] = useState(false)
   const [stream, setStream] = useState<'stdout' | 'stderr' | 'all'>('stdout')
   const [containerId, setContainerId] = useState<string>('')
+  // Defensive gating: even if the dialog mounts without the action surface,
+  // neither the containers nor the logs request may fire.
+  const canReadLogs = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsDeployments.actions.logRead
+  )
 
   const {
     data: containersData,
@@ -81,7 +88,7 @@ export function ViewLogsDialog({
     queryKey: ['deployment-containers', deploymentId],
     queryFn: () =>
       deploymentId ? listDeploymentContainers(deploymentId) : null,
-    enabled: open && deploymentId !== null,
+    enabled: open && deploymentId !== null && canReadLogs,
   })
 
   const containers = useMemo(() => {
@@ -125,8 +132,9 @@ export function ViewLogsDialog({
             limit: 500,
           })
         : null,
-    enabled: open && deploymentId !== null && Boolean(containerId),
-    refetchInterval: open && autoRefresh ? 5000 : false,
+    enabled:
+      open && deploymentId !== null && Boolean(containerId) && canReadLogs,
+    refetchInterval: open && autoRefresh && canReadLogs ? 5000 : false,
   })
 
   const logsText = useMemo(() => {

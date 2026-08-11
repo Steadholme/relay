@@ -23,9 +23,11 @@ import {
   DASHBOARD_SECTION_IDS,
   DASHBOARD_DEFAULT_SECTION,
 } from '@/features/dashboard/section-registry'
+import { assertRouteAccess } from '@/lib/enterprise-route-guard'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 export const Route = createFileRoute('/_authenticated/dashboard/$section')({
-  beforeLoad: ({ params }) => {
+  beforeLoad: async ({ params }) => {
     const validSections = DASHBOARD_SECTION_IDS as unknown as string[]
     if (!validSections.includes(params.section)) {
       throw redirect({
@@ -33,6 +35,13 @@ export const Route = createFileRoute('/_authenticated/dashboard/$section')({
         params: { section: DASHBOARD_DEFAULT_SECTION },
       })
     }
+    // The overview section and the analytics sections resolve their own exact
+    // managed surfaces (both currently anchored on the self-quota read).
+    await assertRouteAccess(
+      params.section === 'overview'
+        ? SURFACE_REQUIREMENTS.overview
+        : SURFACE_REQUIREMENTS.dashboard
+    )
   },
   component: Dashboard,
 })

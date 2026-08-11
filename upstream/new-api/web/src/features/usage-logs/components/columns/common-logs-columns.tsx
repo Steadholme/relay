@@ -35,9 +35,11 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { getUserAvatarFallback, getUserAvatarStyle } from '@/lib/avatar'
 import { formatBillingCurrencyFromUSD } from '@/lib/currency'
 import { formatLogQuota, formatTimestampToDate } from '@/lib/format'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 
 import { LOG_TYPE_ALL_VALUE } from '../../constants'
@@ -328,6 +330,9 @@ export function useCommonLogsColumns(isAdmin: boolean): ColumnDef<UsageLog>[] {
         cell: function ChannelCell({ row }) {
           const { sensitiveVisible, setAffinityTarget, setAffinityDialogOpen } =
             useUsageLogsContext()
+          const canReadAffinity = useSurfaceAllowed(
+            SURFACE_REQUIREMENTS.usageLogAffinity
+          )
           const log = row.original
 
           if (!isDisplayableLogType(log.type)) return null
@@ -412,7 +417,7 @@ export function useCommonLogsColumns(isAdmin: boolean): ColumnDef<UsageLog>[] {
                         </PopoverContent>
                       </Popover>
                     )}
-                    {affinity && (
+                    {affinity && canReadAffinity && (
                       <button
                         type='button'
                         className='absolute -top-1 -right-1 leading-none text-amber-500'
@@ -483,22 +488,18 @@ export function useCommonLogsColumns(isAdmin: boolean): ColumnDef<UsageLog>[] {
         header: t('User'),
         accessorFn: (row) => row.username,
         cell: function UserCell({ row }) {
-          const { sensitiveVisible, setSelectedUserId, setUserInfoDialogOpen } =
-            useUsageLogsContext()
+          const {
+            sensitiveVisible,
+            canViewUserDetail,
+            setSelectedUserId,
+            setUserInfoDialogOpen,
+          } = useUsageLogsContext()
           const log = row.original
 
           if (!log.username) return null
 
-          return (
-            <button
-              type='button'
-              className='flex items-center gap-1.5 text-left'
-              onClick={(e) => {
-                e.stopPropagation()
-                setSelectedUserId(log.user_id)
-                setUserInfoDialogOpen(true)
-              }}
-            >
+          const content = (
+            <>
               <Avatar className='ring-border/60 size-6 ring-1 max-sm:hidden'>
                 <AvatarFallback
                   className={cn(
@@ -528,6 +529,29 @@ export function useCommonLogsColumns(isAdmin: boolean): ColumnDef<UsageLog>[] {
                   )}
                 </Tooltip>
               </TooltipProvider>
+            </>
+          )
+
+          // Denied sessions get plain text — the drill-in would 403.
+          if (!canViewUserDetail) {
+            return (
+              <span className='flex items-center gap-1.5 text-left'>
+                {content}
+              </span>
+            )
+          }
+
+          return (
+            <button
+              type='button'
+              className='flex items-center gap-1.5 text-left'
+              onClick={(e) => {
+                e.stopPropagation()
+                setSelectedUserId(log.user_id)
+                setUserInfoDialogOpen(true)
+              }}
+            >
+              {content}
             </button>
           )
         },

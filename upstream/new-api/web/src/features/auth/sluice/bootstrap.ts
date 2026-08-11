@@ -148,14 +148,18 @@ function currentBundle(): AuthBundle | null {
     !auth.user ||
     !auth.accessToken ||
     !auth.accessExpiresAt ||
-    !auth.session
+    !auth.session ||
+    !auth.authorizationMode
   ) {
+    // A stored session without a declared authorization mode is not a valid
+    // bundle: fall through to a fresh, strictly validated exchange.
     return null
   }
   return {
     access_token: auth.accessToken,
     token_type: 'Bearer',
     access_expires_at: auth.accessExpiresAt,
+    authorization_mode: auth.authorizationMode,
     user: auth.user,
     session: auth.session,
   }

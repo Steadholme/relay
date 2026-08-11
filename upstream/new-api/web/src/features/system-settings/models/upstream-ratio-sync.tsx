@@ -23,6 +23,8 @@ import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
 import { Button } from '@/components/ui/button'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import {
   fetchUpstreamRatios,
@@ -122,6 +124,15 @@ function parseJsonRecord<T>(raw: string | undefined | null): Record<string, T> {
 export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
   const { t } = useTranslation()
   const queryClient = useQueryClient()
+  // Fetching upstream ratios hits /api/ratio_sync/*; applying them writes
+  // system options. Each stage is gated on its own surface so no ancillary
+  // request fires without its capability.
+  const canSyncUpstream = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettingsPricing.actions.sync
+  )
+  const canWriteSettings = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemSettings.actions.write
+  )
 
   const [channelDialogOpen, setChannelDialogOpen] = useState(false)
   const [conflictDialogOpen, setConflictDialogOpen] = useState(false)
@@ -137,7 +148,7 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
   const { data: channelsData } = useQuery({
     queryKey: ['upstream-channels'],
     queryFn: getUpstreamChannels,
-    enabled: channelDialogOpen,
+    enabled: channelDialogOpen && canSyncUpstream,
   })
 
   // Memoize the channels list so the effect below only re-runs when the query
@@ -229,6 +240,7 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
   }
 
   const handleConfirmChannelSelection = (selectedIds: number[]) => {
+    if (!canSyncUpstream) return
     const selectedChannels = channels.filter((ch) =>
       selectedIds.includes(ch.id)
     )
@@ -333,6 +345,7 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
 
   const performSync = useCallback(
     async (currentRatios: ParsedRatios): Promise<boolean> => {
+      if (!canWriteSettings) return false
       const finalRatios: Record<string, Record<string, number | string>> = {
         ModelRatio: { ...currentRatios.ModelRatio },
         CompletionRatio: { ...currentRatios.CompletionRatio },
@@ -390,7 +403,7 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
         })
       })
     },
-    [resolutions, syncMutate]
+    [resolutions, syncMutate, canWriteSettings]
   )
 
   const findSourceChannel = (
@@ -478,21 +491,25 @@ export function UpstreamRatioSync({ modelRatios }: UpstreamRatioSyncProps) {
     <div className='flex h-full min-h-0 flex-col gap-4'>
       <div className='flex shrink-0 flex-col gap-2 sm:flex-row sm:items-center sm:justify-between'>
         <div className='flex flex-col gap-2 sm:flex-row'>
-          <Button onClick={handleOpenChannelDialog} disabled={isLoading}>
-            <RefreshCcw className='mr-2 h-4 w-4' />
-            {t('Select Sync Channels')}
-          </Button>
-          <Button
-            variant='secondary'
-            onClick={handleApplySync}
-            disabled={!hasSelections || isLoading}
-          >
-            {(isSyncPending || confirmLoading) && (
-              <span className='mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent' />
-            )}
-            <CheckSquare className='mr-2 h-4 w-4' />
-            {t('Apply Sync')}
-          </Button>
+          {canSyncUpstream && (
+            <Button onClick={handleOpenChannelDialog} disabled={isLoading}>
+              <RefreshCcw className='mr-2 h-4 w-4' />
+              {t('Select Sync Channels')}
+            </Button>
+          )}
+          {canWriteSettings && (
+            <Button
+              variant='secondary'
+              onClick={handleApplySync}
+              disabled={!hasSelections || isLoading}
+            >
+              {(isSyncPending || confirmLoading) && (
+                <span className='mr-2 h-4 w-4 animate-spin rounded-full border-2 border-current border-t-transparent' />
+              )}
+              <CheckSquare className='mr-2 h-4 w-4' />
+              {t('Apply Sync')}
+            </Button>
+          )}
         </div>
       </div>
 

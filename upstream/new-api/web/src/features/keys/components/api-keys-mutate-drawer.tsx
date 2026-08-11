@@ -62,9 +62,11 @@ import {
 } from '@/components/ui/sheet'
 import { Switch } from '@/components/ui/switch'
 import { Textarea } from '@/components/ui/textarea'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { useStatus } from '@/hooks/use-status'
 import { getUserModels, getUserGroups } from '@/lib/api'
 import { getCurrencyDisplay, getCurrencyLabel } from '@/lib/currency'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 
 import {
@@ -112,11 +114,30 @@ export function ApiKeysMutateDrawer({
   )
   const defaultUseAutoGroup = status?.default_use_auto_group === true
 
+  // Every ancillary option query resolves its own exact managed capability; a
+  // denied capability means the request is never mounted, even when the
+  // drawer itself is allowed to open.
+  const canSubmit = useSurfaceAllowed(
+    isUpdate
+      ? SURFACE_REQUIREMENTS.apiKeys.actions.write
+      : SURFACE_REQUIREMENTS.apiKeys.actions.create
+  )
+  const canRead = useSurfaceAllowed(SURFACE_REQUIREMENTS.apiKeys)
+  const canReadUserModels = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.queries.userModels
+  )
+  const canReadSelfGroups = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.queries.selfGroups
+  )
+  const canReadAutoGroups = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.queries.autoGroups
+  )
+
   // Fetch models
   const { data: modelsData } = useQuery({
     queryKey: ['user-models'],
     queryFn: getUserModels,
-    enabled: open,
+    enabled: open && canReadUserModels,
     staleTime: 0,
   })
 
@@ -128,7 +149,7 @@ export function ApiKeysMutateDrawer({
   } = useQuery({
     queryKey: ['user-groups'],
     queryFn: getUserGroups,
-    enabled: open,
+    enabled: open && canReadSelfGroups,
     staleTime: 0,
   })
 
@@ -139,7 +160,7 @@ export function ApiKeysMutateDrawer({
   } = useQuery({
     queryKey: ['api-key', currentRowId],
     queryFn: () => getApiKey(currentRowId ?? 0),
-    enabled: open && isUpdate && currentRowId !== undefined,
+    enabled: open && canRead && isUpdate && currentRowId !== undefined,
     staleTime: 0,
   })
 
@@ -150,7 +171,7 @@ export function ApiKeysMutateDrawer({
   } = useQuery({
     queryKey: ['token-auto-groups'],
     queryFn: getTokenAutoGroups,
-    enabled: open,
+    enabled: open && canReadAutoGroups,
     staleTime: 0,
   })
 
@@ -198,21 +219,23 @@ export function ApiKeysMutateDrawer({
     defaultValues: getApiKeyFormDefaultValues(defaultUseAutoGroup),
   })
 
-  // Load existing data when updating
+  // Load existing data when updating. A query disabled by its capability gate
+  // never becomes "fetched"; treat it as ready so initialization can proceed
+  // with empty options instead of blocking forever.
+  const groupsReady = !canReadSelfGroups || (groupsFetched && !groupsFetching)
+  const autoGroupsReady =
+    !canReadAutoGroups || (autoGroupsFetched && !autoGroupsFetching)
+  const apiKeyReady =
+    !isUpdate || !canRead || (apiKeyFetched && !apiKeyFetching)
   useEffect(() => {
     if (!open) {
       setInitializedTarget(null)
       return
     }
-    if (
-      !groupsFetched ||
-      groupsFetching ||
-      !autoGroupsFetched ||
-      autoGroupsFetching
-    ) {
+    if (!groupsReady || !autoGroupsReady) {
       return
     }
-    if (isUpdate && (!apiKeyFetched || apiKeyFetching)) return
+    if (!apiKeyReady) return
     if (!isUpdate && statusLoading) return
 
     const target = isUpdate && currentRow ? `update:${currentRow.id}` : 'create'
@@ -242,13 +265,10 @@ export function ApiKeysMutateDrawer({
     defaultUseAutoGroup,
     statusLoading,
     backendHasAuto,
-    groupsFetched,
-    groupsFetching,
-    autoGroupsFetched,
-    autoGroupsFetching,
+    groupsReady,
+    autoGroupsReady,
+    apiKeyReady,
     apiKeyData,
-    apiKeyFetched,
-    apiKeyFetching,
     availableAutoGroupNames,
     maxAutoGroups,
     initializedTarget,
@@ -278,6 +298,7 @@ export function ApiKeysMutateDrawer({
   }, [groups, form, selectedGroup])
 
   const onSubmit = async (data: ApiKeyFormValues) => {
+    if (!canSubmit) return
     setIsSubmitting(true)
     try {
       const basePayload = transformFormDataToPayload(data)
@@ -759,7 +780,7 @@ export function ApiKeysMutateDrawer({
           <Button
             type='button'
             onClick={form.handleSubmit(onSubmit, onInvalid)}
-            disabled={!isFormInitialized || isSubmitting}
+            disabled={!canSubmit || !isFormInitialized || isSubmitting}
             className='w-full sm:w-auto'
           >
             {isSubmitting ? t('Saving...') : t('Save changes')}

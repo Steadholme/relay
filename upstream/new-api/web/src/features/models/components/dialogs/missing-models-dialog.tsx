@@ -33,6 +33,8 @@ import {
 } from '@/components/ui/empty'
 import { Input } from '@/components/ui/input'
 import { useIsMobile } from '@/hooks/use-mobile'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { getMissingModels } from '../../api'
 import { DEFAULT_PAGE_SIZE } from '../../constants'
@@ -52,19 +54,27 @@ export function MissingModelsDialog({
   const { t } = useTranslation()
   const { setOpen, setCurrentRow } = useModels()
   const isMobile = useIsMobile()
+  const canReadMissing = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsMetadata.queries.missing
+  )
+  const canConfigure = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.modelsMetadata.actions.create
+  )
   const [searchTerm, setSearchTerm] = useState('')
   const [currentPage, setCurrentPage] = useState(1)
 
+  // The missing-models query only mounts with an explicit missing-read allow.
   const { data, isLoading } = useQuery({
     queryKey: modelsQueryKeys.missing(),
     queryFn: getMissingModels,
-    enabled: open,
+    enabled: open && canReadMissing,
   })
 
   const missingModels = useMemo(() => data?.data || [], [data?.data])
   const pageSize = DEFAULT_PAGE_SIZE
 
   const handleConfigureModel = (modelName: string) => {
+    if (!canConfigure) return
     setCurrentRow({ model_name: modelName } as unknown as Model)
     setOpen('create-model')
   }
@@ -183,14 +193,16 @@ export function MissingModelsDialog({
                         copyText={modelName}
                       />
                     </div>
-                    <Button
-                      size='sm'
-                      className='flex-shrink-0 gap-1'
-                      onClick={() => handleConfigureModel(modelName)}
-                    >
-                      <Plus className='h-4 w-4' />
-                      Configure
-                    </Button>
+                    {canConfigure && (
+                      <Button
+                        size='sm'
+                        className='flex-shrink-0 gap-1'
+                        onClick={() => handleConfigureModel(modelName)}
+                      >
+                        <Plus className='h-4 w-4' />
+                        Configure
+                      </Button>
+                    )}
                   </div>
                 ))}
               </div>

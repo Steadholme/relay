@@ -20,10 +20,13 @@ import { createFileRoute, redirect } from '@tanstack/react-router'
 
 import { Main } from '@/components/layout'
 import { Playground } from '@/features/playground'
+import { assertRouteAccess } from '@/lib/enterprise-route-guard'
 import { isSidebarModuleEnabled } from '@/lib/nav-modules'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 export const Route = createFileRoute('/_authenticated/playground/')({
-  beforeLoad: () => {
+  beforeLoad: async () => {
+    await assertRouteAccess(SURFACE_REQUIREMENTS.playground)
     if (!isSidebarModuleEnabled('chat', 'playground')) {
       throw redirect({ to: '/dashboard' })
     }

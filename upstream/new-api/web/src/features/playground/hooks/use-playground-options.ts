@@ -39,6 +39,9 @@ import { useEffect } from 'react'
 import { useTranslation } from 'react-i18next'
 import { toast } from 'sonner'
 
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
+
 import { getUserGroups, getUserModels } from '../api'
 import {
   getGroupFallback,
@@ -67,6 +70,9 @@ export function usePlaygroundOptions({
   updateConfig,
 }: UsePlaygroundOptionsParams) {
   const { t } = useTranslation()
+  // The playground entry surface requires playground-use AND both option-read
+  // capabilities; a denied session fires zero requests instead of two 403s.
+  const canUsePlayground = useSurfaceAllowed(SURFACE_REQUIREMENTS.playground)
 
   const {
     data: modelsData,
@@ -76,7 +82,7 @@ export function usePlaygroundOptions({
   } = useQuery({
     queryKey: ['playground-models', currentGroup],
     queryFn: () => getUserModels(currentGroup),
-    enabled: currentGroup !== '',
+    enabled: canUsePlayground && currentGroup !== '',
   })
 
   const {
@@ -86,6 +92,7 @@ export function usePlaygroundOptions({
   } = useQuery({
     queryKey: ['playground-groups'],
     queryFn: getUserGroups,
+    enabled: canUsePlayground,
   })
 
   useEffect(() => {

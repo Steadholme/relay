@@ -21,3 +21,14 @@ For commercial licensing, please contact support@quantumnous.com
 declare module '@visactor/react-vchart' {
   export const VChart: React.ComponentType<Record<string, unknown>>
 }
+
+// The component/hook test suites run under `bun test`, which provides the
+// `bun:test` module at runtime; @types/node does not ship its declarations and
+// the shared tsconfig cannot add @types/bun here. The subset the suites use
+// (describe/test plus the four lifecycle hooks) is signature-compatible with
+// node:test, so alias those declarations — `beforeAll`/`afterAll` map onto
+// node:test's `before`/`after`.
+declare module 'bun:test' {
+  export { describe, test, beforeEach, afterEach } from 'node:test'
+  export { before as beforeAll, after as afterAll } from 'node:test'
+}

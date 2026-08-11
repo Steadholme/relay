@@ -20,15 +20,27 @@ import { Plus } from 'lucide-react'
 import { useTranslation } from 'react-i18next'
 
 import { Button } from '@/components/ui/button'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 
 import { useApiKeys } from './api-keys-provider'
 
 export function ApiKeysPrimaryButtons() {
   const { t } = useTranslation()
   const { setOpen } = useApiKeys()
+  const canCreate = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.apiKeys.actions.create
+  )
+  if (!canCreate) return null
   return (
     <div className='flex gap-2'>
-      <Button size='sm' onClick={() => setOpen('create')}>
+      <Button
+        size='sm'
+        onClick={() => {
+          if (!canCreate) return
+          setOpen('create')
+        }}
+      >
         <Plus className='h-4 w-4' />
         {t('Create API Key')}
       </Button>

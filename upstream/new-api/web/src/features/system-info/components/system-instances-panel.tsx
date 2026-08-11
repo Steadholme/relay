@@ -55,8 +55,10 @@ import {
   TooltipProvider,
   TooltipTrigger,
 } from '@/components/ui/tooltip'
+import { useSurfaceAllowed } from '@/hooks/use-route-access'
 import { toIntlLocale } from '@/i18n/languages'
 import { formatTimestampRelative, formatTimestampToDate } from '@/lib/format'
+import { SURFACE_REQUIREMENTS } from '@/lib/surface-requirements'
 import { cn } from '@/lib/utils'
 
 import {
@@ -229,6 +231,7 @@ type SystemInstancesTableProps = {
   instances: SystemInstance[]
   deletingNodeName: string | null
   isDeletingInstance: boolean
+  canDeleteInstance: boolean
   onDeleteStaleInstance: (instance: SystemInstance) => void
 }
 
@@ -442,7 +445,7 @@ function SystemInstancesList(props: SystemInstancesTableProps) {
                   )}
                 </TableCell>
                 <TableCell className='py-2.5 pr-4 text-right align-middle'>
-                  {instance.status === 'stale' ? (
+                  {instance.status === 'stale' && props.canDeleteInstance ? (
                     <TooltipProvider delay={100}>
                       <Tooltip>
                         <TooltipTrigger
@@ -495,6 +498,11 @@ export function SystemInstancesPanel() {
   const [deleteTarget, setDeleteTarget] = useState<SystemInstance | null>(null)
   const [deleteAllConfirmOpen, setDeleteAllConfirmOpen] = useState(false)
   const [deletingNodeName, setDeletingNodeName] = useState<string | null>(null)
+  // Stale-instance deletion is a separate capability; managed sessions resolve
+  // it from the projection, legacy keeps root-only.
+  const canDeleteInstance = useSurfaceAllowed(
+    SURFACE_REQUIREMENTS.systemInfo.actions.deleteInstance
+  )
   const instancesQuery = useQuery({
     queryKey: ['system-info', 'instances'],
     queryFn: async () => {
@@ -620,6 +628,7 @@ export function SystemInstancesPanel() {
           isDeletingInstance={
             isMutatingInstance || deleteStaleInstancesMutation.isPending
           }
+          canDeleteInstance={canDeleteInstance}
           onDeleteStaleInstance={setDeleteTarget}
         />
       </div>
@@ -651,7 +660,7 @@ export function SystemInstancesPanel() {
                 seconds: INSTANCE_POLL_INTERVAL_MS / 1000,
               })}
             </span>
-            {hasStaleInstances ? (
+            {hasStaleInstances && canDeleteInstance ? (
               <Button
                 type='button'
                 variant='destructive'

@@ -1,11 +1,20 @@
 package management
 
 import (
+	"bytes"
+	"context"
+	"crypto/hmac"
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
+	"net/http"
+	"net/url"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -460,4 +469,410 @@ func WriteOAuthCallbackFileForPendingSession(authDir, provider, state, code, err
 		return "", errOAuthSessionNotPending
 	}
 	return writeOAuthCallbackFile(authDir, canonicalProvider, state, code, errorMessage)
+}
+
+const (
+	oauthCallbackDelegationDomain     = "holdfast.cpa-callback-delegation.v1"
+	oauthCallbackSubjectHeader        = "X-CPA-Callback-Subject"
+	oauthCallbackStateHeader          = "X-CPA-Callback-State"
+	oauthCallbackTimestampHeader      = "X-CPA-Callback-Timestamp"
+	oauthCallbackSignatureHeader      = "X-CPA-Callback-Signature"
+	oauthCallbackDelegationMaxSkew    = 30 * time.Second
+	maxOAuthVerdictResponseBytes      = 64 << 10
+	maxOAuthVerdictEvidenceItems      = 64
+	maxOAuthVerdictEvidencePathItems  = 8
+	maxOAuthVerdictEvidenceFieldBytes = 512
+)
+
+type oauthCallbackAuthorizationDecision uint8
+
+const (
+	oauthCallbackAuthorizationAllow oauthCallbackAuthorizationDecision = iota
+	oauthCallbackAuthorizationDeny
+	oauthCallbackAuthorizationIndeterminate
+)
+
+type oauthCallbackAuthorizer interface {
+	Authorize(context.Context, http.Header, string, string) (oauthCallbackAuthorizationDecision, error)
+}
+
+type unavailableOAuthCallbackAuthorizer struct{}
+
+func (unavailableOAuthCallbackAuthorizer) Authorize(context.Context, http.Header, string, string) (oauthCallbackAuthorizationDecision, error) {
+	return oauthCallbackAuthorizationIndeterminate, errors.New("OAuth callback authorization is unavailable")
+}
+
+var oauthCallbackAuthorizationState = struct {
+	sync.RWMutex
+	authorizer oauthCallbackAuthorizer
+}{authorizer: unavailableOAuthCallbackAuthorizer{}}
+
+func authorizeOAuthCallback(ctx context.Context, headers http.Header, state, provider string) (oauthCallbackAuthorizationDecision, error) {
+	oauthCallbackAuthorizationState.RLock()
+	authorizer := oauthCallbackAuthorizationState.authorizer
+	oauthCallbackAuthorizationState.RUnlock()
+	if authorizer == nil {
+		return oauthCallbackAuthorizationIndeterminate, errors.New("OAuth callback authorization is unavailable")
+	}
+	return authorizer.Authorize(ctx, headers, state, provider)
+}
+
+func replaceOAuthCallbackAuthorizer(authorizer oauthCallbackAuthorizer) func() {
+	if authorizer == nil {
+		authorizer = unavailableOAuthCallbackAuthorizer{}
+	}
+	oauthCallbackAuthorizationState.Lock()
+	previous := oauthCallbackAuthorizationState.authorizer
+	oauthCallbackAuthorizationState.authorizer = authorizer
+	oauthCallbackAuthorizationState.Unlock()
+	return func() {
+		oauthCallbackAuthorizationState.Lock()
+		oauthCallbackAuthorizationState.authorizer = previous
+		oauthCallbackAuthorizationState.Unlock()
+	}
+}
+
+// ConfigureOAuthCallbackAuthorizationFromEnv binds the callback handler to the
+// same Verdict v2 decision boundary used by the CPA management sidecar. Invalid
+// or missing configuration deliberately leaves a fail-closed authorizer active.
+func ConfigureOAuthCallbackAuthorizationFromEnv() error {
+	authorizer, err := newVerdictOAuthCallbackAuthorizer(
+		strings.TrimSpace(os.Getenv("VERDICT_URL")),
+		strings.TrimSpace(os.Getenv("VERDICT_DECISION_TOKEN")),
+		os.Getenv("CPA_CALLBACK_DELEGATION_HMAC_KEY"),
+	)
+	if err != nil {
+		replaceOAuthCallbackAuthorizer(unavailableOAuthCallbackAuthorizer{})
+		return err
+	}
+	replaceOAuthCallbackAuthorizer(authorizer)
+	return nil
+}
+
+type verdictOAuthCallbackAuthorizer struct {
+	checkURL      string
+	token         string
+	delegationKey string
+	client        *http.Client
+	now           func() time.Time
+}
+
+func newVerdictOAuthCallbackAuthorizer(baseURL, token, delegationKey string) (*verdictOAuthCallbackAuthorizer, error) {
+	parsed, err := url.Parse(baseURL)
+	if err != nil || (parsed.Scheme != "http" && parsed.Scheme != "https") || parsed.Host == "" || parsed.User != nil || parsed.RawQuery != "" || parsed.Fragment != "" {
+		return nil, errors.New("VERDICT_URL must be an absolute http(s) URL without credentials, query, or fragment")
+	}
+	if parsed.Path != "" && parsed.Path != "/" {
+		return nil, errors.New("VERDICT_URL must not include a path")
+	}
+	if token == "" || oauthCallbackContainsControl(token) {
+		return nil, errors.New("VERDICT_DECISION_TOKEN is required")
+	}
+	if !validOAuthCallbackDelegationKey(delegationKey) {
+		return nil, errors.New("CPA_CALLBACK_DELEGATION_HMAC_KEY must be printable ASCII and contain at least 32 characters")
+	}
+	return &verdictOAuthCallbackAuthorizer{
+		checkURL:      strings.TrimRight(parsed.String(), "/") + "/api/v2/check",
+		token:         token,
+		delegationKey: delegationKey,
+		client: &http.Client{
+			Timeout: 2 * time.Second,
+			CheckRedirect: func(*http.Request, []*http.Request) error {
+				return http.ErrUseLastResponse
+			},
+		},
+		now: time.Now,
+	}, nil
+}
+
+type oauthCallbackPEPResource struct {
+	Type string `json:"type"`
+	ID   string `json:"id"`
+}
+
+type oauthCallbackPEPContext struct {
+	Zone       string  `json:"zone"`
+	MFA        bool    `json:"mfa"`
+	IP         *string `json:"ip"`
+	RequestID  *string `json:"request_id"`
+	BreakGlass bool    `json:"break_glass"`
+}
+
+type oauthCallbackPEPCheck struct {
+	Subject    string                   `json:"subject"`
+	Permission string                   `json:"permission"`
+	Resource   oauthCallbackPEPResource `json:"resource"`
+	Context    oauthCallbackPEPContext  `json:"context"`
+	Risk       string                   `json:"risk"`
+}
+
+type oauthSafeVerdictEvidence struct {
+	EdgeID          string   `json:"edge_id"`
+	SourceGrantID   string   `json:"source_grant_id"`
+	Effect          string   `json:"effect"`
+	Path            []string `json:"path"`
+	ConditionResult *string  `json:"condition_result"`
+}
+
+type oauthSafeVerdictBody struct {
+	Decision    string                     `json:"decision"`
+	Reason      string                     `json:"reason"`
+	Epoch       int64                      `json:"epoch"`
+	EvaluatedAt int64                      `json:"evaluated_at"`
+	DecisionID  string                     `json:"decision_id,omitempty"`
+	Evidence    []oauthSafeVerdictEvidence `json:"evidence"`
+}
+
+func (a *verdictOAuthCallbackAuthorizer) Authorize(ctx context.Context, headers http.Header, state, provider string) (oauthCallbackAuthorizationDecision, error) {
+	subject, err := a.verifyDelegation(headers, state)
+	if err != nil {
+		return oauthCallbackAuthorizationDeny, err
+	}
+	checks := []oauthCallbackPEPCheck{
+		{
+			Subject:    subject,
+			Permission: "cpa.oauth.callback",
+			Resource:   oauthCallbackPEPResource{Type: "cpa-oauth-session", ID: state},
+			Context:    oauthCallbackPEPContext{Zone: "internal"},
+			Risk:       "critical",
+		},
+		{
+			Subject:    subject,
+			Permission: "cpa.account.create",
+			Resource:   oauthCallbackPEPResource{Type: "cpa-account", ID: provider},
+			Context:    oauthCallbackPEPContext{Zone: "internal"},
+			Risk:       "critical",
+		},
+	}
+	for _, check := range checks {
+		decision, errCheck := a.check(ctx, check)
+		if errCheck != nil || decision == oauthCallbackAuthorizationIndeterminate {
+			if errCheck == nil {
+				errCheck = errors.New("Verdict returned Indeterminate")
+			}
+			return oauthCallbackAuthorizationIndeterminate, errCheck
+		}
+		if decision == oauthCallbackAuthorizationDeny {
+			return oauthCallbackAuthorizationDeny, nil
+		}
+		if decision != oauthCallbackAuthorizationAllow {
+			return oauthCallbackAuthorizationIndeterminate, errors.New("Verdict returned an invalid decision")
+		}
+	}
+	return oauthCallbackAuthorizationAllow, nil
+}
+
+func (a *verdictOAuthCallbackAuthorizer) verifyDelegation(headers http.Header, expectedState string) (string, error) {
+	subject, ok := exactOAuthCallbackHeader(headers, oauthCallbackSubjectHeader)
+	if !ok || !strings.HasPrefix(subject, "user:") || len(subject) <= len("user:") || len(subject) > 256 || !oauthCallbackVisibleASCII(subject) {
+		return "", errors.New("callback delegation subject is invalid")
+	}
+	state, ok := exactOAuthCallbackHeader(headers, oauthCallbackStateHeader)
+	if !ok || state != expectedState || ValidateOAuthState(state) != nil {
+		return "", errors.New("callback delegation state is invalid")
+	}
+	timestampRaw, ok := exactOAuthCallbackHeader(headers, oauthCallbackTimestampHeader)
+	if !ok {
+		return "", errors.New("callback delegation timestamp is invalid")
+	}
+	timestamp, err := strconv.ParseInt(timestampRaw, 10, 64)
+	if err != nil || timestamp <= 0 || strconv.FormatInt(timestamp, 10) != timestampRaw {
+		return "", errors.New("callback delegation timestamp is invalid")
+	}
+	skew := a.now().Sub(time.Unix(timestamp, 0))
+	if skew < -oauthCallbackDelegationMaxSkew || skew > oauthCallbackDelegationMaxSkew {
+		return "", errors.New("callback delegation is stale")
+	}
+	signature, ok := exactOAuthCallbackHeader(headers, oauthCallbackSignatureHeader)
+	if !ok || signature != strings.ToLower(signature) {
+		return "", errors.New("callback delegation signature is invalid")
+	}
+	provided, err := hex.DecodeString(signature)
+	if err != nil || len(provided) != sha256.Size {
+		return "", errors.New("callback delegation signature is invalid")
+	}
+	fields := []string{oauthCallbackDelegationDomain, subject, state, timestampRaw}
+	mac := hmac.New(sha256.New, []byte(a.delegationKey))
+	_, _ = mac.Write([]byte(strings.Join(fields, "\n")))
+	if !hmac.Equal(provided, mac.Sum(nil)) {
+		return "", errors.New("callback delegation signature is invalid")
+	}
+	return subject, nil
+}
+
+func exactOAuthCallbackHeader(headers http.Header, name string) (string, bool) {
+	values := headers.Values(name)
+	if len(values) != 1 {
+		return "", false
+	}
+	value := strings.TrimSpace(values[0])
+	return value, value != "" && !oauthCallbackContainsControl(value)
+}
+
+func (a *verdictOAuthCallbackAuthorizer) check(ctx context.Context, check oauthCallbackPEPCheck) (oauthCallbackAuthorizationDecision, error) {
+	body, err := json.Marshal(check)
+	if err != nil {
+		return oauthCallbackAuthorizationIndeterminate, err
+	}
+	request, err := http.NewRequestWithContext(ctx, http.MethodPost, a.checkURL, bytes.NewReader(body))
+	if err != nil {
+		return oauthCallbackAuthorizationIndeterminate, err
+	}
+	request.Header.Set("Authorization", "Bearer "+a.token)
+	request.Header.Set("Content-Type", "application/json")
+	response, err := a.client.Do(request)
+	if err != nil {
+		return oauthCallbackAuthorizationIndeterminate, errors.New("Verdict request failed")
+	}
+	defer response.Body.Close()
+	if response.StatusCode != http.StatusOK && response.StatusCode != http.StatusServiceUnavailable {
+		_, _ = io.Copy(io.Discard, io.LimitReader(response.Body, maxOAuthVerdictResponseBytes))
+		return oauthCallbackAuthorizationIndeterminate, fmt.Errorf("Verdict returned status %d", response.StatusCode)
+	}
+	payload, err := io.ReadAll(io.LimitReader(response.Body, maxOAuthVerdictResponseBytes+1))
+	if err != nil || len(payload) > maxOAuthVerdictResponseBytes {
+		return oauthCallbackAuthorizationIndeterminate, errors.New("Verdict response is unavailable")
+	}
+	return parseOAuthSafeVerdictBody(response.StatusCode, payload)
+}
+
+func parseOAuthSafeVerdictBody(status int, payload []byte) (oauthCallbackAuthorizationDecision, error) {
+	decoder := json.NewDecoder(bytes.NewReader(payload))
+	decoder.DisallowUnknownFields()
+	var body oauthSafeVerdictBody
+	if err := decoder.Decode(&body); err != nil {
+		return oauthCallbackAuthorizationIndeterminate, errors.New("Verdict response is malformed")
+	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		return oauthCallbackAuthorizationIndeterminate, errors.New("Verdict response contains trailing data")
+	}
+	if !allowedOAuthVerdictReason(body.Reason) || body.Epoch < 0 || body.EvaluatedAt <= 0 ||
+		(body.DecisionID != "" && !boundedOAuthVerdictText(body.DecisionID, 128)) ||
+		!validOAuthVerdictDecisionReason(body.Decision, body.Reason) || !validOAuthVerdictEvidence(body.Evidence) ||
+		!validOAuthVerdictDecisionEvidence(body.Decision, body.Evidence) {
+		return oauthCallbackAuthorizationIndeterminate, errors.New("Verdict response metadata is invalid")
+	}
+	if status == http.StatusServiceUnavailable {
+		if body.Decision != "Indeterminate" {
+			return oauthCallbackAuthorizationIndeterminate, errors.New("Verdict 503 response has an invalid decision")
+		}
+		return oauthCallbackAuthorizationIndeterminate, nil
+	}
+	switch body.Decision {
+	case "Allow":
+		return oauthCallbackAuthorizationAllow, nil
+	case "Deny":
+		return oauthCallbackAuthorizationDeny, nil
+	default:
+		return oauthCallbackAuthorizationIndeterminate, errors.New("Verdict 200 response has an invalid decision")
+	}
+}
+
+func allowedOAuthVerdictReason(reason string) bool {
+	switch reason {
+	case "allow-direct", "allow-userset", "deny-override", "no-grant-path",
+		"subject-frozen", "subject-terminated", "mfa-required", "store-unavailable",
+		"epoch-inconsistent", "unknown-condition", "malformed-policy":
+		return true
+	default:
+		return false
+	}
+}
+
+func validOAuthVerdictDecisionReason(decision, reason string) bool {
+	switch decision {
+	case "Allow":
+		return reason == "allow-direct" || reason == "allow-userset"
+	case "Deny":
+		switch reason {
+		case "deny-override", "no-grant-path", "subject-frozen", "subject-terminated", "mfa-required":
+			return true
+		default:
+			return false
+		}
+	case "Indeterminate":
+		switch reason {
+		case "store-unavailable", "epoch-inconsistent", "unknown-condition", "malformed-policy":
+			return true
+		default:
+			return false
+		}
+	default:
+		return false
+	}
+}
+
+func validOAuthVerdictDecisionEvidence(decision string, evidence []oauthSafeVerdictEvidence) bool {
+	switch decision {
+	case "Allow":
+		for _, item := range evidence {
+			if item.Effect != "allow" {
+				return false
+			}
+		}
+		return true
+	case "Deny":
+		return true
+	case "Indeterminate":
+		return len(evidence) == 0
+	default:
+		return false
+	}
+}
+
+func validOAuthVerdictEvidence(evidence []oauthSafeVerdictEvidence) bool {
+	if len(evidence) > maxOAuthVerdictEvidenceItems {
+		return false
+	}
+	for _, item := range evidence {
+		if !boundedOAuthVerdictText(item.EdgeID, maxOAuthVerdictEvidenceFieldBytes) ||
+			!boundedOAuthVerdictText(item.SourceGrantID, maxOAuthVerdictEvidenceFieldBytes) ||
+			(item.Effect != "allow" && item.Effect != "deny") || len(item.Path) > maxOAuthVerdictEvidencePathItems {
+			return false
+		}
+		for _, pathItem := range item.Path {
+			if !boundedOAuthVerdictText(pathItem, maxOAuthVerdictEvidenceFieldBytes) {
+				return false
+			}
+		}
+		if item.ConditionResult != nil && !boundedOAuthVerdictText(*item.ConditionResult, maxOAuthVerdictEvidenceFieldBytes) {
+			return false
+		}
+	}
+	return true
+}
+
+func boundedOAuthVerdictText(value string, limit int) bool {
+	return value != "" && len(value) <= limit && !oauthCallbackContainsControl(value)
+}
+
+func validOAuthCallbackDelegationKey(key string) bool {
+	if len(key) < 32 || oauthCallbackContainsControl(key) {
+		return false
+	}
+	for _, character := range key {
+		if character < 0x21 || character > 0x7e {
+			return false
+		}
+	}
+	return true
+}
+
+func oauthCallbackContainsControl(value string) bool {
+	for _, character := range value {
+		if character < 0x20 || character == 0x7f {
+			return true
+		}
+	}
+	return false
+}
+
+func oauthCallbackVisibleASCII(value string) bool {
+	for index := 0; index < len(value); index++ {
+		if value[index] < 0x21 || value[index] > 0x7e {
+			return false
+		}
+	}
+	return true
 }
