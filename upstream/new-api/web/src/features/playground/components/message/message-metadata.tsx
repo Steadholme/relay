@@ -60,8 +60,12 @@ export function MessageMetadata(props: MessageMetadataProps) {
   const { t } = useTranslation()
   const messageTime = formatMessageTime(props.message.createdAt)
   const duration = formatDuration(props.message.durationMs, t)
+  const reasoningDuration = formatDuration(
+    props.message.reasoning?.durationMs,
+    t
+  )
 
-  if (!messageTime && !duration) {
+  if (!messageTime && !duration && !reasoningDuration) {
     return null
   }
 
@@ -76,7 +80,15 @@ export function MessageMetadata(props: MessageMetadataProps) {
       {duration && (
         <>
           {messageTime && <span aria-hidden='true'>·</span>}
-          <span>{t('Response time: {{duration}}', { duration })}</span>
+          <span>{t('Latency: {{duration}}', { duration })}</span>
+        </>
+      )}
+      {reasoningDuration && (
+        <>
+          {(messageTime || duration) && <span aria-hidden='true'>·</span>}
+          <span>
+            {t('Reasoning: {{duration}}', { duration: reasoningDuration })}
+          </span>
         </>
       )}
     </div>
